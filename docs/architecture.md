@@ -118,9 +118,14 @@ e2e/                  tests that drive real tofu/terraform
 docs/                 spec, architecture, user docs
 ```
 
+**D15. HTTP backend URLs.** `/{tenant}/{state}[/{workspace}]`, with the
+lock at `.../lock` and `default` as the workspace when none is given. Names
+are 1 to 128 letters, digits, `.`, `-` and `_`; `lock` is reserved, and
+`api` and `healthz` are not allowed as tenant names. The
+protocol and its client behaviour are described in `docs/http-backend.md`.
+
 ## Open questions
 
-1. Exact URL shape for workspaces in HTTP backend mode.
-2. How strict to be about refresh-only drift in D8 (warn versus ignore).
-3. The exact CEL variables exposed to filters (`type`, `address`, `module`,
+1. How strict to be about refresh-only drift in D8 (warn versus ignore).
+2. The exact CEL variables exposed to filters (`type`, `address`, `module`,
    `attrs`, `state`, ...), and the default cost limit.

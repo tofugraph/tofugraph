@@ -73,9 +73,9 @@ changed by several applies at once.
 ```hcl
 terraform {
   backend "http" {
-    address        = "https://tofugraph.example.com/tf/acme/networking"
-    lock_address   = "https://tofugraph.example.com/tf/acme/networking/lock"
-    unlock_address = "https://tofugraph.example.com/tf/acme/networking/lock"
+    address        = "https://tofugraph.example.com/acme/networking"
+    lock_address   = "https://tofugraph.example.com/acme/networking/lock"
+    unlock_address = "https://tofugraph.example.com/acme/networking/lock"
     username       = "tofugraph"          # ignored
     # password = API key, via TF_HTTP_PASSWORD
   }
@@ -87,8 +87,11 @@ terraform {
   updates the graph, and records a transaction with the changed addresses.
 - `LOCK`/`UNLOCK` lock the whole state. This is a limit of the HTTP backend
   protocol: stock binaries always lock the whole state.
-- Workspaces map to `.../networking?workspace=staging` style addresses
-  (exact shape to be fixed in the API design).
+- Workspaces have their own URLs: `.../acme/networking/staging`, with
+  `.../acme/networking` meaning the `default` workspace. The HTTP backend
+  protocol has no workspace support, so stock binaries switch workspaces by
+  changing the address (`TF_HTTP_ADDRESS` or `-backend-config`) and running
+  `init -reconfigure`.
 
 ### Native mode (`tofugraph` CLI)
 
@@ -127,8 +130,8 @@ limited to the caller's tenants and paginated.
 ## Acceptance for v1
 
 1. A real `tofu` and a real `terraform` (latest releases) can `init`, `plan`,
-   `apply`, `destroy` and use workspaces against the HTTP backend, using only
-   local providers (`terraform_data`, `random`, `null`), in CI.
+   `apply`, `destroy`, `force-unlock` and use per-workspace URLs against the
+   HTTP backend, using only local providers (`terraform_data`), in CI.
 2. Two `tofugraph apply` runs that change disjoint resources in the same state
    both succeed; two that change the same resource give one success and one 409.
 3. Every state written can be exported, and the export is semantically

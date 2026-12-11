@@ -6,5 +6,76 @@ and filter it, see the blast radius of a change, and run several applies on the
 same state at once. It works as a drop-in `backend "http"` for stock `tofu` and
 `terraform`.
 
-Status: design stage. See [docs/spec.md](docs/spec.md) and
-[docs/architecture.md](docs/architecture.md).
+Status: early development. The state server and HTTP backend work; search,
+transactions and the client CLI are in progress. See
+[docs/spec.md](docs/spec.md) and [docs/architecture.md](docs/architecture.md).
+
+## Install
+
+```sh
+go install github.com/tofugraph/tofugraph/cmd/tofugraph@latest
+```
+
+or build the container image with `docker build -t tofugraph .`.
+Tofugraph is a single static binary with no C code and no external services:
+all data lives in one database file.
+
+## Run
+
+```sh
+# Create the first admin key (the server must not be running yet).
+tofugraph keys create --admin --db tofugraph.db
+
+# Start the server.
+tofugraph serve --db tofugraph.db --addr :8080
+```
+
+Create a key for each tenant with the admin key:
+
+```sh
+export TOFUGRAPH_URL=http://localhost:8080
+export TOFUGRAPH_API_KEY=tfg_...   # the admin key
+tofugraph keys create --tenant acme --name ci
+```
+
+`tofugraph serve -h` lists every flag. The main settings:
+
+| Flag | Environment | Default |
+|---|---|---|
+| `--addr` | `TOFUGRAPH_ADDR` | `:8080` |
+| `--db` | `TOFUGRAPH_DB` | `tofugraph.db` |
+| `--encryption-key-file` | `TOFUGRAPH_ENCRYPTION_KEY_FILE` or `TOFUGRAPH_ENCRYPTION_KEY` | off |
+| `--tls-cert`, `--tls-key` | `TOFUGRAPH_TLS_CERT`, `TOFUGRAPH_TLS_KEY` | off |
+
+With an encryption key (32 bytes as 64 hex digits or base64, for example from
+`openssl rand -hex 32`), every stored state revision, resource instance and
+output is encrypted with AES-256-GCM.
+
+## Use it from OpenTofu or Terraform
+
+```hcl
+terraform {
+  backend "http" {
+    address        = "https://tofugraph.example.com/acme/networking"
+    lock_address   = "https://tofugraph.example.com/acme/networking/lock"
+    unlock_address = "https://tofugraph.example.com/acme/networking/lock"
+    username       = "tofugraph"
+  }
+}
+```
+
+Pass the API key as the password through `TF_HTTP_PASSWORD`. The username can
+be anything, but must not be empty. See [docs/http-backend.md](docs/http-backend.md)
+for workspaces, locking and state history.
+
+## Develop
+
+```sh
+go test ./...
+# End-to-end tests against real binaries:
+TOFU_BIN=$(which tofu) TERRAFORM_BIN=$(which terraform) go test -tags e2e ./e2e/
+```
+
+## License
+
+MIT
