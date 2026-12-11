@@ -66,3 +66,13 @@ unlock for clients configured with `lock_method` and `unlock_method`.
 
 Every write is recorded as a transaction listing the resource instances it
 created, updated or deleted, and in the audit log.
+
+## Transactions
+
+The `tofugraph` CLI runs stock binaries inside a transaction by appending the
+transaction id to the password: `TF_HTTP_PASSWORD=KEY#TRANSACTION_ID`. Requests
+with such a password read and write the transaction rather than the live
+state, and lock requests succeed without taking the state lock, because the
+transaction is checked for conflicts per resource when it is committed. For
+this to work the backend block must not set `password` itself; leave it to
+`TF_HTTP_PASSWORD`.

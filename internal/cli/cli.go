@@ -28,19 +28,34 @@ var Version = "dev"
 
 const usage = `tofugraph is a state server for OpenTofu and Terraform.
 
-Usage:
-  tofugraph serve [flags]                 run the server
-  tofugraph keys create --tenant NAME     create an API key
-  tofugraph keys create --admin           create an admin API key
-  tofugraph keys list                     list API keys
-  tofugraph keys delete ID                delete an API key
-  tofugraph version                       print the version
+Server:
+  tofugraph serve [flags]                     run the server
+  tofugraph keys create --tenant NAME         create an API key
+  tofugraph keys create --admin               create an admin API key
+  tofugraph keys list | keys delete ID        list or delete API keys
+
+Runs (wrap tofu or terraform in a transaction):
+  tofugraph plan [--out FILE] [-- ARGS]       plan and reserve the planned changes
+  tofugraph apply [FILE] [-- ARGS]            apply a saved plan (or plan and apply),
+                                              then commit with a per-resource check
+
+State:
+  tofugraph resources [--where EXPR] [...]    search resource instances
+  tofugraph resources summary --by type       count instances by type, module, ...
+  tofugraph blast-radius ADDRESS              list what depends on a resource
+  tofugraph states list | show | revisions    list states and their history
+  tofugraph states import NAME FILE           import a .tfstate file
+  tofugraph states export NAME                write a state to stdout
+  tofugraph tx list | logs ID | abort ID      inspect and abort transactions
+
+  tofugraph version                           print the version
 
 Run "tofugraph COMMAND -h" for the flags of a command.
 
-The keys commands work on a running server through TOFUGRAPH_URL and an
-admin key in TOFUGRAPH_API_KEY, or directly on a stopped server's
-database with --db.
+Client commands read TOFUGRAPH_URL and TOFUGRAPH_API_KEY. The state is
+taken from --state TENANT/STATE[/WORKSPACE], TOFUGRAPH_STATE, or the
+working directory's http backend address. The keys commands can also
+work directly on a stopped server's database with --db.
 `
 
 // Run runs the command line args (without the program name) and returns
@@ -56,6 +71,18 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		err = runServe(args[1:], stderr)
 	case "keys":
 		err = runKeys(args[1:], stdout, stderr)
+	case "plan":
+		err = runPlan(args[1:], stdout, stderr)
+	case "apply":
+		err = runApply(args[1:], stdout, stderr)
+	case "resources":
+		err = runResources(args[1:], stdout, stderr)
+	case "blast-radius":
+		err = runBlastRadius(args[1:], stdout, stderr)
+	case "states":
+		err = runStates(args[1:], stdout, stderr)
+	case "tx":
+		err = runTx(args[1:], stdout, stderr)
 	case "version", "--version":
 		fmt.Fprintln(stdout, "tofugraph", Version)
 	case "help", "-h", "--help":

@@ -88,7 +88,373 @@ paths:
         "401": {$ref: "#/components/responses/Error"}
         "403": {$ref: "#/components/responses/Error"}
         "404": {$ref: "#/components/responses/Error"}
+  /api/v1/states:
+    get:
+      summary: List states
+      description: States of the key's tenant, or of `tenant` for admin keys.
+      parameters:
+        - {name: tenant, in: query, schema: {type: string}}
+        - {$ref: "#/components/parameters/Limit"}
+        - {$ref: "#/components/parameters/Cursor"}
+      responses:
+        "200":
+          description: A page of states.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/StatePage"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+  /api/v1/states/{tenant}/{state}/{workspace}:
+    parameters:
+      - $ref: "#/components/parameters/Tenant"
+      - $ref: "#/components/parameters/State"
+      - $ref: "#/components/parameters/Workspace"
+    get:
+      summary: Get a state
+      responses:
+        "200":
+          description: The state's metadata and its lock, if held.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/StateMeta"
+                  - type: object
+                    properties:
+                      lock: {type: object, description: Lock information as sent by the client.}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/v1/states/{tenant}/{state}/{workspace}/revisions:
+    parameters:
+      - $ref: "#/components/parameters/Tenant"
+      - $ref: "#/components/parameters/State"
+      - $ref: "#/components/parameters/Workspace"
+    get:
+      summary: List revisions, newest first
+      parameters:
+        - {$ref: "#/components/parameters/Limit"}
+        - {$ref: "#/components/parameters/Cursor"}
+      responses:
+        "200":
+          description: A page of revisions.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/Revision"}
+                  total: {type: integer}
+                  next_cursor: {type: string}
+  /api/v1/states/{tenant}/{state}/{workspace}/revisions/{n}:
+    parameters:
+      - $ref: "#/components/parameters/Tenant"
+      - $ref: "#/components/parameters/State"
+      - $ref: "#/components/parameters/Workspace"
+      - {name: n, in: path, required: true, schema: {type: integer, minimum: 1}}
+    get:
+      summary: Download a revision
+      responses:
+        "200":
+          description: The state file exactly as it was written.
+          content:
+            application/json: {}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/v1/states/{tenant}/{state}/{workspace}/outputs:
+    parameters:
+      - $ref: "#/components/parameters/Tenant"
+      - $ref: "#/components/parameters/State"
+      - $ref: "#/components/parameters/Workspace"
+    get:
+      summary: List root module outputs
+      parameters:
+        - {$ref: "#/components/parameters/ShowSensitive"}
+      responses:
+        "200":
+          description: Outputs of the latest revision. Sensitive values are shown as "(sensitive)" unless show_sensitive is true.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name: {type: string}
+                        value: {}
+                        type: {}
+                        sensitive: {type: boolean}
+  /api/v1/states/{tenant}/{state}/{workspace}/diff:
+    parameters:
+      - $ref: "#/components/parameters/Tenant"
+      - $ref: "#/components/parameters/State"
+      - $ref: "#/components/parameters/Workspace"
+    get:
+      summary: Resource instances that changed between two revisions
+      parameters:
+        - {name: from, in: query, required: true, schema: {type: integer}}
+        - {name: to, in: query, required: true, schema: {type: integer}}
+      responses:
+        "200":
+          description: Created, updated and deleted instances.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  from: {type: integer}
+                  to: {type: integer}
+                  changes:
+                    type: array
+                    items: {$ref: "#/components/schemas/Change"}
+        "400": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/v1/states/{tenant}/{state}/{workspace}/blast-radius:
+    parameters:
+      - $ref: "#/components/parameters/Tenant"
+      - $ref: "#/components/parameters/State"
+      - $ref: "#/components/parameters/Workspace"
+    get:
+      summary: Everything that depends on an address
+      parameters:
+        - {name: address, in: query, required: true, schema: {type: string}, example: module.vpc.aws_vpc.main}
+      responses:
+        "200":
+          description: Direct and indirect dependents, with their distance from the address.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  address: {type: string}
+                  dependents:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        address: {type: string}
+                        distance: {type: integer}
+        "400": {$ref: "#/components/responses/Error"}
+  /api/v1/states/{tenant}/{state}/{workspace}/transactions:
+    parameters:
+      - $ref: "#/components/parameters/Tenant"
+      - $ref: "#/components/parameters/State"
+      - $ref: "#/components/parameters/Workspace"
+    get:
+      summary: List transactions, newest first
+      parameters:
+        - {name: status, in: query, schema: {type: string, enum: [open, committed, aborted]}}
+        - {$ref: "#/components/parameters/Limit"}
+        - {$ref: "#/components/parameters/Cursor"}
+      responses:
+        "200":
+          description: A page of transactions.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/Transaction"}
+                  total: {type: integer}
+                  next_cursor: {type: string}
+    post:
+      summary: Begin a native transaction
+      description: |
+        Starts a transaction based on the current head revision. Clients run
+        stock `tofu` or `terraform` against it by sending the password
+        `KEY#TRANSACTION_ID`; see docs/http-backend.md.
+      responses:
+        "201":
+          description: The new transaction.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Transaction"}
+  /api/v1/transactions/{id}:
+    parameters:
+      - $ref: "#/components/parameters/TxID"
+    get:
+      summary: Get a transaction with its log
+      responses:
+        "200":
+          description: The transaction.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Transaction"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/v1/transactions/{id}/intent:
+    parameters:
+      - $ref: "#/components/parameters/TxID"
+    put:
+      summary: Record the instances a plan will change
+      description: |
+        Reserves the planned addresses. Fails with 409 if any of them changed
+        since the transaction's base revision, or is reserved by another open
+        transaction on the same state.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [addresses]
+              properties:
+                addresses:
+                  type: array
+                  items: {type: string}
+                  example: [aws_instance.web, 'module.db.aws_db_instance.main["a"]']
+      responses:
+        "200":
+          description: The updated transaction.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Transaction"}
+        "409": {$ref: "#/components/responses/Conflict"}
+  /api/v1/transactions/{id}/commit:
+    parameters:
+      - $ref: "#/components/parameters/TxID"
+    post:
+      summary: Commit a transaction
+      description: |
+        Writes the transaction's state as a new revision. If other commits
+        landed since the base revision, the planned instances are merged into
+        the latest revision instead.
+      responses:
+        "200":
+          description: The committed transaction. Its log lists any warnings.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Transaction"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "423": {$ref: "#/components/responses/Error"}
+  /api/v1/transactions/{id}/abort:
+    parameters:
+      - $ref: "#/components/parameters/TxID"
+    post:
+      summary: Abort a transaction
+      responses:
+        "200":
+          description: The aborted transaction.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Transaction"}
+        "409": {$ref: "#/components/responses/Error"}
+  /api/v1/transactions/{id}/state:
+    parameters:
+      - $ref: "#/components/parameters/TxID"
+    get:
+      summary: Download the state written to a transaction
+      responses:
+        "200":
+          description: The state file.
+          content:
+            application/json: {}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/v1/resources:
+    get:
+      summary: Search resource instances
+      description: Searches every state the key can access.
+      parameters:
+        - $ref: "#/components/parameters/Where"
+        - {name: type, in: query, schema: {type: string}}
+        - {name: module, in: query, schema: {type: string}, example: module.vpc}
+        - {name: provider, in: query, schema: {type: string}}
+        - {name: address, in: query, schema: {type: string}, description: 'Address pattern; "*" matches anything.'}
+        - {name: state, in: query, schema: {type: string}}
+        - {name: workspace, in: query, schema: {type: string}}
+        - {name: tenant, in: query, schema: {type: string}}
+        - {$ref: "#/components/parameters/ShowSensitive"}
+        - {$ref: "#/components/parameters/Limit"}
+        - {$ref: "#/components/parameters/Cursor"}
+      responses:
+        "200":
+          description: A page of instances.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/Resource"}
+                  total: {type: integer}
+                  next_cursor: {type: string}
+        "400": {$ref: "#/components/responses/Error"}
+  /api/v1/resources/summary:
+    get:
+      summary: Count resources by a field
+      parameters:
+        - {name: by, in: query, schema: {type: string, enum: [type, module, provider, mode, state, tenant], default: type}}
+        - $ref: "#/components/parameters/Where"
+        - {name: type, in: query, schema: {type: string}}
+        - {name: module, in: query, schema: {type: string}}
+        - {name: provider, in: query, schema: {type: string}}
+        - {name: state, in: query, schema: {type: string}}
+        - {name: tenant, in: query, schema: {type: string}}
+      responses:
+        "200":
+          description: One row per group.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  by: {type: string}
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        key: {type: string}
+                        resources: {type: integer}
+                        instances: {type: integer}
+        "400": {$ref: "#/components/responses/Error"}
+  /api/v1/audit:
+    get:
+      summary: Read the audit log, newest first (admin)
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 10000, default: 100}}
+      responses:
+        "200":
+          description: Audit events.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        time: {type: string, format: date-time}
+                        actor: {type: string}
+                        action: {type: string}
+                        state: {type: string}
+                        detail: {type: string}
+        "403": {$ref: "#/components/responses/Error"}
 components:
+  parameters:
+    Tenant: {name: tenant, in: path, required: true, schema: {type: string}}
+    State: {name: state, in: path, required: true, schema: {type: string}}
+    Workspace: {name: workspace, in: path, required: true, schema: {type: string, example: default}}
+    TxID: {name: id, in: path, required: true, schema: {type: string}}
+    Limit: {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 1000, default: 100}}
+    Cursor: {name: cursor, in: query, schema: {type: string}, description: The next_cursor of the previous page.}
+    ShowSensitive: {name: show_sensitive, in: query, schema: {type: boolean, default: false}}
+    Where:
+      name: where
+      in: query
+      schema: {type: string}
+      description: |
+        CEL filter evaluated against each instance, for example
+        `type == "aws_instance" && attrs.instance_type == "t3.micro"`.
+        Variables: tenant, state, workspace, address, resource, module, mode,
+        type, name, provider, index, deposed, status, attrs, dependencies.
   securitySchemes:
     bearer:
       type: http
@@ -97,6 +463,103 @@ components:
       type: http
       scheme: basic
   schemas:
+    StateMeta:
+      type: object
+      properties:
+        tenant: {type: string}
+        state: {type: string}
+        workspace: {type: string}
+        revision: {type: integer}
+        serial: {type: integer}
+        lineage: {type: string}
+        terraform_version: {type: string}
+        resources: {type: integer}
+        instances: {type: integer}
+        deleted: {type: boolean}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    StatePage:
+      type: object
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/StateMeta"}
+        total: {type: integer}
+        next_cursor: {type: string}
+    Revision:
+      type: object
+      properties:
+        number: {type: integer}
+        serial: {type: integer}
+        lineage: {type: string}
+        size: {type: integer}
+        sha256: {type: string}
+        tx_id: {type: string}
+        actor: {type: string}
+        created_at: {type: string, format: date-time}
+    Change:
+      type: object
+      properties:
+        key: {type: string, example: aws_instance.web}
+        action: {type: string, enum: [create, update, delete]}
+    Conflict:
+      type: object
+      properties:
+        address: {type: string}
+        tx_id: {type: string}
+        reason: {type: string, enum: [committed, open]}
+    Transaction:
+      type: object
+      properties:
+        id: {type: string}
+        state:
+          type: object
+          properties:
+            tenant: {type: string}
+            state: {type: string}
+            workspace: {type: string}
+        kind: {type: string, enum: [http, native, delete]}
+        status: {type: string, enum: [open, committed, aborted]}
+        base_revision: {type: integer}
+        revision: {type: integer}
+        changes:
+          type: array
+          items: {$ref: "#/components/schemas/Change"}
+        intent:
+          type: array
+          items: {type: string}
+        log:
+          type: array
+          items:
+            type: object
+            properties:
+              time: {type: string, format: date-time}
+              level: {type: string, enum: [info, warn]}
+              message: {type: string}
+        actor: {type: string}
+        created_at: {type: string, format: date-time}
+        committed_at: {type: string, format: date-time}
+        aborted_at: {type: string, format: date-time}
+    Resource:
+      type: object
+      properties:
+        tenant: {type: string}
+        state: {type: string}
+        workspace: {type: string}
+        address: {type: string}
+        resource: {type: string}
+        module: {type: string}
+        mode: {type: string, enum: [managed, data]}
+        type: {type: string}
+        name: {type: string}
+        provider: {type: string}
+        index: {}
+        deposed: {type: string}
+        status: {type: string}
+        attrs: {type: object}
+        dependencies:
+          type: array
+          items: {type: string}
     APIKey:
       type: object
       properties:
@@ -114,3 +577,14 @@ components:
       content:
         application/json:
           schema: {$ref: "#/components/schemas/Error"}
+    Conflict:
+      description: The transaction overlaps another one.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error: {type: string}
+              conflicts:
+                type: array
+                items: {$ref: "#/components/schemas/Conflict"}

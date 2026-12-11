@@ -100,15 +100,19 @@ export TOFUGRAPH_URL=https://tofugraph.example.com
 export TOFUGRAPH_API_KEY=...
 tofugraph plan  --out plan.tfplan    # creates a transaction, runs tofu plan
 tofugraph apply plan.tfplan          # runs tofu apply, commits per resource
+tofugraph apply -auto-approve        # plan and apply in one go
 tofugraph resources --where 'type == "aws_instance" && !has(attrs.tags)'
 tofugraph resources summary --by type      # counts per type, module, provider
 tofugraph blast-radius module.vpc.aws_vpc.main
-tofugraph states import --name networking terraform.tfstate
-tofugraph states export networking > terraform.tfstate
+tofugraph states import acme/networking terraform.tfstate
+tofugraph states export acme/networking > terraform.tfstate
 tofugraph tx list | tx logs <id> | tx abort <id>
 ```
 
-The CLI picks `tofu`, then `terraform`, unless `TF_CMD` is set.
+The CLI picks `tofu`, then `terraform`, unless `TF_CMD` is set. It finds the
+state from `--state`, `TOFUGRAPH_STATE` or the backend address saved by
+`init`. Arguments after `--` go to `tofu plan`, for example
+`tofugraph plan -- -var env=prod`.
 
 ### Search and filters
 
