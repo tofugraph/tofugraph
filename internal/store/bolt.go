@@ -32,13 +32,15 @@ var (
 	bucketEdges     = []byte("edges")     // stateKey \0 from \0 to -> ""
 	bucketRevEdges  = []byte("revedges")  // stateKey \0 to \0 from -> ""
 	bucketTxs       = []byte("txs")       // stateKey \0 tx id -> Tx
+	bucketTxIndex   = []byte("txindex")   // tx id -> stateKey
+	bucketTxState   = []byte("txstate")   // tx id -> sealed state written by an open transaction
 	bucketLocks     = []byte("locks")     // stateKey -> Lock
 	bucketKeys      = []byte("apikeys")   // sha256(secret) hex -> APIKey
 	bucketAudit     = []byte("audit")     // unix nanos + random -> AuditEvent
 
 	allBuckets = [][]byte{
 		bucketMeta, bucketStates, bucketRevisions, bucketRevMeta, bucketInstances,
-		bucketOutputs, bucketEdges, bucketRevEdges, bucketTxs, bucketLocks,
+		bucketOutputs, bucketEdges, bucketRevEdges, bucketTxs, bucketTxIndex, bucketTxState, bucketLocks,
 		bucketKeys, bucketAudit,
 	}
 )
@@ -322,7 +324,7 @@ func (b *Bolt) Commit(ref StateRef, data []byte, opts CommitOptions) (Tx, error)
 	}
 	kind := opts.Kind
 	if kind == "" {
-		kind = "http"
+		kind = TxKindHTTP
 	}
 	var result Tx
 	err = b.db.Update(func(tx *bolt.Tx) error {
@@ -338,78 +340,91 @@ func (b *Bolt) Commit(ref StateRef, data []byte, opts CommitOptions) (Tx, error)
 			return err
 		}
 		now := b.now()
-		changes := tfstate.Diff(prev, next)
-		if changes == nil {
-			changes = []tfstate.Change{}
-		}
-
-		// Revision.
-		var lastRev uint64
-		if exists {
-			lastRev = meta.Revision
-		}
-		// Revision numbers keep increasing across deletes, because a
-		// deleted state keeps its head revision number.
-		rev := lastRev + 1
-		sealed, err := b.seal.seal(data, true)
-		if err != nil {
-			return err
-		}
-		if err := tx.Bucket(bucketRevisions).Put(revKey(ref, rev), sealed); err != nil {
-			return err
-		}
-		sum := sha256.Sum256(data)
-		txID := newID(now)
-		if err := putJSON(tx.Bucket(bucketRevMeta), revKey(ref, rev), Revision{
-			Number: rev, Serial: next.Serial, Lineage: next.Lineage, Size: len(data),
-			SHA256: hex.EncodeToString(sum[:]), TxID: txID, Actor: opts.Actor, CreatedAt: now,
-		}); err != nil {
-			return err
-		}
-
-		// Graph: instances (incremental), outputs and edges (rebuilt).
-		if err := b.writeGraph(tx, ref, prev, next, changes); err != nil {
-			return err
-		}
-
-		// State head.
-		created := now
-		if exists {
-			created = meta.CreatedAt
-		}
-		resources := 0
-		instances := 0
-		for _, r := range next.Resources {
-			resources++
-			instances += len(r.Instances)
-		}
-		meta = StateMeta{
-			StateRef: ref, Revision: rev, Serial: next.Serial, Lineage: next.Lineage,
-			TerraformVersion: next.TerraformVersion, Resources: resources, Instances: instances,
-			CreatedAt: created, UpdatedAt: now,
-		}
-		if err := putJSON(tx.Bucket(bucketStates), stateKey(ref), meta); err != nil {
-			return err
-		}
-
-		// Transaction record.
-		var base uint64
+		rec := Tx{ID: newID(now), State: ref, Kind: kind, Actor: opts.Actor, CreatedAt: now}
 		if prev != nil {
-			base = lastRev
+			rec.BaseRevision = meta.Revision
 		}
-		result = Tx{
-			ID: txID, State: ref, Kind: kind, Status: "committed", BaseRevision: base,
-			Revision: rev, Changes: changes, Actor: opts.Actor, CreatedAt: now, CommittedAt: now,
-		}
-		if err := putJSON(tx.Bucket(bucketTxs), subKey(ref, txID), result); err != nil {
-			return err
-		}
-		return b.audit(tx, AuditEvent{
-			Time: now, Actor: opts.Actor, Action: "state.write", State: ref.String(),
-			Detail: fmt.Sprintf("revision %d, serial %d, %d changes", rev, next.Serial, len(changes)),
-		})
+		result, err = b.writeRevision(tx, ref, meta, exists, prev, next, data, rec)
+		return err
 	})
 	return result, err
+}
+
+// writeRevision stores data (already decoded as next) as the new head of
+// ref, updates the graph and the state record, and saves rec as a
+// committed transaction.
+func (b *Bolt) writeRevision(tx *bolt.Tx, ref StateRef, meta StateMeta, exists bool, prev, next *tfstate.State, data []byte, rec Tx) (Tx, error) {
+	now := b.now()
+	changes := tfstate.Diff(prev, next)
+	if changes == nil {
+		changes = []tfstate.Change{}
+	}
+
+	// Revision numbers keep increasing across deletes, because a deleted
+	// state keeps its head revision number.
+	var lastRev uint64
+	if exists {
+		lastRev = meta.Revision
+	}
+	rev := lastRev + 1
+	sealed, err := b.seal.seal(data, true)
+	if err != nil {
+		return Tx{}, err
+	}
+	if err := tx.Bucket(bucketRevisions).Put(revKey(ref, rev), sealed); err != nil {
+		return Tx{}, err
+	}
+	sum := sha256.Sum256(data)
+	if err := putJSON(tx.Bucket(bucketRevMeta), revKey(ref, rev), Revision{
+		Number: rev, Serial: next.Serial, Lineage: next.Lineage, Size: len(data),
+		SHA256: hex.EncodeToString(sum[:]), TxID: rec.ID, Actor: rec.Actor, CreatedAt: now,
+	}); err != nil {
+		return Tx{}, err
+	}
+
+	// Graph: instances (incremental), outputs and edges (rebuilt).
+	if err := b.writeGraph(tx, ref, prev, next, changes); err != nil {
+		return Tx{}, err
+	}
+
+	created := now
+	if exists {
+		created = meta.CreatedAt
+	}
+	instances := 0
+	for _, r := range next.Resources {
+		instances += len(r.Instances)
+	}
+	meta = StateMeta{
+		StateRef: ref, Revision: rev, Serial: next.Serial, Lineage: next.Lineage,
+		TerraformVersion: next.TerraformVersion, Resources: len(next.Resources), Instances: instances,
+		CreatedAt: created, UpdatedAt: now,
+	}
+	if err := putJSON(tx.Bucket(bucketStates), stateKey(ref), meta); err != nil {
+		return Tx{}, err
+	}
+
+	rec.Status = TxCommitted
+	rec.Revision = rev
+	rec.Changes = changes
+	rec.CommittedAt = &now
+	if err := putTx(tx, rec); err != nil {
+		return Tx{}, err
+	}
+	return rec, b.audit(tx, AuditEvent{
+		Time: now, Actor: rec.Actor, Action: "state.write", State: ref.String(),
+		Detail: fmt.Sprintf("revision %d, serial %d, %d changes, transaction %s (%s)", rev, next.Serial, len(changes), rec.ID, rec.Kind),
+	})
+}
+
+func putTx(tx *bolt.Tx, rec Tx) error {
+	if rec.Changes == nil {
+		rec.Changes = []tfstate.Change{}
+	}
+	if err := putJSON(tx.Bucket(bucketTxs), subKey(rec.State, rec.ID), rec); err != nil {
+		return err
+	}
+	return tx.Bucket(bucketTxIndex).Put([]byte(rec.ID), stateKey(rec.State))
 }
 
 func (b *Bolt) writeGraph(tx *bolt.Tx, ref StateRef, prev, next *tfstate.State, changes []tfstate.Change) error {
@@ -510,10 +525,9 @@ func (b *Bolt) DeleteState(ref StateRef, opts CommitOptions) error {
 		if err := putJSON(tx.Bucket(bucketStates), stateKey(ref), meta); err != nil {
 			return err
 		}
-		txID := newID(now)
-		if err := putJSON(tx.Bucket(bucketTxs), subKey(ref, txID), Tx{
-			ID: txID, State: ref, Kind: "delete", Status: "committed", BaseRevision: meta.Revision,
-			Changes: []tfstate.Change{}, Actor: opts.Actor, CreatedAt: now, CommittedAt: now,
+		if err := putTx(tx, Tx{
+			ID: newID(now), State: ref, Kind: TxKindDelete, Status: TxCommitted, BaseRevision: meta.Revision,
+			Actor: opts.Actor, CreatedAt: now, CommittedAt: &now,
 		}); err != nil {
 			return err
 		}

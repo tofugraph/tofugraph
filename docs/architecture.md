@@ -52,27 +52,40 @@ kept as bbolt buckets. API responses and CEL filters use the same field names.
 **D7. Two concurrency modes.**
 - *HTTP backend:* whole-state lock, as the protocol requires. Each `POST` still
   becomes a transaction with a per-resource change log.
-- *Native (CLI):* optimistic concurrency. A transaction records the base
-  revision. On commit the server computes the write set (instances whose
-  attributes changed, plus creates and deletes), checks it against
-  transactions committed since the base, and returns 409 with the conflicting
-  transaction ids on overlap. Otherwise it does a three-way merge at instance
-  granularity into a new revision.
+- *Native (CLI):* optimistic concurrency per resource instance. A transaction
+  records its base revision and the instances its plan will change (its
+  intent). Two transactions conflict only when their intents overlap, or when
+  an instance in the intent was changed by a commit after the base revision.
+  Conflicts are answered with 409 and the conflicting addresses and
+  transaction ids.
 
-**D8. How the CLI runs a native transaction (v1).**
-1. `POST /api/v1/states/{id}/tx` gets a transaction id and base revision.
-2. The CLI points `tofu` at a transaction-scoped HTTP backend URL, so the stock
-   binary reads the base revision and writes its result to the transaction,
-   not to the live state. Locking on that URL is a no-op.
-3. `tofu plan -out` and `tofu show -json` give the planned resource changes,
-   which are recorded on the transaction as its intended write set.
-4. `tofu apply` writes the new state to the transaction; the CLI then calls
-   commit, which runs the D7 check and merge.
+**D8. How the CLI runs a native transaction.**
+1. `POST /api/v1/states/{tenant}/{state}/{workspace}/transactions` returns a
+   transaction id and its base revision.
+2. The CLI runs stock `tofu` or `terraform` against the normal backend URL
+   with the password `KEY#TRANSACTION_ID` (through `TF_HTTP_PASSWORD`). The
+   server sees the transaction id and serves the transaction instead of the
+   live state: reads return the base revision (or what the transaction last
+   wrote), writes go to the transaction, and lock requests succeed without
+   locking anything. No backend configuration changes are needed, but the
+   backend block must not hardcode `password`.
+3. `plan -out` then `show -json` give the planned resource changes. Every
+   address with an action other than no-op or read, plus the previous address
+   of moved resources, is sent as the intent. The server checks it at once
+   against commits since the base and against other open transactions, so an
+   overlapping plan fails before anything is applied.
+4. `apply` writes the new state to the transaction, and the CLI commits it.
+   If the head is still the base revision, the transaction's state becomes the
+   next revision as is. Otherwise the server merges: it starts from the head,
+   copies over the instances in the intent, merges root outputs three ways
+   (base, head, transaction), and sets the serial above both. An intent
+   instance changed since the base is a conflict. A changed lineage, or a
+   state deleted after the transaction began, is a conflict too. A held HTTP
+   lock blocks the commit with 423.
 
-Refresh-only attribute drift on resources outside the write set is not treated
-as a conflict; the newest committed value wins. Root outputs are recomputed
-from the merged revision where possible, else taken from the latest commit.
-This is the riskiest part of the design and gets the most tests.
+Attribute drift picked up by refresh on instances outside the intent is not a
+conflict: the newest committed value wins, and the transaction log records a
+warning naming each such instance.
 
 **D9. Subgraph-only planning is v2.** Planning only what changed (using the HCL
 graph and `-target`) is a performance feature for very large states, with real
@@ -93,8 +106,15 @@ CEL (`github.com/google/cel-go`, pure Go). CEL always terminates, and cel-go
 can estimate and cap an expression's cost before running it, which matters
 when any API client can send a filter. It is also what Kubernetes, Envoy and Google Cloud IAM use, and the same language
 will serve pull request policies and approval rules later. Expressions are
-compiled once per request, checked against a cost limit, and evaluated against
-the in-memory graph, filtered to the caller's tenants.
+compiled once per request and evaluated against an in-memory index of each
+state, rebuilt when its head revision changes and filtered to the caller's
+tenants. Filters see the string variables `tenant`, `state`, `workspace`,
+`address`, `resource`, `module`, `mode`, `type`, `name`, `provider`, `deposed`
+and `status`, plus `index`, `attrs` (the instance attributes) and
+`dependencies` (a list of addresses). Sensitive values are masked before
+filtering unless the caller asks to see them. An expression may be at most
+4096 characters and cost at most 100000 by cel-go's runtime estimate; an item
+whose evaluation fails does not match.
 
 **D13. API.** JSON REST under `/api/v1`, described in an OpenAPI file in the
 repo.
@@ -109,10 +129,9 @@ against a live server with only local providers.
 ```
 cmd/tofugraph/        main: serve + CLI subcommands
 internal/tfstate/     parse/emit state v4 JSON, diff, three-way merge
-internal/graph/       resources, instances, dependency edges, blast radius
 internal/store/       store interface + bbolt implementation + migrations
 internal/server/      HTTP backend handlers, REST API, auth
-internal/search/      search endpoints and CEL filter evaluation
+internal/search/      resource index, CEL filters, summaries, blast radius
 internal/cli/         client commands, tofu/terraform runner
 e2e/                  tests that drive real tofu/terraform
 docs/                 spec, architecture, user docs
@@ -123,9 +142,3 @@ lock at `.../lock` and `default` as the workspace when none is given. Names
 are 1 to 128 letters, digits, `.`, `-` and `_`; `lock` is reserved, and
 `api` and `healthz` are not allowed as tenant names. The
 protocol and its client behaviour are described in `docs/http-backend.md`.
-
-## Open questions
-
-1. How strict to be about refresh-only drift in D8 (warn versus ignore).
-2. The exact CEL variables exposed to filters (`type`, `address`, `module`,
-   `attrs`, `state`, ...), and the default cost limit.

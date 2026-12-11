@@ -84,6 +84,8 @@ type harness struct {
 	key   string
 	store *store.Bolt
 	env   []string
+	// stateName is the state the backend points at; "e2e" if empty.
+	stateName string
 }
 
 func runSuite(t *testing.T, bin string) {
@@ -200,7 +202,11 @@ func runSuite(t *testing.T, bin string) {
 // useWorkspace points the backend at a workspace URL through the
 // TF_HTTP_* environment variables both binaries read.
 func (h *harness) useWorkspace(ws string) {
-	addr := h.url + "/acme/e2e"
+	name := h.stateName
+	if name == "" {
+		name = "e2e"
+	}
+	addr := h.url + "/acme/" + name
 	if ws != "" {
 		addr += "/" + ws
 	}

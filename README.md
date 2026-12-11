@@ -6,9 +6,8 @@ and filter it, see the blast radius of a change, and run several applies on the
 same state at once. It works as a drop-in `backend "http"` for stock `tofu` and
 `terraform`.
 
-Status: early development. The state server and HTTP backend work; search,
-transactions and the client CLI are in progress. See
-[docs/spec.md](docs/spec.md) and [docs/architecture.md](docs/architecture.md).
+Status: early development. See [docs/spec.md](docs/spec.md) and
+[docs/architecture.md](docs/architecture.md).
 
 ## Install
 
@@ -67,6 +66,44 @@ terraform {
 Pass the API key as the password through `TF_HTTP_PASSWORD`. The username can
 be anything, but must not be empty. See [docs/http-backend.md](docs/http-backend.md)
 for workspaces, locking and state history.
+
+## Parallel applies with the CLI
+
+With the HTTP backend alone, the whole state is locked during an apply. The
+`tofugraph` CLI wraps `tofu` (or `terraform`, or `TF_CMD`) so that applies on
+the same state run in parallel and only conflict when they change the same
+resource instances:
+
+```sh
+export TOFUGRAPH_URL=https://tofugraph.example.com
+export TOFUGRAPH_API_KEY=tfg_...
+
+tofugraph plan --out plan.tfplan -- -var env=prod
+tofugraph apply plan.tfplan
+```
+
+`plan` reserves the instances the plan will change. If another open plan or a
+newer commit already touches one of them, it fails with a list of the
+conflicting addresses before anything is applied. `apply` runs the saved plan
+and commits it, merging with whatever else was committed in the meantime.
+`tofugraph apply` without a plan file plans and applies in one step. The state
+is taken from the backend address saved by `tofu init`, or from `--state
+TENANT/STATE[/WORKSPACE]`. Leave `password` out of the backend block so the CLI
+can set it.
+
+## Search state
+
+```sh
+tofugraph resources --where 'type == "aws_instance" && attrs.instance_type == "t3.micro"'
+tofugraph resources summary --by provider
+tofugraph blast-radius module.vpc.aws_vpc.main
+tofugraph states revisions acme/networking
+tofugraph states export acme/networking > terraform.tfstate
+```
+
+Filters are [CEL](https://cel.dev) expressions. Add `-o json` to any command
+for JSON output. The REST API behind these commands is described in
+[docs/openapi.yaml](docs/openapi.yaml).
 
 ## Develop
 

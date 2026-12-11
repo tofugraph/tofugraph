@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tofugraph/tofugraph/internal/search"
 	"github.com/tofugraph/tofugraph/internal/store"
 	"github.com/tofugraph/tofugraph/internal/tfstate"
 )
@@ -37,6 +38,7 @@ type Config struct {
 // Server handles HTTP requests.
 type Server struct {
 	store   store.Store
+	index   *search.Index
 	noAuth  bool
 	maxSize int64
 	log     *slog.Logger
@@ -47,6 +49,7 @@ type Server struct {
 func New(cfg Config) *Server {
 	s := &Server{
 		store:   cfg.Store,
+		index:   search.NewIndex(cfg.Store),
 		noAuth:  cfg.NoAuth,
 		maxSize: cfg.MaxStateSize,
 		log:     cfg.Logger,
@@ -62,6 +65,7 @@ func New(cfg Config) *Server {
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
+	s.routes()
 	s.mux.HandleFunc("GET /api/v1/keys", s.admin(s.listKeys))
 	s.mux.HandleFunc("POST /api/v1/keys", s.admin(s.createKey))
 	s.mux.HandleFunc("DELETE /api/v1/keys/{id}", s.admin(s.deleteKey))
@@ -93,19 +97,27 @@ func (r *statusRecorder) WriteHeader(code int) {
 
 // Authentication.
 
-// authenticate returns the API key of the request. The key is read from
-// the basic-auth password (what the HTTP backend sends) or from an
-// "Authorization: Bearer" header.
-func (s *Server) authenticate(r *http.Request) (store.APIKey, int, error) {
-	if s.noAuth {
-		return store.APIKey{ID: "no-auth", Name: "no-auth", Tenant: store.AllTenants}, 0, nil
-	}
-	secret := ""
+// credentials returns the secret the request carries, from the basic-auth
+// password (what the HTTP backend sends) or an "Authorization: Bearer"
+// header. A secret of the form KEY#TXID also names a transaction: the
+// tofugraph CLI sends that so that a stock binary's backend reads and
+// writes go to the transaction instead of the live state.
+func credentials(r *http.Request) (secret, txID string) {
 	if _, pw, ok := r.BasicAuth(); ok {
 		secret = pw
 	} else if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		secret = strings.TrimPrefix(h, "Bearer ")
 	}
+	secret, txID, _ = strings.Cut(secret, "#")
+	return secret, txID
+}
+
+// authenticate returns the API key of the request.
+func (s *Server) authenticate(r *http.Request) (store.APIKey, int, error) {
+	if s.noAuth {
+		return store.APIKey{ID: "no-auth", Name: "no-auth", Tenant: store.AllTenants}, 0, nil
+	}
+	secret, _ := credentials(r)
 	if secret == "" {
 		return store.APIKey{}, http.StatusUnauthorized, errors.New("an API key is required")
 	}
@@ -186,6 +198,10 @@ func (s *Server) handleBackend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor := key.ID
+	if _, txID := credentials(r); txID != "" {
+		s.handleTxBackend(w, r, ref, lock, txID)
+		return
+	}
 	if lock {
 		switch r.Method {
 		case "LOCK", http.MethodPost, http.MethodPut:
@@ -242,26 +258,35 @@ func (s *Server) getState(w http.ResponseWriter, r *http.Request, ref store.Stat
 	}
 }
 
-func (s *Server) putState(w http.ResponseWriter, r *http.Request, ref store.StateRef, actor string) {
+// readStateBody reads and checks an uploaded state file.
+func (s *Server) readStateBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.maxSize))
 	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
 			writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("state is larger than %d bytes", s.maxSize))
-			return
+			return nil, false
 		}
 		writeError(w, http.StatusBadRequest, "reading request body: "+err.Error())
-		return
+		return nil, false
 	}
 	if want := r.Header.Get("Content-MD5"); want != "" {
 		sum := md5.Sum(data)
 		if base64.StdEncoding.EncodeToString(sum[:]) != want {
 			writeError(w, http.StatusBadRequest, "Content-MD5 does not match the request body")
-			return
+			return nil, false
 		}
 	}
 	if _, err := tfstate.Parse(data); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return nil, false
+	}
+	return data, true
+}
+
+func (s *Server) putState(w http.ResponseWriter, r *http.Request, ref store.StateRef, actor string) {
+	data, ok := s.readStateBody(w, r)
+	if !ok {
 		return
 	}
 	tx, err := s.store.Commit(ref, data, store.CommitOptions{LockID: r.URL.Query().Get("ID"), Actor: actor})

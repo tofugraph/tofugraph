@@ -137,19 +137,72 @@ type Output struct {
 	Sensitive bool            `json:"sensitive,omitempty"`
 }
 
-// Tx is a recorded change to a state.
+// Transaction kinds.
+const (
+	TxKindHTTP   = "http"   // a write through the HTTP backend
+	TxKindNative = "native" // a transaction run by the tofugraph CLI
+	TxKindDelete = "delete" // a state deletion
+)
+
+// Transaction statuses.
+const (
+	TxOpen      = "open"
+	TxCommitted = "committed"
+	TxAborted   = "aborted"
+)
+
+// Tx is a change to a state. HTTP backend writes are committed at once.
+// Native transactions stay open while the CLI plans and applies, and are
+// committed with a per-instance conflict check.
 type Tx struct {
 	ID           string           `json:"id"`
 	State        StateRef         `json:"state"`
-	Kind         string           `json:"kind"`   // "http" for HTTP backend writes, "delete"
-	Status       string           `json:"status"` // "committed"
+	Kind         string           `json:"kind"`
+	Status       string           `json:"status"`
 	BaseRevision uint64           `json:"base_revision"`
-	Revision     uint64           `json:"revision"`
-	Changes      []tfstate.Change `json:"changes"`
+	Revision     uint64           `json:"revision,omitempty"` // revision written by the commit
+	Changes      []tfstate.Change `json:"changes"`            // instances changed by the commit
+	Intent       []string         `json:"intent,omitempty"`   // instance keys the plan will change
+	HasIntent    bool             `json:"has_intent,omitempty"`
+	Log          []TxLogEntry     `json:"log,omitempty"`
 	Actor        string           `json:"actor"`
 	CreatedAt    time.Time        `json:"created_at"`
-	CommittedAt  time.Time        `json:"committed_at"`
+	CommittedAt  *time.Time       `json:"committed_at,omitempty"`
+	AbortedAt    *time.Time       `json:"aborted_at,omitempty"`
 }
+
+// TxLogEntry is one line of a transaction's log.
+type TxLogEntry struct {
+	Time    time.Time `json:"time"`
+	Level   string    `json:"level"` // "info" or "warn"
+	Message string    `json:"message"`
+}
+
+// Conflict is one instance that a transaction wants to change and that
+// another transaction has changed or is about to change.
+type Conflict struct {
+	Address string `json:"address"`
+	TxID    string `json:"tx_id"`
+	Reason  string `json:"reason"` // "committed" or "open"
+}
+
+// ConflictError is returned when a transaction overlaps another one.
+type ConflictError struct {
+	Conflicts []Conflict
+	Message   string
+}
+
+func (e *ConflictError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	return fmt.Sprintf("%d conflicting instances, first %s (transaction %s, %s)",
+		len(e.Conflicts), e.Conflicts[0].Address, e.Conflicts[0].TxID, e.Conflicts[0].Reason)
+}
+
+// ErrTxNotOpen is returned for changes to a transaction that is already
+// committed or aborted.
+var ErrTxNotOpen = errors.New("transaction is not open")
 
 // Lock is a whole-state lock taken through the HTTP backend. Info is the
 // lock information the client sent, returned unchanged to other clients.
@@ -222,6 +275,28 @@ type Store interface {
 	ListEdges(ref StateRef) ([]tfstate.Edge, error)
 	// ListTransactions returns the transactions of a state, oldest first.
 	ListTransactions(ref StateRef) ([]Tx, error)
+
+	// BeginTx opens a native transaction on the current head of a state.
+	BeginTx(ref StateRef, actor string) (Tx, error)
+	// GetTx returns a transaction by ID.
+	GetTx(id string) (Tx, error)
+	// SetTxIntent records the instance keys the transaction's plan will
+	// change. It fails with *ConflictError if any of them was changed
+	// since the transaction's base revision, or is in the intent of
+	// another open transaction on the same state.
+	SetTxIntent(id string, keys []string) (Tx, error)
+	// WriteTxState stores the state the transaction has produced so far.
+	WriteTxState(id string, data []byte) error
+	// ReadTxState returns the transaction's state: what it has written,
+	// or else its base revision. ErrNotFound means the state is empty.
+	ReadTxState(id string) ([]byte, error)
+	// CommitTx merges the transaction into the head of its state. It
+	// fails with *ConflictError if an instance in its intent was changed
+	// since its base revision, and with *LockedError if the state is
+	// locked through the HTTP backend.
+	CommitTx(id string, actor string) (Tx, error)
+	// AbortTx abandons an open transaction.
+	AbortTx(id string, actor string) (Tx, error)
 
 	// Lock takes the state lock. Taking a lock again with the same ID
 	// succeeds. It fails with *LockedError if another lock is held.
