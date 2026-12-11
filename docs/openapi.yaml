@@ -1,0 +1,116 @@
+openapi: 3.1.0
+info:
+  title: Tofugraph API
+  version: v1
+  license:
+    name: MIT
+    identifier: MIT
+  description: |
+    The REST API of a Tofugraph server. Authenticate with an API key as a
+    bearer token (`Authorization: Bearer tfg_...`) or as the basic-auth
+    password. The HTTP backend endpoints, /{tenant}/{state}[/{workspace}],
+    are described in docs/http-backend.md.
+servers:
+  - url: http://localhost:8080
+security:
+  - bearer: []
+  - basic: []
+paths:
+  /healthz:
+    get:
+      summary: Health check
+      security: []
+      responses:
+        "200":
+          description: The server is up.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: {type: string, example: ok}
+  /api/v1/keys:
+    get:
+      summary: List API keys (admin)
+      responses:
+        "200":
+          description: Every API key. Secrets are never returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  keys:
+                    type: array
+                    items: {$ref: "#/components/schemas/APIKey"}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+    post:
+      summary: Create an API key (admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenant]
+              properties:
+                tenant:
+                  type: string
+                  description: Tenant the key can access, or "*" for an admin key.
+                name:
+                  type: string
+      responses:
+        "201":
+          description: The new key. The secret is shown only in this response.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/APIKey"
+                  - type: object
+                    properties:
+                      secret: {type: string, example: tfg_...}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+  /api/v1/keys/{id}:
+    delete:
+      summary: Delete an API key (admin)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "204":
+          description: Deleted.
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+    basic:
+      type: http
+      scheme: basic
+  schemas:
+    APIKey:
+      type: object
+      properties:
+        id: {type: string, example: key_01jf2x9c4kq8p3m7n5r6t0v2wz}
+        name: {type: string}
+        tenant: {type: string, description: 'A tenant name, or "*" for an admin key.'}
+        created_at: {type: string, format: date-time}
+    Error:
+      type: object
+      properties:
+        error: {type: string}
+  responses:
+    Error:
+      description: An error.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
