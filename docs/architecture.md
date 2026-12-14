@@ -1,0 +1,73 @@
+# Architecture
+
+Tofugraph is one Cloudflare Worker and three Durable Object classes, all
+using the SQLite storage backend. It needs no other Cloudflare product.
+
+```
+ tofu / terraform / tofugraph CLI
+              |
+              v
+   Worker (authentication, routing)
+     |            |              |
+     v            v              v
+  StateDO      TenantDO        RootDO
+  one per      one per         one, named "root"
+  tenant/state/workspace
+```
+
+## Worker
+
+The Worker authenticates each request and forwards it to the right Durable
+Object. Keys are looked up by their SHA-256 hash in the tenant's (or the
+root's) Durable Object and cached in the isolate for a minute. The root key
+is compared with the `TOFUGRAPH_ROOT_KEY_SHA256` secret. Tenant-wide searches
+fan out to the tenant's states a few at a time and page through them with a
+cursor.
+
+## StateDO
+
+One instance per `tenant/state/workspace`, addressed by name. Because a
+Durable Object handles its requests one at a time and its SQLite
+transactions are synchronous, locking, reservations and commits need no
+further coordination. Its tables:
+
+- `revisions` and `revision_chunks`: every revision, gzip-compressed and
+  optionally encrypted, in 1 MiB chunks to stay under the row size limit.
+- `instances`: one row per resource instance of the current revision, with
+  its address, type, module, provider, attributes (optionally encrypted),
+  sensitive paths and a fingerprint. Rows are updated only for instances
+  whose fingerprint changed, which keeps writes small for large states.
+  Removed instances are kept as tombstones while open transactions may need
+  them.
+- `edges`: dependencies between resources, for blast-radius queries.
+- `outputs`, `lock`, `transactions`, `reservations` and `tx_state`.
+
+A daily alarm expires old transactions and applies the retention policy.
+
+## TenantDO
+
+One instance per tenant. It holds the tenant's API keys, its retention
+policy, a catalog of its states (updated by each StateDO after a write) and
+its audit log.
+
+## RootDO
+
+A single instance that lists tenants and holds admin keys.
+
+## Deployment
+
+`tofugraph deploy` uses the Cloudflare API through the official
+[`cloudflare`](https://www.npmjs.com/package/cloudflare) TypeScript SDK. It
+uploads the bundled Worker as an ES module, binds the three Durable Object
+classes, applies any new Durable Object migrations listed in
+`src/manifest.ts`, keeps existing secrets, and turns on the `workers.dev`
+route.
+
+## Limits on the Workers Free plan
+
+The Free plan allows 100,000 requests a day, 5 GB of Durable Object storage,
+and 100,000 Durable Object rows written a day. A typical `tofu apply` makes a
+handful of requests. Writes are incremental, so a revision of a state with
+thousands of instances writes rows only for the instances that changed, plus
+the revision chunks. See [Cloudflare's limits](https://developers.cloudflare.com/durable-objects/platform/limits/)
+for current numbers; the Workers Paid plan raises all of them.

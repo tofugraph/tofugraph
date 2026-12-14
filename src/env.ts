@@ -1,0 +1,24 @@
+import type { StateDO } from "./do/state";
+import type { TenantDO } from "./do/tenant";
+import type { RootDO } from "./do/root";
+
+export interface Env {
+  STATE: DurableObjectNamespace<StateDO>;
+  TENANT: DurableObjectNamespace<TenantDO>;
+  ROOT: DurableObjectNamespace<RootDO>;
+  /** SHA-256 (hex) of the root admin key printed by `tofugraph deploy`. */
+  TOFUGRAPH_ROOT_KEY_SHA256?: string;
+  /** Optional AES-256 key, base64, for encrypting stored state. */
+  TOFUGRAPH_ENCRYPTION_KEY?: string;
+  /** Largest accepted state upload in bytes. Default 32 MiB. */
+  TOFUGRAPH_MAX_STATE_BYTES?: string;
+  /** Hours after which an open transaction is aborted. Default 24. */
+  TOFUGRAPH_TX_TTL_HOURS?: string;
+}
+
+export const DEFAULT_MAX_STATE_BYTES = 32 * 1024 * 1024;
+
+export function maxStateBytes(env: Env): number {
+  const n = Number(env.TOFUGRAPH_MAX_STATE_BYTES);
+  return Number.isFinite(n) && n > 0 ? n : DEFAULT_MAX_STATE_BYTES;
+}

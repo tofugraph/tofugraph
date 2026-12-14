@@ -1,0 +1,33 @@
+# Development
+
+```sh
+npm install
+npm run build       # dist/worker.js and dist/cli.js
+npm run typecheck
+npm test            # unit tests, then end-to-end tests
+npm run dev         # a local server on http://127.0.0.1:8787
+```
+
+The local server and the end-to-end tests run the built Worker in workerd
+through Miniflare, with data kept in memory.
+
+The end-to-end tests drive real `tofu` and `terraform` binaries, found
+through `TOFU_BIN` and `TERRAFORM_BIN` or on `PATH`. Tests for a missing
+binary are skipped.
+
+## Layout
+
+| Path | What |
+| --- | --- |
+| `src/index.ts` | the Worker: authentication and routing |
+| `src/do/` | the Durable Objects |
+| `src/lib/` | state parsing and merging, search, retention, crypto |
+| `src/cli/` | the `tofugraph` command, including `deploy` |
+| `src/manifest.ts` | compatibility date, bindings and migrations, shared by deploy and tests |
+| `test/` | unit and end-to-end tests |
+
+## Durable Object migrations
+
+Add a new entry to `MIGRATIONS` in `src/manifest.ts` for each change to the
+set of Durable Object classes. Never edit an entry that has been released.
+`tofugraph deploy` applies the entries the deployed Worker has not seen.

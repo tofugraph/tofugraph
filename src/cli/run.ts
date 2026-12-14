@@ -1,0 +1,211 @@
+// Runs OpenTofu or Terraform inside a Tofugraph transaction.
+//
+// plan opens a transaction, runs "plan -out", reads the planned changes
+// with "show -json" and reserves them on the transaction. apply applies
+// the saved plan and commits the transaction, which merges the changed
+// resource instances into the latest state. Two runs that change
+// different resources of one state can therefore plan and apply at the
+// same time.
+
+import { spawn } from "node:child_process";
+import { accessSync, constants, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline/promises";
+import { type StateRef, refString } from "../lib/names";
+import { ApiError, type Client, type Connection, UsageError, apiStatePath, backendAddress, statePath } from "./client";
+
+export interface Tx {
+  id: string;
+  status: string;
+  base_revision: number;
+  revision: number | null;
+  changes: { key: string; action: string }[];
+  intent: string[] | null;
+  log: { level: string; message: string }[];
+}
+
+interface PlanFile {
+  tx_id: string;
+  state: StateRef;
+  url: string;
+}
+
+/** The OpenTofu or Terraform binary: TF_CMD, or tofu, or terraform. */
+export function tfCommand(env = process.env): string {
+  if (env.TF_CMD) return env.TF_CMD;
+  for (const name of ["tofu", "terraform"]) {
+    for (const dir of (env.PATH ?? "").split(":")) {
+      if (!dir) continue;
+      try {
+        accessSync(join(dir, name), constants.X_OK);
+        return join(dir, name);
+      } catch {
+        /* not here */
+      }
+    }
+  }
+  throw new UsageError("neither tofu nor terraform was found on PATH; set TF_CMD");
+}
+
+export const sidecar = (plan: string) => plan + ".tofugraph.json";
+
+/** Returns the instance keys a plan (as "show -json") will change. Reads of data sources are refreshes and are left out. */
+export function plannedChanges(showJson: string): string[] {
+  const p = JSON.parse(showJson) as {
+    resource_changes?: { address: string; previous_address?: string; deposed?: string; change: { actions: string[] } }[];
+  };
+  const seen = new Set<string>();
+  for (const rc of p.resource_changes ?? []) {
+    const a = rc.change.actions;
+    const moved = !!rc.previous_address && rc.previous_address !== rc.address;
+    if (!moved && (a.length === 0 || (a.length === 1 && (a[0] === "no-op" || a[0] === "read")))) continue;
+    seen.add(rc.deposed ? `${rc.address} (deposed ${rc.deposed})` : rc.address);
+    if (moved) seen.add(rc.previous_address!);
+  }
+  return [...seen].sort();
+}
+
+export class Runner {
+  private readonly client: Client;
+  private readonly state: StateRef;
+
+  constructor(
+    conn: Connection,
+    private readonly bin: string,
+    private readonly log: (s: string) => void = (s) => process.stderr.write(s + "\n"),
+  ) {
+    this.client = conn.client;
+    this.state = conn.state!;
+  }
+
+  private txPath(id: string, rest = "") {
+    return `${apiStatePath(this.state)}/transactions/${encodeURIComponent(id)}${rest}`;
+  }
+
+  /** The environment for a run in a transaction: the key is sent as KEY#TXID. */
+  env(txId: string, base = process.env): NodeJS.ProcessEnv {
+    const env = { ...base };
+    const addr = this.client.url + statePath(this.state);
+    if (!base.TF_HTTP_ADDRESS) {
+      env.TF_HTTP_ADDRESS = addr;
+      env.TF_HTTP_LOCK_ADDRESS = addr + "/lock";
+      env.TF_HTTP_UNLOCK_ADDRESS = addr + "/lock";
+    }
+    env.TF_HTTP_USERNAME ||= "tofugraph";
+    env.TF_HTTP_PASSWORD = `${this.client.key}#${txId}`;
+    env.TF_IN_AUTOMATION = "1";
+    return env;
+  }
+
+  /** Runs the binary. With capture, returns its stdout instead of passing it through. */
+  run(txId: string, args: string[], capture = false): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const child = spawn(this.bin, args, { env: this.env(txId), stdio: ["inherit", capture ? "pipe" : "inherit", "inherit"] });
+      const chunks: Buffer[] = [];
+      child.stdout?.on("data", (c: Buffer) => chunks.push(c));
+      child.on("error", reject);
+      child.on("close", (code) => {
+        if (code === 0) resolve(Buffer.concat(chunks).toString("utf8"));
+        else reject(new Error(`${args[0]} exited with status ${code}`));
+      });
+    });
+  }
+
+  private async abort(id: string) {
+    await this.client.json("POST", this.txPath(id, "/abort")).catch(() => undefined);
+  }
+
+  /** Opens a transaction, plans into planPath and reserves the planned changes. */
+  async plan(planPath: string, extra: string[]): Promise<Tx> {
+    if (backendAddress(".").hasPassword) {
+      throw new UsageError(
+        "the backend configuration sets a password; remove it and pass the API key in TOFUGRAPH_API_KEY or TF_HTTP_PASSWORD, so that tofugraph can route the run to its transaction",
+      );
+    }
+    let tx = await this.client.json<Tx>("POST", `${apiStatePath(this.state)}/transactions`);
+    try {
+      await this.run(tx.id, ["plan", "-input=false", `-out=${planPath}`, ...extra]);
+      const keys = plannedChanges(await this.run(tx.id, ["show", "-json", planPath], true));
+      try {
+        tx = await this.client.json<Tx>("PUT", this.txPath(tx.id, "/intent"), { addresses: keys });
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 409) throw new Error(`the plan conflicts with other changes to this state; nothing was applied:\n${e.message}`);
+        throw e;
+      }
+      const pf: PlanFile = { tx_id: tx.id, state: this.state, url: this.client.url };
+      writeFileSync(sidecar(planPath), JSON.stringify(pf, null, 2) + "\n", { mode: 0o600 });
+      this.log(`\ntofugraph: transaction ${tx.id} reserves ${keys.length} planned changes on ${refString(this.state)}.`);
+      return tx;
+    } catch (e) {
+      await this.abort(tx.id);
+      throw e;
+    }
+  }
+
+  /** Applies a saved plan in its transaction and commits the transaction. */
+  async apply(planPath: string, txId: string, extra: string[]): Promise<void> {
+    let applyErr: unknown = null;
+    try {
+      await this.run(txId, ["apply", "-input=false", ...extra, planPath]);
+    } catch (e) {
+      applyErr = e;
+    }
+    // Commit even when apply failed part way: the state it wrote describes what now exists.
+    let tx: Tx;
+    try {
+      tx = await this.client.json<Tx>("POST", this.txPath(txId, "/commit"));
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        throw new Error(`could not commit transaction ${txId}:\n${e.message}\nThe applied state is kept in the transaction; download it with: tofugraph tx state ${txId}`);
+      }
+      throw new Error(`committing transaction ${txId}: ${(e as Error).message}`);
+    }
+    for (const l of tx.log) if (l.level === "warn") this.log(`tofugraph: warning: ${l.message}`);
+    if (tx.revision) this.log(`tofugraph: committed transaction ${txId} as revision ${tx.revision} (${tx.changes.length} instances changed).`);
+    else this.log(`tofugraph: committed transaction ${txId} with no state changes.`);
+    try {
+      unlinkSync(sidecar(planPath));
+    } catch {
+      /* already gone */
+    }
+    if (applyErr) throw new Error(`apply failed: ${(applyErr as Error).message}`);
+  }
+
+  /** Plans, asks for confirmation unless autoApprove, applies and commits. */
+  async planAndApply(extra: string[], autoApprove: boolean): Promise<void> {
+    const dir = mkdtempSync(join(tmpdir(), "tofugraph-"));
+    try {
+      const planPath = join(dir, "plan.tfplan");
+      const tx = await this.plan(planPath, extra);
+      if (!tx.intent?.length) {
+        await this.client.json("POST", this.txPath(tx.id, "/commit")).catch(() => undefined);
+        this.log("tofugraph: no changes to apply.");
+        return;
+      }
+      if (!autoApprove) {
+        const rl = createInterface({ input: process.stdin, output: process.stderr });
+        const answer = await rl.question("\nDo you want to apply this plan? Only 'yes' will be accepted: ");
+        rl.close();
+        if (answer.trim() !== "yes") {
+          await this.abort(tx.id);
+          throw new UsageError("apply cancelled");
+        }
+      }
+      await this.apply(planPath, tx.id, []);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+}
+
+/** Reads the sidecar of a saved plan. */
+export function readPlanFile(planPath: string): PlanFile {
+  let text: string;
+  try {
+    text = readFileSync(sidecar(planPath), "utf8");
+  } catch {
+    throw new UsageError(`${planPath} was not made by tofugraph plan (${sidecar(planPath)} is missing)`);
+  }
+  return JSON.parse(text) as PlanFile;
+}
