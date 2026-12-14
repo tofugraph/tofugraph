@@ -1,12 +1,13 @@
 // The tofugraph command.
 
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { Command, Option } from "commander";
 import { refString } from "../lib/names";
 import { ApiError, type Connection, UsageError, apiStatePath, connect, statePath, tenantOf } from "./client";
 import { deploy } from "./deploy";
 import { Runner, type Tx, readPlanFile, tfCommand } from "./run";
-import { runRunner } from "./runner";
+import { Agent } from "./agent";
+import { executeRun, runRunner, type ClaimedRun } from "./runner";
 
 declare const __VERSION__: string;
 const VERSION = typeof __VERSION__ === "string" ? __VERSION__ : "dev";
@@ -403,20 +404,25 @@ keys
     const c = connect(undefined, false);
     const r = await c.client.json<{ keys: Record<string, unknown>[] }>("GET", `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/keys`);
     if (o.json) return printJson(r.keys);
-    table(r.keys, ["id", "name", "role", "states", "created_at", "created_by"]);
+    table(r.keys, ["id", "name", "role", "states", "repos", "created_at", "created_by"]);
   });
 keys
   .command("create")
   .addOption(tenantOption())
   .requiredOption("--name <name>", "what the key is for, for example ci or alice")
-  .addOption(new Option("--role <role>", "what the key may do").choices(["viewer", "planner", "applier", "admin"]).makeOptionMandatory())
+  .addOption(new Option("--role <role>", "what the key may do").choices(["viewer", "planner", "applier", "admin"]))
   .option("--states <globs...>", "limit the key to these state name globs")
-  .action(async (o: { tenant?: string; name: string; role: string; states?: string[] }) => {
+  .option("--agent", "a key for tofugraph agent, which can only claim pull request runs")
+  .option("--repos <globs...>", "with --agent: the repositories, as OWNER/REPO globs, whose runs the agent takes (default: all)")
+  .action(async (o: { tenant?: string; name: string; role?: string; states?: string[]; agent?: boolean; repos?: string[] }) => {
+    if (o.agent ? o.role || o.states : !o.role) throw new UsageError(o.agent ? "agent keys take --repos, not --role or --states" : "pass --role, or --agent for an agent key");
+    if (o.repos && !o.agent) throw new UsageError("--repos is for agent keys; add --agent");
     const c = connect(undefined, false);
     const r = await c.client.json<{ key: { id: string }; secret: string }>("POST", `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/keys`, {
       name: o.name,
-      role: o.role,
+      role: o.agent ? "agent" : o.role,
       states: o.states ?? null,
+      repos: o.repos ?? null,
     });
     err(`Created key ${r.key.id}. The secret is shown once:`);
     out(r.secret);
@@ -501,14 +507,57 @@ program
 
 program
   .command("runner")
-  .description("run one pull request plan or apply inside a GitHub Actions job (used by the workflow)")
+  .description("run one pull request plan or apply inside a GitHub Actions job (used by the workflow and by tofugraph agent)")
   .option("--run <tenant/id>", "the run (default: TOFUGRAPH_RUN)")
-  .action(async (o: { run?: string }) => {
+  .addOption(new Option("--claimed <file>", "a run tofugraph agent claimed").hideHelp())
+  .action(async (o: { run?: string; claimed?: string }) => {
     const url = process.env.TOFUGRAPH_URL;
     if (!url) throw new UsageError("set TOFUGRAPH_URL to the server's URL");
+    if (o.claimed) {
+      const claimed = JSON.parse(readFileSync(o.claimed, "utf8")) as ClaimedRun;
+      rmSync(o.claimed);
+      return executeRun(claimed, { url, log: err });
+    }
     const run = o.run ?? process.env.TOFUGRAPH_RUN;
     if (!run) throw new UsageError("set TOFUGRAPH_RUN or pass --run");
     await runRunner({ url, run, log: err });
+  });
+
+program
+  .command("agent")
+  .description("run pull request plans and applies on this machine, for repositories with runner: agent")
+  .option("--key <key>", "the agent key (default: TOFUGRAPH_AGENT_KEY)")
+  .option("--concurrency <n>", "how many runs at once", int("--concurrency"), 2)
+  .option("--work-dir <dir>", "where runs are checked out (default: the system's temporary directory)")
+  .action(async (o: { key?: string; concurrency: number; workDir?: string }) => {
+    const url = process.env.TOFUGRAPH_URL;
+    if (!url) throw new UsageError("set TOFUGRAPH_URL to the server's URL");
+    const key = o.key ?? process.env.TOFUGRAPH_AGENT_KEY;
+    if (!key) throw new UsageError("pass --key or set TOFUGRAPH_AGENT_KEY to an agent key");
+    const agent = new Agent({ url, key, concurrency: o.concurrency, workDir: o.workDir, log: err });
+    await agent.start();
+    await new Promise<void>((done) => {
+      let signals = 0;
+      const stop = () => {
+        if (++signals > 1) process.exit(130);
+        err(`tofugraph agent: stopping after ${agent.running} run(s) in progress; press Ctrl-C again to quit now`);
+        void agent.stop().then(done);
+      };
+      process.on("SIGINT", stop);
+      process.on("SIGTERM", stop);
+    });
+  });
+
+program
+  .command("agents")
+  .description("list a tenant's self-hosted agents")
+  .addOption(tenantOption())
+  .addOption(jsonOption())
+  .action(async (o: { tenant?: string; json?: boolean }) => {
+    const c = connect(undefined, false);
+    const r = await c.client.json<{ agents: Record<string, unknown>[] }>("GET", `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/agents`);
+    if (o.json) return printJson(r.agents);
+    table(r.agents, ["id", "name", "connections", "running", "last_seen"]);
   });
 
 const github = program.command("github").description("connect GitHub for pull request plans and applies");
@@ -570,7 +619,7 @@ runs
     if (o.json) return printJson(r.runs);
     table(
       r.runs.map((x) => ({ ...x, pr: `${x.repo}#${x.number}`, sha: String(x.sha).slice(0, 7) })),
-      ["id", "pr", "project", "command", "status", "sha", "actor", "created_at"],
+      ["id", "pr", "project", "command", "executor", "status", "sha", "actor", "created_at"],
     );
   });
 runs

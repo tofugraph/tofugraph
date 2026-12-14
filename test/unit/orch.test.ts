@@ -38,7 +38,10 @@ projects:
   });
 
   it("refuses what the tenant does not allow", () => {
-    expect(() => parseRepoConfig("projects: [{dir: a, state: s}]\nrunner: agent", DEFAULT_CENTRAL)).toThrow(ConfigError);
+    expect(parseRepoConfig("projects: [{dir: a, state: s}]\nrunner: agent", DEFAULT_CENTRAL).runner).toBe("agent");
+    const actionsOnly = parseCentral({ runners: ["actions"] });
+    expect(() => parseRepoConfig("projects: [{dir: a, state: s}]\nrunner: agent", actionsOnly)).toThrow(/not allowed/);
+    expect(() => parseCentral({ runners: ["agent"], runner: "actions" })).toThrow(/runner must be one of runners/);
     expect(() => parseRepoConfig("projects: [{dir: ../a, state: s}]", DEFAULT_CENTRAL)).toThrow(/inside the repository/);
     expect(() => parseRepoConfig("projects: [{dir: a, state: s}, {dir: a, state: t}]", DEFAULT_CENTRAL)).toThrow(/two projects/);
     expect(() => parseRepoConfig("projects: [{dir: a, state: 'x y'}]", DEFAULT_CENTRAL)).toThrow(/state/);

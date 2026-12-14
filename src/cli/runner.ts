@@ -1,6 +1,7 @@
-// tofugraph runner: runs one pull request run inside a GitHub Actions job.
-// It claims the run with the job's OIDC token, plans or applies the project
-// in the run's transaction, and reports the result.
+// tofugraph runner: runs one pull request run. Inside a GitHub Actions job
+// it claims the run with the job's OIDC token; under tofugraph agent it is
+// handed a run the agent claimed. Either way it plans or applies the
+// project in the run's transaction and reports the result.
 
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -13,6 +14,7 @@ import { Runner, tfCommand } from "./run";
 
 export interface ClaimedRun {
   token: string;
+  checkout?: { tarball_url: string; token: string };
   run: {
     id: string;
     tenant: string;
@@ -56,24 +58,37 @@ async function actionsToken(audience: string, env = process.env): Promise<string
   return ((await res.json()) as { value: string }).value;
 }
 
+export const runApiPath = (tenant: string, id: string) => `/api/v1/tenants/${encodeURIComponent(tenant)}/runs/${encodeURIComponent(id)}`;
+
+/** Claims a run with the GitHub Actions job's OIDC token, then runs it in the current directory. */
 export async function runRunner(opts: { url: string; run: string; log: (s: string) => void; env?: NodeJS.ProcessEnv }): Promise<void> {
   const env = opts.env ?? process.env;
   const base = opts.url.replace(/\/+$/, "");
   const m = /^([^/]+)\/([^/]+)$/.exec(opts.run);
   if (!m) throw new UsageError("the run must look like TENANT/ID");
   const [, tenant, id] = m as unknown as [string, string, string];
-  const runPath = `/api/v1/tenants/${encodeURIComponent(tenant)}/runs/${encodeURIComponent(id)}`;
 
   const oidc = await actionsToken(base, env);
   const logUrl = env.GITHUB_SERVER_URL && env.GITHUB_REPOSITORY && env.GITHUB_RUN_ID ? `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}` : null;
-  const res = await fetch(base + runPath + "/claim", {
+  const res = await fetch(base + runApiPath(tenant, id) + "/claim", {
     method: "POST",
     headers: { authorization: `Bearer ${oidc}`, "content-type": "application/json" },
     body: JSON.stringify({ log_url: logUrl }),
   });
   if (!res.ok) throw new Error(`claiming run ${opts.run}: ${res.status} ${((await res.json().catch(() => ({}))) as { error?: string }).error ?? ""}`);
-  const claimed = (await res.json()) as ClaimedRun;
+  await executeRun((await res.json()) as ClaimedRun, { url: base, log: opts.log, env, logUrl });
+}
+
+/** Plans or applies a claimed run in the current directory, which holds the run's commit, and reports the result. */
+export async function executeRun(
+  claimed: ClaimedRun,
+  opts: { url: string; log: (s: string) => void; env?: NodeJS.ProcessEnv; logUrl?: string | null },
+): Promise<void> {
+  const env = opts.env ?? process.env;
+  const base = opts.url.replace(/\/+$/, "");
+  const logUrl = opts.logUrl ?? null;
   const { run } = claimed;
+  const runPath = runApiPath(run.tenant, run.id);
   const client = new Client(base, claimed.token);
   const txPath = `${apiStatePath(run.state)}/transactions/${encodeURIComponent(run.tx_id)}`;
   opts.log(`tofugraph: ${run.command} of ${run.project.name} (${run.repo}#${run.number}) at ${run.sha.slice(0, 7)} on ${run.state.state}/${run.state.workspace}`);

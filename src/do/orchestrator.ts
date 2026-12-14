@@ -1,6 +1,6 @@
 // Pull request orchestration, run inside the TenantDO. It reacts to GitHub
-// events and comments, keeps the runs of each pull request, dispatches
-// them to GitHub Actions, and keeps the pull request's comment and commit
+// events and comments, keeps the runs of each pull request, hands them to
+// GitHub Actions or to self-hosted agents, and keeps the pull request's comment and commit
 // statuses up to date. Each run is a transaction on its project's state,
 // so pull requests that change different resources run in parallel.
 
@@ -8,7 +8,7 @@ import type { Env } from "../env";
 import { randomId, randomSecret, sha256Hex } from "../lib/crypto";
 import { appJwt, GitHub, GitHubError, githubUrls, importPrivateKey, type ActionsClaims } from "../lib/github";
 import { HttpError } from "../lib/http";
-import type { StateRef } from "../lib/names";
+import { globMatch, type StateRef } from "../lib/names";
 import type { Principal } from "../lib/roles";
 import { HELP, parseCommand, type Command } from "../lib/orch/commands";
 import {
@@ -40,7 +40,28 @@ CREATE INDEX IF NOT EXISTS runs_by_pull ON runs (repo, number, created_at);
 CREATE INDEX IF NOT EXISTS runs_by_token ON runs (token_hash);
 CREATE INDEX IF NOT EXISTS runs_by_deadline ON runs (deadline);
 CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, name TEXT NOT NULL, last_seen INTEGER NOT NULL);
 `;
+
+/** Columns added after the tables were first created. */
+const ADDED_COLUMNS: [table: string, column: string, type: string][] = [["runs", "agent", "TEXT"]];
+
+export function migrateOrchestration(sql: SqlStorage): void {
+  for (const [table, column, type] of ADDED_COLUMNS) {
+    const has = sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().some((c) => c.name === column);
+    if (!has) sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+  }
+}
+
+/** A self-hosted agent, as its agent key describes it. */
+export interface AgentInfo {
+  id: string;
+  name: string;
+  repos: string[];
+}
+
+export const agentServes = (a: AgentInfo, repo: string) => a.repos.some((g) => globMatch(g, repo));
+const LAST_SEEN_EVERY = 5 * 60_000;
 
 const MIN = 60_000;
 export const CLAIM_TIMEOUT = 15 * MIN;
@@ -84,6 +105,7 @@ export interface RunRow {
   token_hash: string | null;
   deadline: number | null;
   gh_run_id: string | null;
+  agent: string | null;
   log_url: string | null;
   summary: string | null;
   output: string | null;
@@ -95,9 +117,10 @@ export interface RunRow {
   [k: string]: SqlStorageValue;
 }
 
-/** What a runner receives when it claims a run. */
+/** What a runner receives when it claims a run. Agents also get a read-only token to download the commit. */
 export interface ClaimedRun {
   token: string;
+  checkout?: { tarball_url: string; token: string };
   run: {
     id: string;
     tenant: string;
@@ -148,6 +171,7 @@ export function runView(r: RunRow): RunView & Record<string, unknown> {
     project: r.project,
     command: r.command,
     executor: r.executor,
+    agent: r.agent,
     status: r.status,
     sha: r.sha,
     tx_id: r.tx_id,
@@ -550,14 +574,14 @@ export class Orchestrator {
 
   private putRun(r: RunRow): void {
     this.sql.exec(
-      `INSERT INTO runs (id, repo, number, project, project_json, command, executor, status, sha, tx_id, token_hash, deadline, gh_run_id, log_url,
+      `INSERT INTO runs (id, repo, number, project, project_json, command, executor, status, sha, tx_id, token_hash, deadline, gh_run_id, agent, log_url,
          summary, output, error, actor, created_at, started_at, finished_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET status = excluded.status, tx_id = excluded.tx_id, token_hash = excluded.token_hash, deadline = excluded.deadline,
-         gh_run_id = excluded.gh_run_id, log_url = excluded.log_url, summary = excluded.summary, output = excluded.output, error = excluded.error,
+         gh_run_id = excluded.gh_run_id, agent = excluded.agent, log_url = excluded.log_url, summary = excluded.summary, output = excluded.output, error = excluded.error,
          started_at = excluded.started_at, finished_at = excluded.finished_at`,
       r.id, r.repo, r.number, r.project, r.project_json, r.command, r.executor, r.status, r.sha, r.tx_id, r.token_hash, r.deadline, r.gh_run_id,
-      r.log_url, r.summary, r.output, r.error, r.actor, r.created_at, r.started_at, r.finished_at,
+      r.agent, r.log_url, r.summary, r.output, r.error, r.actor, r.created_at, r.started_at, r.finished_at,
     );
   }
 
@@ -590,13 +614,14 @@ export class Orchestrator {
       project: p.name,
       project_json: JSON.stringify(p),
       command,
-      executor: "actions",
+      executor: this.config(pull)?.runner ?? "actions",
       status: "waiting",
       sha: pull.head_sha,
       tx_id: txId,
       token_hash: null,
       deadline: null,
       gh_run_id: null,
+      agent: null,
       log_url: null,
       summary: null,
       output: null,
@@ -632,11 +657,16 @@ export class Orchestrator {
     this.armAlarm();
   }
 
-  /** Starts the workflow for a run. */
+  /** Hands a run to its executor: starts the workflow, or offers the run to the connected agents. */
   private async dispatch(pull: PullRow, r: RunRow): Promise<void> {
     const workflow = this.central().workflow;
     r.status = "dispatched";
     r.deadline = Date.now() + CLAIM_TIMEOUT;
+    if (r.executor === "agent") {
+      this.putRun(r);
+      this.offer([r]);
+      return;
+    }
     try {
       const gh = await this.gh(pull.installation_id);
       // The workflow is taken from the base branch, never from the pull request's own changes.
@@ -710,39 +740,131 @@ export class Orchestrator {
   /** Claims a dispatched run for a GitHub Actions job, after its OIDC token was verified. */
   async claim(id: string, claims: ActionsClaims, logUrl: string | null): Promise<ClaimedRun> {
     return this.serialize(async () => {
-      const r = this.getRun(id);
-      if (!r) throw new HttpError(404, "no such run");
-      if (r.status !== "dispatched") throw new HttpError(409, `run ${id} is ${r.status}`);
+      const r = this.claimable(id, "actions");
       const pull = this.pull(r.repo, r.number)!;
       if (String(claims.repository_id) !== String(pull.repo_id)) throw new HttpError(403, `this run belongs to ${r.repo}, not ${claims.repository}`);
       const workflow = this.central().workflow;
       if (!claims.workflow_ref?.includes(`/.github/workflows/${workflow}@`)) {
         throw new HttpError(403, `runs must be claimed from .github/workflows/${workflow}`);
       }
-      const p = JSON.parse(r.project_json) as Project;
-      if (r.command === "plan") {
-        const res = await this.stateCall(this.stateRef(p), "POST", "transactions", { label: `${r.repo}#${r.number} (${p.name})` });
-        if (!res.ok) throw new HttpError(502, `opening a transaction on ${p.state}/${p.workspace}: ${((await res.json()) as { error: string }).error}`);
-        r.tx_id = ((await res.json()) as { id: string }).id;
-      }
-      const token = `tgr_${this.tenant()}_${randomSecret()}`;
-      const now = Date.now();
-      Object.assign(r, {
-        status: "running",
-        token_hash: await sha256Hex(token),
-        deadline: now + HEARTBEAT_TIMEOUT,
-        started_at: now,
-        gh_run_id: String(claims.run_id),
-        log_url: logUrl,
-      });
-      this.putRun(r);
-      this.armAlarm();
-      await this.publish(pull);
-      return {
-        token,
-        run: { id: r.id, tenant: this.tenant(), command: r.command, repo: r.repo, number: r.number, sha: r.sha, tx_id: r.tx_id!, state: this.stateRef(p), project: p },
-      };
+      return this.start(r, pull, { gh_run_id: String(claims.run_id), log_url: logUrl });
     });
+  }
+
+  /** Claims a dispatched run for a self-hosted agent whose key covers the run's repository. */
+  async claimForAgent(id: string, agent: AgentInfo): Promise<ClaimedRun> {
+    return this.serialize(async () => {
+      const r = this.claimable(id, "agent");
+      if (!agentServes(agent, r.repo)) throw new HttpError(403, `agent key ${agent.name} does not cover ${r.repo}`);
+      const pull = this.pull(r.repo, r.number)!;
+      // A token that can only read this one repository, for downloading the run's commit.
+      const { app, key } = await this.gitHubApp();
+      const urls = githubUrls(this.env);
+      const t = await new GitHub(urls.api, `Bearer ${await appJwt(app.app_id, key)}`).json<{ token: string }>(
+        "POST",
+        `/app/installations/${pull.installation_id}/access_tokens`,
+        { repository_ids: [pull.repo_id], permissions: { contents: "read" } },
+      );
+      this.seen(agent, true);
+      const claimed = await this.start(r, pull, { agent: agent.name });
+      claimed.checkout = { tarball_url: `${urls.api}/repos/${r.repo}/tarball/${r.sha}`, token: t.token };
+      return claimed;
+    });
+  }
+
+  private claimable(id: string, executor: string): RunRow {
+    const r = this.getRun(id);
+    if (!r) throw new HttpError(404, "no such run");
+    if (r.executor !== executor) throw new HttpError(409, `run ${id} is for ${r.executor === "agent" ? "a self-hosted agent" : "GitHub Actions"}`);
+    if (r.status !== "dispatched") throw new HttpError(409, `run ${id} is ${r.status}`);
+    return r;
+  }
+
+  /** Starts a claimed run: opens a plan's transaction and issues the run token. */
+  private async start(r: RunRow, pull: PullRow, by: Partial<Pick<RunRow, "gh_run_id" | "log_url" | "agent">>): Promise<ClaimedRun> {
+    const p = JSON.parse(r.project_json) as Project;
+    if (r.command === "plan") {
+      const res = await this.stateCall(this.stateRef(p), "POST", "transactions", { label: `${r.repo}#${r.number} (${p.name})` });
+      if (!res.ok) throw new HttpError(502, `opening a transaction on ${p.state}/${p.workspace}: ${((await res.json()) as { error: string }).error}`);
+      r.tx_id = ((await res.json()) as { id: string }).id;
+    }
+    const token = `tgr_${this.tenant()}_${randomSecret()}`;
+    const now = Date.now();
+    Object.assign(r, {
+      status: "running",
+      token_hash: await sha256Hex(token),
+      deadline: now + HEARTBEAT_TIMEOUT,
+      started_at: now,
+      ...by,
+    });
+    this.putRun(r);
+    this.armAlarm();
+    await this.publish(pull);
+    return {
+      token,
+      run: { id: r.id, tenant: this.tenant(), command: r.command, repo: r.repo, number: r.number, sha: r.sha, tx_id: r.tx_id!, state: this.stateRef(p), project: p },
+    };
+  }
+
+  // ---- agents -------------------------------------------------------------------
+
+  /** Runs waiting for an agent, as they are offered to agents. */
+  private offerOf(r: RunRow) {
+    return { run: `${this.tenant()}/${r.id}`, repo: r.repo, number: r.number, project: r.project, command: r.command };
+  }
+
+  /** The runs an agent may claim now. Agents poll this in case a WebSocket message was lost. */
+  queuedFor(agent: AgentInfo) {
+    this.seen(agent, false);
+    return this.sql
+      .exec<RunRow>("SELECT * FROM runs WHERE executor = 'agent' AND status = 'dispatched' ORDER BY created_at, id")
+      .toArray()
+      .filter((r) => agentServes(agent, r.repo))
+      .map((r) => this.offerOf(r));
+  }
+
+  /** Sends new runs to the connected agents whose keys cover them. */
+  private offer(runs: RunRow[]): void {
+    for (const ws of this.ctx.getWebSockets()) {
+      const a = ws.deserializeAttachment() as AgentInfo | null;
+      if (!a) continue;
+      const mine = runs.filter((r) => agentServes(a, r.repo));
+      if (!mine.length) continue;
+      try {
+        ws.send(JSON.stringify({ type: "runs", runs: mine.map((r) => this.offerOf(r)) }));
+      } catch {
+        // A closed socket; the agent's poll picks the run up.
+      }
+    }
+  }
+
+  /** Records when an agent was last seen, at most every few minutes unless forced. */
+  seen(agent: AgentInfo, force: boolean): void {
+    const row = this.sql.exec<{ last_seen: number }>("SELECT last_seen FROM agents WHERE id = ?", agent.id).toArray()[0];
+    const now = Date.now();
+    if (row && !force && now - row.last_seen < LAST_SEEN_EVERY) return;
+    this.sql.exec(
+      "INSERT INTO agents (id, name, last_seen) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET name = excluded.name, last_seen = excluded.last_seen",
+      agent.id, agent.name, now,
+    );
+  }
+
+  listAgents() {
+    const connected = new Map<string, number>();
+    for (const ws of this.ctx.getWebSockets()) {
+      const a = ws.deserializeAttachment() as AgentInfo | null;
+      if (a) connected.set(a.id, (connected.get(a.id) ?? 0) + 1);
+    }
+    return this.sql
+      .exec<{ id: string; name: string; last_seen: number }>("SELECT id, name, last_seen FROM agents ORDER BY name, id")
+      .toArray()
+      .map((a) => ({
+        id: a.id,
+        name: a.name,
+        last_seen: iso(a.last_seen),
+        connections: connected.get(a.id) ?? 0,
+        running: this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM runs WHERE agent = ? AND status = 'running'", a.name).one().n,
+      }));
   }
 
   /** Resolves a runner token to the principal its state requests run as. */
@@ -851,7 +973,9 @@ export class Orchestrator {
       for (const r of due) {
         const why =
           r.status === "dispatched"
-            ? "the workflow did not start within 15 minutes; check the repository's Actions tab"
+            ? r.executor === "agent"
+              ? `no agent claimed the run within 15 minutes; start tofugraph agent with an agent key that covers ${r.repo}`
+              : "the workflow did not start within 15 minutes; check the repository's Actions tab"
             : (r.started_at ?? 0) + MAX_RUN <= Date.now()
               ? "the run took longer than 6 hours"
               : "the runner stopped sending heartbeats";

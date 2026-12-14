@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Miniflare } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { Agent } from "../src/cli/agent";
 import { FakeGitHub, type Dispatch } from "./fakegithub";
 import { ROOT_KEY, startServer } from "./server";
 
@@ -94,6 +95,7 @@ function commit(sha: string, a: string, b: string): void {
   spawnSync("mkdir", ["-p", join(dir, "infra/app")]);
   writeFileSync(join(dir, "infra/app/main.tf"), config(a, b));
   checkouts.set(sha, dir);
+  gh.trees.set(sha, dir);
   gh.configs.set(sha, TOFUGRAPH_YML);
 }
 
@@ -318,5 +320,68 @@ describe.skipIf(!BIN)("pull requests", () => {
     const [p6] = await finished(6, "plan");
     expect(p6).toMatchObject({ status: "failed", error: "the workflow run ended (cancelled) before the run reported back" });
     await until("failure status", async () => gh.latestStatuses("sha6").some((x) => x.context === "tofugraph/plan" && x.state === "failure"));
+  });
+
+  it("runs repositories with runner: agent on a self-hosted agent", async () => {
+    const agentKey = (await api<{ secret: string; key: { role: string; repos: string[] } }>("POST", "/api/v1/tenants/acme/keys", adminKey, { name: "builder", role: "agent", repos: ["acme/*"] })).body;
+    expect(agentKey.key).toMatchObject({ role: "agent", repos: ["acme/*"] });
+    const otherKey = (await api<{ secret: string }>("POST", "/api/v1/tenants/acme/keys", adminKey, { name: "elsewhere", role: "agent", repos: ["other/*"] })).body.secret;
+    expect((await api("POST", "/api/v1/tenants/acme/keys", adminKey, { name: "x", role: "viewer", repos: ["acme/*"] })).status).toBe(400);
+    // Agent keys do nothing but take runs.
+    expect((await api("GET", "/api/v1/whoami", agentKey.secret)).status).toBe(401);
+    expect((await api("GET", "/api/v1/states/acme/app/default", agentKey.secret)).status).toBe(401);
+
+    const logs: string[] = [];
+    const agent = new Agent({
+      url,
+      key: agentKey.secret,
+      concurrency: 2,
+      log: (l) => logs.push(l),
+      runnerCommand: [process.execPath, CLI],
+      env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "/tmp", CHECKPOINT_DISABLE: "1", TF_IN_AUTOMATION: "1", TF_CMD: BIN!, TOFUGRAPH_API_KEY: adminKey },
+      // Runs must arrive over the WebSocket, not by polling.
+      pollMs: 3600_000,
+    });
+    await agent.start();
+    try {
+      await until("agent connected", async () => (await api<{ agents: { name: string; connections: number }[] }>("GET", "/api/v1/tenants/acme/agents", adminKey)).body.agents.find((a) => a.name === "builder" && a.connections === 1));
+
+      const before = gh.dispatches.length;
+      commit("sha7", "a2", "b7");
+      gh.configs.set("sha7", TOFUGRAPH_YML + "runner: agent\n");
+      gh.pulls.set(7, { number: 7, sha: "sha7", ref: "seven", files: ["infra/app/main.tf"], mergeable: true, reviews: [{ user: "carol", state: "APPROVED" }] });
+      await gh.webhook(url, "pull_request", gh.pullEvent("opened", 7));
+      const [p7] = await finished(7, "plan");
+      expect(p7!.status, JSON.stringify({ p7, logs })).toBe("succeeded");
+      expect(p7).toMatchObject({ executor: "agent", agent: "builder" });
+      // Nothing went to GitHub Actions, and the agent's GitHub token could only read the one repository.
+      expect(gh.dispatches.length).toBe(before);
+      expect(gh.tokenRequests.at(-1)).toEqual({ repository_ids: [100], permissions: { contents: "read" } });
+      expect(gh.comment(7)).toContain("| app | app/default | +0 ~1 -0 |");
+
+      await gh.webhook(url, "issue_comment", gh.commentEvent(7, "alice", "tofugraph apply"));
+      const [a7] = await finished(7, "apply");
+      expect(a7!.status, JSON.stringify({ a7, logs })).toBe("succeeded");
+      expect((await state())["terraform_data.b"]).toBe("b7");
+      expect(logs.some((l) => l.startsWith("[acme/infra#7 app apply]"))).toBe(true);
+    } finally {
+      await agent.stop();
+    }
+
+    // A run for an agent waits in the queue: an agent key for other repositories cannot claim it, and neither can a workflow.
+    commit("sha8", "a2", "b8");
+    gh.configs.set("sha8", TOFUGRAPH_YML + "runner: agent\n");
+    gh.pulls.set(8, { number: 8, sha: "sha8", ref: "eight", files: ["infra/app/main.tf"], mergeable: true, reviews: [] });
+    await gh.webhook(url, "pull_request", gh.pullEvent("opened", 8));
+    const queued = await until("queued run", async () => (await api<{ runs: { run: string; repo: string }[] }>("GET", "/api/v1/agent/runs", agentKey.secret)).body.runs[0]);
+    expect(queued.repo).toBe("acme/infra");
+    expect((await api<{ runs: unknown[] }>("GET", "/api/v1/agent/runs", otherKey)).body.runs).toEqual([]);
+    const [, id] = queued.run.split("/");
+    expect((await api("POST", `/api/v1/tenants/acme/runs/${id}/claim`, otherKey)).status).toBe(403);
+    const oidc = await fetch(`${gh.url}/oidc-token?audience=${encodeURIComponent(url)}`).then((r) => r.json() as Promise<{ value: string }>);
+    const viaActions = await fetch(`${url}/api/v1/tenants/acme/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${oidc.value}` }, body: "{}" });
+    expect(viaActions.status).toBe(409);
+    expect(((await viaActions.json()) as { error: string }).error).toContain("self-hosted agent");
+    await gh.webhook(url, "issue_comment", gh.commentEvent(8, "alice", "tofugraph unlock"));
   });
 });

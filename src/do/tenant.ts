@@ -11,7 +11,7 @@ import { isRole, type Principal, type Role } from "../lib/roles";
 import type { ActionsClaims } from "../lib/github";
 import { HttpError } from "../lib/http";
 import type { CentralConfig } from "../lib/orch/config";
-import { ORCH_SCHEMA, Orchestrator, runView, type ClaimedRun, type Event, type RunReport } from "./orchestrator";
+import { migrateOrchestration, ORCH_SCHEMA, Orchestrator, runView, type AgentInfo, type ClaimedRun, type Event, type RunReport } from "./orchestrator";
 
 export interface StateSummary {
   state: string;
@@ -29,8 +29,10 @@ export interface KeyInfo {
   id: string;
   name: string;
   tenant: string;
-  role: Role;
+  /** "agent" for the keys of self-hosted agents, which can only claim pull request runs. */
+  role: Role | "agent";
   states: string[] | null;
+  repos?: string[];
   created_at: string;
   created_by: string;
 }
@@ -54,6 +56,9 @@ CREATE TABLE IF NOT EXISTS audit (seq INTEGER PRIMARY KEY AUTOINCREMENT, time IN
   action TEXT NOT NULL, target TEXT NOT NULL, detail TEXT NOT NULL);
 `;
 
+/** Columns added after the tables were first created. */
+const ADDED_COLUMNS: [table: string, column: string, type: string][] = [["keys", "repos", "TEXT"]];
+
 /** Tenant keys look like tgk_<tenant>_<43 characters>. */
 export function tenantKeySecret(tenant: string): string {
   return `tgk_${tenant}_${randomSecret()}`;
@@ -68,7 +73,15 @@ export class TenantDO extends DurableObject<Env> {
     this.sql = ctx.storage.sql;
     ctx.blockConcurrencyWhile(async () => {
       for (const s of (SCHEMA + ORCH_SCHEMA).split(";").map((x) => x.trim()).filter(Boolean)) this.sql.exec(s);
+      for (const [table, column, type] of ADDED_COLUMNS) {
+        if (!this.sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().some((c) => c.name === column)) {
+          this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+        }
+      }
+      migrateOrchestration(this.sql);
     });
+    // Agents ping to keep their connection open; the answer needs no wake-up.
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     this.orch = new Orchestrator(this.sql, ctx, env, () => this.info()?.name ?? "", (a, b, c, d) => this.audit(a, b, c, d));
   }
 
@@ -99,47 +112,79 @@ export class TenantDO extends DurableObject<Env> {
     return p;
   }
 
-  async createKey(name: string, role: string, states: string[] | null, actor: string): Promise<{ key: KeyInfo; secret: string } | { error: string }> {
+  /** Resolves an agent key. Agent keys never authenticate anything else. */
+  async authenticateAgent(hash: string): Promise<AgentInfo | null> {
+    const k = this.sql.exec<{ id: string; name: string; role: string; repos: string | null }>("SELECT id, name, role, repos FROM keys WHERE hash = ?", hash).toArray()[0];
+    if (!k || k.role !== "agent" || !this.info()) return null;
+    return { id: k.id, name: k.name, repos: JSON.parse(k.repos ?? "[]") as string[] };
+  }
+
+  /**
+   * Creates an API key with a role, or with role "agent" a key for a
+   * self-hosted agent that may claim the runs of the repositories matching repos.
+   */
+  async createKey(
+    name: string,
+    role: string,
+    states: string[] | null,
+    actor: string,
+    repos: string[] | null = null,
+  ): Promise<{ key: KeyInfo; secret: string } | { error: string }> {
     const t = this.info();
     if (!t) return { error: "no such tenant" };
     if (!name || name.length > 128) return { error: "name must be 1 to 128 characters" };
-    if (!isRole(role)) return { error: "role must be viewer, planner, applier or admin" };
-    if (states !== null && (!Array.isArray(states) || states.some((s) => typeof s !== "string" || s === ""))) {
-      return { error: "states must be a list of state name globs" };
-    }
+    const agent = role === "agent";
+    if (!agent && !isRole(role)) return { error: "role must be viewer, planner, applier, admin or agent" };
+    const globs = (v: unknown) => Array.isArray(v) && v.length > 0 && v.every((s) => typeof s === "string" && s !== "" && s.length <= 200);
+    if (states !== null && (agent || !globs(states))) return { error: agent ? "agent keys take repos, not states" : "states must be a list of state name globs" };
+    if (repos !== null && (!agent || !globs(repos))) return { error: agent ? "repos must be a list of OWNER/REPO globs" : "only agent keys take repos" };
+    if (agent) repos ??= ["*"];
     const secret = tenantKeySecret(t.name);
     const id = randomId(9);
     const now = Date.now();
     this.sql.exec(
-      "INSERT INTO keys (id, name, hash, role, states, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
-      id, name, await sha256Hex(secret), role, states ? JSON.stringify(states) : null, now, actor,
+      "INSERT INTO keys (id, name, hash, role, states, repos, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      id, name, await sha256Hex(secret), role, states ? JSON.stringify(states) : null, repos ? JSON.stringify(repos) : null, now, actor,
     );
-    this.audit(actor, "key.create", id, `${name} (${role})`);
-    return { key: { id, name, tenant: t.name, role, states, created_at: new Date(now).toISOString(), created_by: actor }, secret };
+    this.audit(actor, "key.create", id, `${name} (${role}${repos ? ` ${repos.join(",")}` : ""})`);
+    const key: KeyInfo = { id, name, tenant: t.name, role: role as KeyInfo["role"], states, created_at: new Date(now).toISOString(), created_by: actor };
+    if (repos) key.repos = repos;
+    return { key, secret };
   }
 
   async listKeys(): Promise<KeyInfo[]> {
     const t = this.info();
     if (!t) return [];
     return this.sql
-      .exec<{ id: string; name: string; role: string; states: string | null; created_at: number; created_by: string }>(
-        "SELECT id, name, role, states, created_at, created_by FROM keys ORDER BY created_at",
+      .exec<{ id: string; name: string; role: string; states: string | null; repos: string | null; created_at: number; created_by: string }>(
+        "SELECT id, name, role, states, repos, created_at, created_by FROM keys ORDER BY created_at",
       )
       .toArray()
-      .map((k) => ({
-        id: k.id,
-        name: k.name,
-        tenant: t.name,
-        role: k.role as Role,
-        states: k.states ? (JSON.parse(k.states) as string[]) : null,
-        created_at: new Date(k.created_at).toISOString(),
-        created_by: k.created_by,
-      }));
+      .map((k) => {
+        const key: KeyInfo = {
+          id: k.id,
+          name: k.name,
+          tenant: t.name,
+          role: k.role as KeyInfo["role"],
+          states: k.states ? (JSON.parse(k.states) as string[]) : null,
+          created_at: new Date(k.created_at).toISOString(),
+          created_by: k.created_by,
+        };
+        if (k.repos) key.repos = JSON.parse(k.repos) as string[];
+        return key;
+      });
   }
 
   async deleteKey(id: string, actor: string): Promise<boolean> {
     const n = this.sql.exec("DELETE FROM keys WHERE id = ?", id).rowsWritten;
-    if (n) this.audit(actor, "key.delete", id, "");
+    if (n) {
+      this.audit(actor, "key.delete", id, "");
+      // A deleted agent key loses its connections at once.
+      for (const ws of this.ctx.getWebSockets()) {
+        if ((ws.deserializeAttachment() as AgentInfo | null)?.id === id) ws.close(4001, "the agent key was deleted");
+      }
+      this.sql.exec("DELETE FROM agents WHERE id = ?", id);
+    }
     return n > 0;
   }
 
@@ -233,6 +278,48 @@ export class TenantDO extends DurableObject<Env> {
 
   async claimRun(id: string, claims: ActionsClaims, logUrl: string | null): Promise<ClaimedRun | { status: number; error: string }> {
     return this.wrap(() => this.orch.claim(id, claims, logUrl));
+  }
+
+  async claimRunForAgent(id: string, agent: AgentInfo): Promise<ClaimedRun | { status: number; error: string }> {
+    return this.wrap(() => this.orch.claimForAgent(id, agent));
+  }
+
+  async queuedForAgent(agent: AgentInfo) {
+    return this.orch.queuedFor(agent);
+  }
+
+  async listAgents() {
+    return this.orch.listAgents();
+  }
+
+  /**
+   * Accepts an agent's WebSocket. The Worker has checked the agent key and
+   * passes the agent in x-tg-agent. The socket hibernates between messages.
+   */
+  override async fetch(req: Request): Promise<Response> {
+    if (req.headers.get("upgrade")?.toLowerCase() !== "websocket") return new Response("expected a WebSocket", { status: 426 });
+    const agent = JSON.parse(req.headers.get("x-tg-agent") ?? "null") as AgentInfo | null;
+    if (!agent) return new Response("no agent", { status: 400 });
+    const pair = new WebSocketPair();
+    const [client, server] = [pair[0], pair[1]];
+    this.ctx.acceptWebSocket(server, [`agent:${agent.id}`]);
+    server.serializeAttachment(agent);
+    // Whatever is already waiting goes out at once.
+    server.send(JSON.stringify({ type: "runs", runs: this.orch.queuedFor(agent) }));
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  override async webSocketMessage(ws: WebSocket, msg: string | ArrayBuffer): Promise<void> {
+    // Agents only listen; "ping" is answered without waking the object.
+    if (msg !== "ping") ws.close(4000, "agents do not send messages");
+  }
+
+  override async webSocketClose(ws: WebSocket, code: number): Promise<void> {
+    try {
+      ws.close(code >= 3000 && code < 5000 ? code : 1000, "closed");
+    } catch {
+      // Already closed.
+    }
   }
 
   async authenticateRunner(hash: string): Promise<Principal | null> {

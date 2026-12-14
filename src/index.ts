@@ -9,6 +9,7 @@ import type { SearchItem } from "./lib/search";
 import { handleGitHub } from "./github";
 import { githubUrls, TokenError, verifyActionsToken } from "./lib/github";
 import { workflowFile } from "./lib/orch/workflow";
+import type { AgentInfo } from "./do/orchestrator";
 
 export { StateDO } from "./do/state";
 export { TenantDO } from "./do/tenant";
@@ -48,6 +49,23 @@ function credentials(req: Request): Credentials | null {
   return i >= 0 ? { secret: secret.slice(0, i), txId: secret.slice(i + 1) || null } : { secret, txId: null };
 }
 
+/** The tenant named in a tgk_ or tgr_ secret, which is <prefix>_<tenant>_<43 characters>. */
+function keyTenant(secret: string): string | null {
+  if (secret.length <= 4 + 1 + 1 + 43 || secret[secret.length - 44] !== "_") return null;
+  const tenant = secret.slice(4, -44);
+  return validTenant(tenant) ? tenant : null;
+}
+
+/** Resolves the agent key of a self-hosted agent, sent as a bearer token. */
+async function authenticateAgent(env: Env, req: Request): Promise<{ tenant: string; agent: AgentInfo } | null> {
+  const h = req.headers.get("authorization") ?? "";
+  const secret = h.startsWith("Bearer ") ? h.slice(7).trim() : "";
+  const tenant = secret.startsWith("tgk_") ? keyTenant(secret) : null;
+  if (!tenant) return null;
+  const agent = await env.TENANT.getByName(tenant).authenticateAgent(await sha256Hex(secret));
+  return agent && { tenant, agent };
+}
+
 const cache = new Map<string, { p: Principal | null; exp: number }>();
 const CACHE_MS = 60_000;
 
@@ -62,10 +80,10 @@ async function authenticate(env: Env, secret: string): Promise<Principal | null>
     } else {
       p = await env.ROOT.getByName("root").authenticate(hash);
     }
-  } else if ((secret.startsWith("tgk_") || secret.startsWith("tgr_")) && secret.length > 4 + 1 + 1 + 43) {
+  } else if (secret.startsWith("tgk_") || secret.startsWith("tgr_")) {
     // tgk_ are API keys; tgr_ are the short-lived tokens of pull request runs.
-    const tenant = secret.slice(4, -44);
-    if (secret[secret.length - 44] === "_" && validTenant(tenant)) {
+    const tenant = keyTenant(secret);
+    if (tenant) {
       const t = env.TENANT.getByName(tenant);
       p = secret.startsWith("tgk_") ? await t.authenticate(hash) : await t.authenticateRunner(hash);
     }
@@ -111,6 +129,7 @@ export default {
       if (url.pathname.startsWith("/github/")) return await handleGitHub(req, url, env);
       const claim = /^\/api\/v1\/tenants\/([^/]+)\/runs\/([^/]+)\/claim$/.exec(url.pathname);
       if (claim && req.method === "POST") return await claimRun(req, env, url, decodeURIComponent(claim[1]!), decodeURIComponent(claim[2]!));
+      if (url.pathname.startsWith("/api/v1/agent/")) return await agentApi(req, env, url);
       const creds = credentials(req);
       if (!creds) return unauthorized("an API key is required");
       const p = await authenticate(env, creds.secret);
@@ -261,14 +280,18 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
       await tenantExists(env, p, tenant);
       if (parts.length === 3 && m === "GET") return json({ keys: await t.listKeys() });
       if (parts.length === 3 && m === "POST") {
-        const body = await readJson<{ name?: string; role?: string; states?: string[] | null }>(req);
-        const r = await t.createKey(String(body.name ?? ""), String(body.role ?? ""), body.states ?? null, actor);
+        const body = await readJson<{ name?: string; role?: string; states?: string[] | null; repos?: string[] | null }>(req);
+        const r = await t.createKey(String(body.name ?? ""), String(body.role ?? ""), body.states ?? null, actor, body.repos ?? null);
         return "error" in r ? error(400, r.error) : json(r, 201);
       }
       if (parts.length === 4 && m === "DELETE") {
         cache.clear();
         return (await t.deleteKey(parts[3]!, actor)) ? new Response(null, { status: 204 }) : error(404, "no such key");
       }
+    }
+    if (what === "agents" && parts.length === 3 && m === "GET") {
+      need(p, "read", tenant);
+      return json({ agents: await t.listAgents() });
     }
     if (what === "orchestration" && parts.length === 3) {
       if (m === "GET") {
@@ -481,11 +504,21 @@ async function tenantSummary(env: Env, p: Principal, tenant: string, q: URLSearc
 
 // ---- pull request runs -------------------------------------------------------
 
-/** A GitHub Actions job claims its run with the job's OIDC token, whose audience is this server's URL. */
+/**
+ * Claims a run. A GitHub Actions job sends the job's OIDC token, whose
+ * audience is this server's URL; a self-hosted agent sends its agent key.
+ */
 async function claimRun(req: Request, env: Env, url: URL, tenant: string, id: string): Promise<Response> {
   if (!validTenant(tenant)) return error(404, "no such tenant");
   const h = req.headers.get("authorization") ?? "";
-  if (!h.startsWith("Bearer ")) return unauthorized("send the job's GitHub OIDC token as a bearer token");
+  if (!h.startsWith("Bearer ")) return unauthorized("send the job's GitHub OIDC token or an agent key as a bearer token");
+  if (h.slice(7).trim().startsWith("tgk_")) {
+    const a = await authenticateAgent(env, req);
+    if (!a || a.tenant !== tenant) return unauthorized("invalid agent key");
+    const r = await env.TENANT.getByName(tenant).claimRunForAgent(id, a.agent);
+    if ("error" in r) return error(r.status, r.error);
+    return json(r, 201);
+  }
   const app = await env.ROOT.getByName("root").gitHubApp();
   if (!app) return error(409, "no GitHub App is set up");
   let claims;
@@ -500,4 +533,21 @@ async function claimRun(req: Request, env: Env, url: URL, tenant: string, id: st
   const r = await env.TENANT.getByName(tenant).claimRun(id, claims, logUrl);
   if ("error" in r) return error(r.status, r.error);
   return json(r, 201);
+}
+
+// ---- self-hosted agents -------------------------------------------------------
+
+/** GET /api/v1/agent/connect opens the agent's WebSocket; GET /api/v1/agent/runs lists the runs waiting for it. */
+async function agentApi(req: Request, env: Env, url: URL): Promise<Response> {
+  const a = await authenticateAgent(env, req);
+  if (!a) return unauthorized("an agent key is required");
+  const t = env.TENANT.getByName(a.tenant);
+  if (url.pathname === "/api/v1/agent/connect" && req.method === "GET") {
+    if (req.headers.get("upgrade")?.toLowerCase() !== "websocket") return error(426, "this endpoint takes a WebSocket");
+    const headers = new Headers(req.headers);
+    headers.set("x-tg-agent", JSON.stringify(a.agent));
+    return t.fetch(new Request(req.url, { headers }));
+  }
+  if (url.pathname === "/api/v1/agent/runs" && req.method === "GET") return json({ tenant: a.tenant, agent: a.agent.name, runs: await t.queuedForAgent(a.agent) });
+  return error(404, "not found");
 }

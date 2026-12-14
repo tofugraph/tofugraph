@@ -53,9 +53,12 @@ its audit log.
 
 It also runs the tenant's [pull requests](pull-requests.md): `pulls` (head
 commit, parsed `.tofugraph.yml`, the comment and statuses last written),
-`runs` (one row per plan or apply, with its transaction, a hash of its run
-token and its deadline), `orch_config` (the tenant's settings) and
-`deliveries` (webhook ids of the last day, so a redelivery is ignored).
+`runs` (one row per plan or apply, with its executor, its transaction, a
+hash of its run token and its deadline), `orch_config` (the tenant's
+settings), `deliveries` (webhook ids of the last day, so a redelivery is
+ignored) and `agents` (when each agent key was last seen). Self-hosted
+agents hold hibernatable WebSockets to the TenantDO, which pushes queued
+runs to them; an idle connection costs no Durable Object duration.
 GitHub events for one tenant are handled one at a time. The object's alarm
 fires at the earliest run deadline and fails runs that stopped reporting.
 
