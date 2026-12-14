@@ -9,6 +9,12 @@ export interface Conflict {
   address: string;
   tx_id: string;
   reason: string;
+  label?: string;
+}
+
+function conflictLine(c: Conflict): string {
+  const who = c.label ? `${c.label} (transaction ${c.tx_id})` : `transaction ${c.tx_id}`;
+  return c.reason === "open" ? `${c.address}: reserved by ${who}` : `${c.address}: changed by ${who}`;
 }
 
 /** An error response from the server. */
@@ -18,7 +24,7 @@ export class ApiError extends Error {
     message: string,
     readonly conflicts: Conflict[] = [],
   ) {
-    super(conflicts.length ? `${message}${conflicts.map((c) => `\n  ${c.address}: changed by transaction ${c.tx_id} (${c.reason})`).join("")}` : message);
+    super(conflicts.length ? `${message}${conflicts.map((c) => `\n  ${conflictLine(c)}`).join("")}` : message);
   }
 }
 

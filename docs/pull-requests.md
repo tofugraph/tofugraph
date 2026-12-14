@@ -1,0 +1,163 @@
+# Pull requests
+
+Tofugraph plans and applies OpenTofu and Terraform from GitHub pull
+requests. Every plan is a [transaction](transactions.md) on its project's
+state, so pull requests that change different resources plan and apply in
+parallel, and there are no directory locks. Two pull requests wait for each
+other only when their plans change the same resource instances, and the
+pull request comment then names the other pull request.
+
+The Worker never runs `tofu` itself. It starts a GitHub Actions workflow in
+the repository for each plan and apply, and the job runs `tofugraph runner`,
+which reports back. Cloud credentials stay in the workflow.
+
+## Setup
+
+1. **Create the GitHub App** with the root key. The command prints a link
+   that creates the App on GitHub from a manifest; open it within 10 minutes.
+
+   ```sh
+   tofugraph github setup --name tofugraph-acme [--org acme] [--public]
+   ```
+
+   The App's private key and webhook secret are stored in the deployment's
+   Durable Objects, encrypted when `TOFUGRAPH_ENCRYPTION_KEY` is set. Use
+   `--public` when tenants install the App in more than one GitHub account.
+
+2. **Install it for a tenant** with a tenant admin key, and pick the
+   repositories:
+
+   ```sh
+   tofugraph github install --tenant acme --account acme
+   ```
+
+   The link only links an installation on the named account. Each
+   installation belongs to one tenant. `tofugraph github status` shows
+   them.
+
+3. **Add the workflow** to each repository's default branch:
+
+   ```sh
+   tofugraph github workflow --tenant acme > .github/workflows/tofugraph.yml
+   ```
+
+   Add steps that log in to your cloud before the `tofugraph runner` step.
+   The workflow always runs from the default branch, so a pull request
+   cannot change what its own plan or apply runs with.
+
+4. **Describe the projects** in `.tofugraph.yml` at the repository root.
+
+## .tofugraph.yml
+
+```yaml
+version: 1
+apply: before_merge          # or on_merge
+require: [approved, mergeable, checks]
+projects:
+  - name: network
+    dir: infra/network
+    state: network           # a state in the tenant
+    workspace: default
+    when_modified: ["*.tf", "*.tfvars", "../modules/**"]
+    autoplan: true
+  - name: app-prod
+    dir: infra/app
+    state: app
+    workspace: prod
+    var_files: [prod.tfvars]
+```
+
+- Each project's backend block is `backend "http" {}` with no settings; the
+  runner points it at the project's state.
+- `when_modified` globs are relative to `dir`, may use `**`, and a glob
+  starting with `!` excludes. The default is `["**/*.tf", "**/*.tfvars",
+  "**/*.tofu"]`.
+- `name` defaults to `dir`. `autoplan: false` plans only on request.
+- A repository without `.tofugraph.yml` is ignored.
+
+## Commands
+
+Comment on the pull request:
+
+| Comment | Does |
+| --- | --- |
+| `tofugraph plan [-p NAME]...` | plans every changed project, or the named ones |
+| `tofugraph apply [-p NAME]...` | applies the plans made at the current commit |
+| `tofugraph unlock` | discards the pull request's plans and releases their reservations |
+| `tofugraph help` | lists the commands |
+
+Planning needs write access to the repository. Applying needs write access,
+membership of one of the tenant's `apply_teams` when it has any, and the
+apply requirements:
+
+- `approved`: an approving review and no outstanding change request.
+- `mergeable`: no merge conflicts.
+- `checks`: every other commit status and check run passed. Tofugraph's own
+  statuses are left out.
+
+Comments on pull requests from forks are ignored.
+
+## What happens
+
+- **Opened, reopened or pushed:** the plans of older commits are discarded
+  (never one that is being applied), and the changed projects are planned.
+- **Plan:** the runner opens the project's transaction, plans, reserves the
+  instances the plan changes, and saves the plan file on the transaction. A
+  plan whose changes overlap another open plan fails and names it. A plan
+  with no changes ends its transaction at once.
+- **Apply:** the runner downloads the saved plan, applies it, and commits
+  the transaction, which merges the changed instances into the latest state.
+- **Merged:** with `apply: on_merge`, the plans made at the merged commit
+  are applied. Otherwise, and when closed, the plans are discarded.
+
+The pull request has one comment that Tofugraph keeps editing, with a row
+per project and each plan's output, and two commit statuses:
+`tofugraph/plan` and `tofugraph/apply`. Make `tofugraph/apply` a required
+status to keep unapplied plans from being merged.
+
+## Runs and timeouts
+
+`tofugraph runs list --repo acme/infra --pr 12` shows a pull request's
+runs. A run fails when:
+
+- its workflow does not start within 15 minutes;
+- its runner sends no heartbeat for 10 minutes, or it runs longer than 6
+  hours;
+- its workflow run ends without reporting.
+
+A failed plan's transaction is aborted. A failed apply's transaction is
+kept open, because the apply may have changed resources: look at the job,
+then run `tofugraph tx commit ID` or `tofugraph tx abort ID`.
+
+Transactions expire after `TOFUGRAPH_TX_TTL_HOURS` (24 by default), so a
+plan that waits longer must be made again with `tofugraph plan`.
+
+## How a job proves who it is
+
+The workflow has `id-token: write`. The runner asks GitHub for an OIDC token
+whose audience is the server's URL and claims its run with it. The server
+checks the token's signature and issuer, that its repository is the pull
+request's repository, and that it comes from the configured workflow file.
+A run can be claimed once. The claim returns a run token (`tgr_...`) that
+reaches only the project's state, with planner rights for a plan and
+applier rights for an apply, and stops working when the run ends.
+
+## Tenant settings
+
+`tofugraph config get` and `tofugraph config set FILE` (admin) read and
+replace a tenant's settings, as JSON:
+
+| Setting | Default | Repositories may |
+| --- | --- | --- |
+| `require` | `["approved", "mergeable"]` | add requirements |
+| `apply` | `"before_merge"` | choose either mode |
+| `apply_teams` | `[]` (anyone with write access) | nothing |
+| `repos` | `[]` (every repository of the installations) | nothing; globs such as `acme/*` |
+| `states` | `[]` (every state) | nothing; projects on other states are refused |
+| `workflow` | `"tofugraph.yml"` | nothing |
+
+## GitHub Enterprise Server
+
+Set the Worker variables `TOFUGRAPH_GITHUB_URL`,
+`TOFUGRAPH_GITHUB_API_URL` and `TOFUGRAPH_GITHUB_OIDC_ISSUER` to the
+server's web URL, API URL and Actions token issuer.

@@ -27,7 +27,15 @@ running the unmodified `tofu` or `terraform` binary.
    way, because the written state describes what now exists.
 
 The plan file's transaction is recorded next to it in
-`FILE.tofugraph.json`, so plan and apply can run in different jobs.
+`FILE.tofugraph.json`, so plan and apply can run in different jobs. A
+transaction can also hold the plan file itself (`PUT
+.../transactions/{id}/plan`), which is how pull request runs pass plans
+from the plan job to the apply job. It is deleted when the transaction
+ends.
+
+A transaction can carry a label, such as the pull request that opened it.
+Conflicts name the other transaction's label, so `tofugraph plan` reports
+`reserved by acme/infra#12 (network)` rather than only a transaction id.
 
 ## How a commit is merged
 

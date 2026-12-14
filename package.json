@@ -22,7 +22,8 @@
   "dependencies": {
     "@bufbuild/cel": "^0.6.2",
     "cloudflare": "^7.5.0",
-    "commander": "^15.1.0"
+    "commander": "^15.1.0",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261211.1",

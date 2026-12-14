@@ -1,0 +1,124 @@
+// tofugraph runner: runs one pull request run inside a GitHub Actions job.
+// It claims the run with the job's OIDC token, plans or applies the project
+// in the run's transaction, and reports the result.
+
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import type { StateRef } from "../lib/names";
+import type { Project } from "../lib/orch/config";
+import { ApiError, apiStatePath, Client, UsageError } from "./client";
+import { Runner, tfCommand } from "./run";
+
+export interface ClaimedRun {
+  token: string;
+  run: {
+    id: string;
+    tenant: string;
+    command: "plan" | "apply";
+    repo: string;
+    number: number;
+    sha: string;
+    tx_id: string;
+    state: StateRef;
+    project: Project;
+  };
+}
+
+interface PlanJson {
+  resource_changes?: { change: { actions: string[] } }[];
+}
+
+/** Counts a plan's changes the way "tofu plan" summarises them. */
+export function planSummary(showJson: string, instances: number) {
+  const p = JSON.parse(showJson) as PlanJson;
+  const s = { add: 0, change: 0, destroy: 0, instances };
+  for (const rc of p.resource_changes ?? []) {
+    const a = rc.change.actions;
+    if (a.includes("create")) s.add++;
+    if (a.includes("delete")) s.destroy++;
+    if (a.includes("update")) s.change++;
+  }
+  return s;
+}
+
+const HEARTBEAT_MS = 2 * 60_000;
+const OUTPUT_KEEP = 256 * 1024;
+
+/** Asks GitHub Actions for an OIDC token with the given audience. */
+async function actionsToken(audience: string, env = process.env): Promise<string> {
+  const url = env.ACTIONS_ID_TOKEN_REQUEST_URL;
+  const token = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+  if (!url || !token) throw new UsageError("no GitHub OIDC token is available; the workflow needs \"permissions: id-token: write\"");
+  const res = await fetch(`${url}${url.includes("?") ? "&" : "?"}audience=${encodeURIComponent(audience)}`, { headers: { authorization: `Bearer ${token}` } });
+  if (!res.ok) throw new Error(`requesting a GitHub OIDC token: ${res.status} ${await res.text()}`);
+  return ((await res.json()) as { value: string }).value;
+}
+
+export async function runRunner(opts: { url: string; run: string; log: (s: string) => void; env?: NodeJS.ProcessEnv }): Promise<void> {
+  const env = opts.env ?? process.env;
+  const base = opts.url.replace(/\/+$/, "");
+  const m = /^([^/]+)\/([^/]+)$/.exec(opts.run);
+  if (!m) throw new UsageError("the run must look like TENANT/ID");
+  const [, tenant, id] = m as unknown as [string, string, string];
+  const runPath = `/api/v1/tenants/${encodeURIComponent(tenant)}/runs/${encodeURIComponent(id)}`;
+
+  const oidc = await actionsToken(base, env);
+  const logUrl = env.GITHUB_SERVER_URL && env.GITHUB_REPOSITORY && env.GITHUB_RUN_ID ? `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}` : null;
+  const res = await fetch(base + runPath + "/claim", {
+    method: "POST",
+    headers: { authorization: `Bearer ${oidc}`, "content-type": "application/json" },
+    body: JSON.stringify({ log_url: logUrl }),
+  });
+  if (!res.ok) throw new Error(`claiming run ${opts.run}: ${res.status} ${((await res.json().catch(() => ({}))) as { error?: string }).error ?? ""}`);
+  const claimed = (await res.json()) as ClaimedRun;
+  const { run } = claimed;
+  const client = new Client(base, claimed.token);
+  const txPath = `${apiStatePath(run.state)}/transactions/${encodeURIComponent(run.tx_id)}`;
+  opts.log(`tofugraph: ${run.command} of ${run.project.name} (${run.repo}#${run.number}) at ${run.sha.slice(0, 7)} on ${run.state.state}/${run.state.workspace}`);
+
+  let output = "";
+  const tee = (s: string) => {
+    output += s;
+    if (output.length > OUTPUT_KEEP * 2) output = output.slice(-OUTPUT_KEEP);
+  };
+  const report = (body: Record<string, unknown>) => client.json("POST", runPath + "/report", { log_url: logUrl, ...body, output: output.slice(-OUTPUT_KEEP) });
+  const beat = setInterval(() => void client.json("POST", runPath + "/heartbeat").catch(() => undefined), HEARTBEAT_MS);
+  beat.unref();
+
+  const work = mkdtempSync(join(tmpdir(), "tofugraph-run-"));
+  const cwd = process.cwd();
+  try {
+    const head = spawnSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" });
+    if (head.status === 0 && head.stdout.trim() !== run.sha) throw new Error(`the checkout is at ${head.stdout.trim()}, but the run is for ${run.sha}`);
+    process.chdir(resolve(cwd, run.project.dir || "."));
+    const r = new Runner({ client, state: run.state }, tfCommand(env), opts.log);
+    const varArgs = run.project.var_files.map((f) => `-var-file=${f}`);
+    await r.init(run.tx_id, tee);
+    const planPath = join(work, "plan.tfplan");
+    if (run.command === "plan") {
+      const tx = await r.plan(planPath, varArgs, run.tx_id, tee);
+      const instances = tx.intent?.length ?? 0;
+      if (instances) await client.request("PUT", `${txPath}/plan`, readFileSync(planPath));
+      // Nothing to apply: end the transaction now. A plan writes no state, so there is nothing to commit.
+      else await client.json("POST", `${txPath}/abort`);
+      await report({ ok: true, summary: planSummary(tx.showJson, instances) });
+    } else {
+      const res = await client.request("GET", `${txPath}/plan`);
+      writeFileSync(planPath, new Uint8Array(await res.arrayBuffer()), { mode: 0o600 });
+      await r.apply(planPath, run.tx_id, [], tee);
+      await report({ ok: true });
+    }
+    opts.log(`tofugraph: ${run.command} of ${run.project.name} succeeded`);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    await report({ ok: false, error: msg }).catch((re: unknown) => opts.log(`tofugraph: reporting the failure: ${(re as Error).message}`));
+    if (e instanceof ApiError && e.status === 409 && !msg.includes("conflict")) throw new Error(`the run was cancelled or changed: ${msg}`);
+    throw e;
+  } finally {
+    clearInterval(beat);
+    process.chdir(cwd);
+    rmSync(work, { recursive: true, force: true });
+  }
+}

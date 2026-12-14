@@ -3,7 +3,8 @@
 All endpoints are under `/api/v1` and take an API key as
 `Authorization: Bearer <key>` (or as the password of Basic authentication).
 Responses are JSON. Errors look like `{"error": "..."}`, and conflicts add a
-`conflicts` list of `{address, tx_id, reason}`.
+`conflicts` list of `{address, tx_id, reason, label}`, where `label` is the
+other transaction's label when it has one.
 
 ## Keys and roles
 
@@ -14,6 +15,7 @@ There are three kinds of key:
 | Root key | `tga_...` | everything; created by `tofugraph deploy`, stored only as a SHA-256 hash in the Worker secret `TOFUGRAPH_ROOT_KEY_SHA256` |
 | Admin key | `tga_...` | everything in every tenant, except creating tenants and admin keys |
 | Tenant key | `tgk_<tenant>_...` | what its role allows, in one tenant, optionally only in states matching a list of globs |
+| Run token | `tgr_<tenant>_...` | what one pull request run needs: planner or applier rights on the run's state, until the run ends; see [pull-requests.md](pull-requests.md) |
 
 Roles build on each other:
 
@@ -53,12 +55,21 @@ a minute, because lookups are cached.
 | `GET, PUT /states/{t}/{s}/{w}/retention` | viewer, admin | the state's retention override |
 | `POST /states/{t}/{s}/{w}/prune` `{policy}` | admin | apply a retention policy now |
 | `GET /states/{t}/{s}/{w}/transactions[?status=]` | viewer | transactions, newest first |
-| `POST /states/{t}/{s}/{w}/transactions` | planner | open a transaction |
+| `POST /states/{t}/{s}/{w}/transactions` `{label}` | planner | open a transaction, with an optional label shown in conflicts |
 | `GET /states/{t}/{s}/{w}/transactions/{id}` | viewer | a transaction with its log |
 | `PUT /states/{t}/{s}/{w}/transactions/{id}/intent` `{addresses}` | planner | reserve planned changes |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/commit` | applier | commit |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/abort` | planner | abort |
 | `GET /states/{t}/{s}/{w}/transactions/{id}/state` | viewer | the state the transaction holds |
+| `PUT, GET /states/{t}/{s}/{w}/transactions/{id}/plan` | planner | save or download the transaction's plan file (raw bytes, up to 64 MiB) |
+| `GET, PUT /tenants/{t}/orchestration` | viewer, admin | the tenant's pull request settings |
+| `GET /tenants/{t}/github` | admin | the GitHub App and the tenant's installations |
+| `POST /tenants/{t}/github/install` `{account}` | admin | a link that installs the App on a GitHub account for the tenant |
+| `GET /tenants/{t}/github/workflow` | admin | the workflow file for repositories |
+| `GET /tenants/{t}/runs[?repo=&pr=&limit=]`, `GET /tenants/{t}/runs/{id}` | viewer | pull request runs, newest first |
+| `POST /tenants/{t}/runs/{id}/claim` | GitHub OIDC token | claim a run from its Actions job; returns a run token |
+| `POST /tenants/{t}/runs/{id}/heartbeat`, `POST /tenants/{t}/runs/{id}/report` | the run's token | keep a run alive, report its result |
+| `GET /github`, `POST /github/setup` `{name, org, public}` | root | the GitHub App; a link that creates it |
 
 ## Searching resources
 

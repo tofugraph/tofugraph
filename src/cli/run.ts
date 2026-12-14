@@ -98,12 +98,26 @@ export class Runner {
     return env;
   }
 
-  /** Runs the binary. With capture, returns its stdout instead of passing it through. */
-  run(txId: string, args: string[], capture = false): Promise<string> {
+  /**
+   * Runs the binary. With capture, returns its stdout instead of passing it
+   * through. With tee, output is passed through and also handed to tee.
+   */
+  run(txId: string, args: string[], capture = false, tee?: (s: string) => void): Promise<string> {
     return new Promise((resolve, reject) => {
-      const child = spawn(this.bin, args, { env: this.env(txId), stdio: ["inherit", capture ? "pipe" : "inherit", "inherit"] });
+      const piped = capture || !!tee;
+      const child = spawn(this.bin, args, { env: this.env(txId), stdio: ["inherit", piped ? "pipe" : "inherit", tee ? "pipe" : "inherit"] });
       const chunks: Buffer[] = [];
-      child.stdout?.on("data", (c: Buffer) => chunks.push(c));
+      child.stdout?.on("data", (c: Buffer) => {
+        if (capture) chunks.push(c);
+        else {
+          process.stdout.write(c);
+          tee?.(c.toString("utf8"));
+        }
+      });
+      child.stderr?.on("data", (c: Buffer) => {
+        process.stderr.write(c);
+        tee?.(c.toString("utf8"));
+      });
       child.on("error", reject);
       child.on("close", (code) => {
         if (code === 0) resolve(Buffer.concat(chunks).toString("utf8"));
@@ -116,17 +130,22 @@ export class Runner {
     await this.client.json("POST", this.txPath(id, "/abort")).catch(() => undefined);
   }
 
-  /** Opens a transaction, plans into planPath and reserves the planned changes. */
-  async plan(planPath: string, extra: string[]): Promise<Tx> {
+  /**
+   * Plans into planPath and reserves the planned changes. Opens a
+   * transaction, unless txId names one that is already open.
+   */
+  async plan(planPath: string, extra: string[], txId?: string, tee?: (s: string) => void): Promise<Tx & { showJson: string }> {
     if (backendAddress(".").hasPassword) {
       throw new UsageError(
         "the backend configuration sets a password; remove it and pass the API key in TOFUGRAPH_API_KEY or TF_HTTP_PASSWORD, so that tofugraph can route the run to its transaction",
       );
     }
-    let tx = await this.client.json<Tx>("POST", `${apiStatePath(this.state)}/transactions`);
+    let tx = txId ? await this.client.json<Tx>("GET", this.txPath(txId)) : await this.client.json<Tx>("POST", `${apiStatePath(this.state)}/transactions`);
+    let showJson: string;
     try {
-      await this.run(tx.id, ["plan", "-input=false", `-out=${planPath}`, ...extra]);
-      const keys = plannedChanges(await this.run(tx.id, ["show", "-json", planPath], true));
+      await this.run(tx.id, ["plan", "-input=false", ...(tee ? ["-no-color"] : []), `-out=${planPath}`, ...extra], false, tee);
+      showJson = await this.run(tx.id, ["show", "-json", planPath], true);
+      const keys = plannedChanges(showJson);
       try {
         tx = await this.client.json<Tx>("PUT", this.txPath(tx.id, "/intent"), { addresses: keys });
       } catch (e) {
@@ -136,7 +155,7 @@ export class Runner {
       const pf: PlanFile = { tx_id: tx.id, state: this.state, url: this.client.url };
       writeFileSync(sidecar(planPath), JSON.stringify(pf, null, 2) + "\n", { mode: 0o600 });
       this.log(`\ntofugraph: transaction ${tx.id} reserves ${keys.length} planned changes on ${refString(this.state)}.`);
-      return tx;
+      return { ...tx, showJson };
     } catch (e) {
       await this.abort(tx.id);
       throw e;
@@ -144,10 +163,10 @@ export class Runner {
   }
 
   /** Applies a saved plan in its transaction and commits the transaction. */
-  async apply(planPath: string, txId: string, extra: string[]): Promise<void> {
+  async apply(planPath: string, txId: string, extra: string[], tee?: (s: string) => void): Promise<Tx> {
     let applyErr: unknown = null;
     try {
-      await this.run(txId, ["apply", "-input=false", ...extra, planPath]);
+      await this.run(txId, ["apply", "-input=false", ...(tee ? ["-no-color"] : []), ...extra, planPath], false, tee);
     } catch (e) {
       applyErr = e;
     }
@@ -170,6 +189,12 @@ export class Runner {
       /* already gone */
     }
     if (applyErr) throw new Error(`apply failed: ${(applyErr as Error).message}`);
+    return tx;
+  }
+
+  /** Runs "init" for a working directory whose state lives in transaction txId. */
+  async init(txId: string, tee?: (s: string) => void): Promise<void> {
+    await this.run(txId, ["init", "-input=false", ...(tee ? ["-no-color"] : [])], false, tee);
   }
 
   /** Plans, asks for confirmation unless autoApprove, applies and commits. */

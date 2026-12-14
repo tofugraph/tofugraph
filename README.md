@@ -13,6 +13,9 @@ in your own Cloudflare account. It works on the Workers Free plan.
   at the same time. Each commit merges the changed instances into the latest
   state and refuses with a clear conflict list when someone else changed the
   same instance.
+- **Pull requests.** Plans and applies from GitHub pull requests, run by
+  GitHub Actions in your repositories. Pull requests that change different
+  resources plan and apply in parallel, with no directory locks.
 - **State queries.** Search resource instances across every state of a
   tenant with [CEL](https://cel.dev) filters, count them by type, module and
   provider, diff revisions, and list what depends on a resource.
@@ -90,6 +93,21 @@ binary is `TF_CMD`, or `tofu`, or `terraform`.
 See [docs/transactions.md](docs/transactions.md) for how commits are
 checked and merged.
 
+## Pull requests
+
+Connect GitHub once, then each repository describes its projects in
+`.tofugraph.yml`:
+
+```sh
+tofugraph github setup --name tofugraph-acme            # root key: creates the GitHub App
+tofugraph github install --tenant acme --account acme   # admin key: installs it for a tenant
+tofugraph github workflow --tenant acme > .github/workflows/tofugraph.yml
+```
+
+Pull requests are planned when they change a project, and `tofugraph apply`
+in a comment applies them once they meet the apply requirements. See
+[docs/pull-requests.md](docs/pull-requests.md).
+
 ## Queries
 
 ```sh
@@ -120,6 +138,7 @@ revision is never deleted. With no policy, everything is kept.
 
 - [docs/http-backend.md](docs/http-backend.md): the backend protocol, locking and limits
 - [docs/transactions.md](docs/transactions.md): resource-level transactions
+- [docs/pull-requests.md](docs/pull-requests.md): plans and applies from GitHub pull requests
 - [docs/api.md](docs/api.md): the HTTP API, keys and roles
 - [docs/architecture.md](docs/architecture.md): how it runs on Workers and Durable Objects
 - [docs/development.md](docs/development.md): building and testing

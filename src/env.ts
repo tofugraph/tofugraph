@@ -14,6 +14,12 @@ export interface Env {
   TOFUGRAPH_MAX_STATE_BYTES?: string;
   /** Hours after which an open transaction is aborted. Default 24. */
   TOFUGRAPH_TX_TTL_HOURS?: string;
+  /** GitHub web URL, for GitHub Enterprise Server. Default https://github.com. */
+  TOFUGRAPH_GITHUB_URL?: string;
+  /** GitHub REST API URL. Default https://api.github.com. */
+  TOFUGRAPH_GITHUB_API_URL?: string;
+  /** Issuer of GitHub Actions OIDC tokens. Default https://token.actions.githubusercontent.com. */
+  TOFUGRAPH_GITHUB_OIDC_ISSUER?: string;
 }
 
 export const DEFAULT_MAX_STATE_BYTES = 32 * 1024 * 1024;

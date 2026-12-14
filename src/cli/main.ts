@@ -6,6 +6,7 @@ import { refString } from "../lib/names";
 import { ApiError, type Connection, UsageError, apiStatePath, connect, statePath, tenantOf } from "./client";
 import { deploy } from "./deploy";
 import { Runner, type Tx, readPlanFile, tfCommand } from "./run";
+import { runRunner } from "./runner";
 
 declare const __VERSION__: string;
 const VERSION = typeof __VERSION__ === "string" ? __VERSION__ : "dev";
@@ -355,6 +356,16 @@ tx.command("abort")
     err(`Aborted ${id}.`);
   });
 
+tx.command("commit")
+  .description("commit an open transaction, for example one whose apply job stopped reporting")
+  .argument("<id>")
+  .addOption(stateOption())
+  .action(async (id: string, o: { state?: string }) => {
+    const c = conn(o, true);
+    const t = await c.client.json<Tx>("POST", txPath(c, id, "/commit"));
+    err(t.revision ? `Committed ${id} as revision ${t.revision}.` : `Committed ${id} with no state changes.`);
+  });
+
 tx.command("state")
   .description("write the state a transaction holds to stdout")
   .argument("<id>")
@@ -484,6 +495,116 @@ program
     const r = await c.client.json<{ events: Record<string, unknown>[] }>("GET", `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/audit?limit=${o.limit}`);
     if (o.json) return printJson(r.events);
     table(r.events, ["time", "actor", "action", "target", "detail"]);
+  });
+
+// ---- pull requests ---------------------------------------------------------------
+
+program
+  .command("runner")
+  .description("run one pull request plan or apply inside a GitHub Actions job (used by the workflow)")
+  .option("--run <tenant/id>", "the run (default: TOFUGRAPH_RUN)")
+  .action(async (o: { run?: string }) => {
+    const url = process.env.TOFUGRAPH_URL;
+    if (!url) throw new UsageError("set TOFUGRAPH_URL to the server's URL");
+    const run = o.run ?? process.env.TOFUGRAPH_RUN;
+    if (!run) throw new UsageError("set TOFUGRAPH_RUN or pass --run");
+    await runRunner({ url, run, log: err });
+  });
+
+const github = program.command("github").description("connect GitHub for pull request plans and applies");
+github
+  .command("setup")
+  .description("create the GitHub App for this server (needs the root key); prints a link to open in a browser")
+  .requiredOption("--name <name>", "the App's name, unique on GitHub, for example tofugraph-acme")
+  .option("--org <org>", "create the App in this organization instead of your user account")
+  .option("--public", "let other accounts install the App, for tenants in other organizations")
+  .action(async (o: { name: string; org?: string; public?: boolean }) => {
+    const r = await connect(undefined, false).client.json<{ url: string }>("POST", "/api/v1/github/setup", { name: o.name, org: o.org, public: !!o.public });
+    err("Open this link within 10 minutes to create the App on GitHub:");
+    out(r.url);
+  });
+github
+  .command("install")
+  .description("install the GitHub App for a tenant (needs an admin key); prints a link to open in a browser")
+  .addOption(tenantOption())
+  .requiredOption("--account <name>", "the GitHub user or organization to install the App on")
+  .action(async (o: { tenant?: string; account: string }) => {
+    const c = connect(undefined, false);
+    const r = await c.client.json<{ url: string }>("POST", `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/github/install`, { account: o.account });
+    err("Open this link within 10 minutes and pick the repositories to connect:");
+    out(r.url);
+  });
+github
+  .command("status")
+  .description("show the GitHub App and a tenant's installations")
+  .addOption(tenantOption())
+  .action(async (o: { tenant?: string }) => {
+    const c = connect(undefined, false);
+    printJson(await c.client.json("GET", `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/github`));
+  });
+github
+  .command("workflow")
+  .description("print the workflow file that runs plans and applies, to commit to each repository")
+  .addOption(tenantOption())
+  .action(async (o: { tenant?: string }) => {
+    const c = connect(undefined, false);
+    const r = await c.client.json<{ path: string; content: string }>("GET", `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/github/workflow`);
+    err(`Save this as ${r.path} on the default branch:\n`);
+    process.stdout.write(r.content);
+  });
+
+const runs = program.command("runs").description("show pull request runs");
+runs
+  .command("list")
+  .addOption(tenantOption())
+  .option("--repo <owner/name>", "only this repository")
+  .option("--pr <number>", "only this pull request", int("--pr"))
+  .option("--limit <n>", "how many", int("--limit"), 50)
+  .addOption(jsonOption())
+  .action(async (o: { tenant?: string; repo?: string; pr?: number; limit: number; json?: boolean }) => {
+    const c = connect(undefined, false);
+    const q = new URLSearchParams({ limit: String(o.limit) });
+    if (o.repo) q.set("repo", o.repo);
+    if (o.pr !== undefined) q.set("pr", String(o.pr));
+    const r = await c.client.json<{ runs: Record<string, unknown>[] }>("GET", `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/runs?${q}`);
+    if (o.json) return printJson(r.runs);
+    table(
+      r.runs.map((x) => ({ ...x, pr: `${x.repo}#${x.number}`, sha: String(x.sha).slice(0, 7) })),
+      ["id", "pr", "project", "command", "status", "sha", "actor", "created_at"],
+    );
+  });
+runs
+  .command("show")
+  .argument("<id>")
+  .addOption(tenantOption())
+  .action(async (id: string, o: { tenant?: string }) => {
+    const c = connect(undefined, false);
+    printJson(await c.client.json("GET", `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/runs/${encodeURIComponent(id)}`));
+  });
+
+const config = program.command("config").description("show or change a tenant's pull request settings");
+config
+  .command("get")
+  .addOption(tenantOption())
+  .action(async (o: { tenant?: string }) => {
+    const c = connect(undefined, false);
+    printJson((await c.client.json<{ config: unknown }>("GET", `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/orchestration`)).config);
+  });
+config
+  .command("set")
+  .description("replace the settings with a JSON object, from a file or - for stdin")
+  .addOption(tenantOption())
+  .argument("<file>")
+  .action(async (file: string, o: { tenant?: string }) => {
+    const c = connect(undefined, false);
+    const text = readFileSync(file === "-" ? 0 : file, "utf8");
+    let v: unknown;
+    try {
+      v = JSON.parse(text);
+    } catch {
+      throw new UsageError(`${file} is not valid JSON`);
+    }
+    printJson((await c.client.json<{ config: unknown }>("PUT", `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/orchestration`, v)).config);
   });
 
 program

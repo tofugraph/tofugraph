@@ -63,6 +63,7 @@ interface TxRow {
   aborted_at: number | null;
   expires_at: number | null;
   log: string;
+  label: string | null;
   [k: string]: SqlStorageValue;
 }
 
@@ -76,6 +77,8 @@ export interface Conflict {
   address: string;
   tx_id: string;
   reason: "committed" | "open";
+  /** The other transaction's label, when it has one. */
+  label?: string;
 }
 
 class ConflictError extends HttpError {
@@ -104,7 +107,15 @@ CREATE TABLE IF NOT EXISTS transactions (
   aborted_at INTEGER, expires_at INTEGER, log TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS reservations (address TEXT PRIMARY KEY, tx_id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tx_state (tx_id TEXT NOT NULL, i INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (tx_id, i));
+CREATE TABLE IF NOT EXISTS tx_plan (tx_id TEXT NOT NULL, i INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (tx_id, i));
 `;
+
+/** Columns added after the first release, as [table, column, definition]. */
+const ADDED_COLUMNS: [string, string, string][] = [["transactions", "label", "TEXT"]];
+
+/** Largest saved plan file a transaction can hold. */
+export const MAX_PLAN_BYTES = 64 * 1024 * 1024;
+const LABEL = /^[\x20-\x7e]{1,200}$/;
 
 export interface Prepared {
   text: string;
@@ -124,6 +135,10 @@ export class StateDO extends DurableObject<Env> {
     this.sealer = new Sealer(env.TOFUGRAPH_ENCRYPTION_KEY);
     ctx.blockConcurrencyWhile(async () => {
       for (const stmt of SCHEMA.split(";").map((s) => s.trim()).filter(Boolean)) this.sql.exec(stmt);
+      for (const [table, col, def] of ADDED_COLUMNS) {
+        const cols = this.sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray();
+        if (!cols.some((c) => c.name === col)) this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
+      }
     });
   }
 
@@ -485,17 +500,18 @@ export class StateDO extends DurableObject<Env> {
       aborted_at: null,
       expires_at: null,
       log: "[]",
+      label: null,
     };
   }
 
   private putTx(t: TxRow): void {
     this.sql.exec(
-      `INSERT INTO transactions (id, kind, status, base_revision, revision, changes, intent, actor, created_at, committed_at, aborted_at, expires_at, log)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO transactions (id, kind, status, base_revision, revision, changes, intent, actor, created_at, committed_at, aborted_at, expires_at, log, label)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET status = excluded.status, base_revision = excluded.base_revision, revision = excluded.revision,
          changes = excluded.changes, intent = excluded.intent, actor = excluded.actor, committed_at = excluded.committed_at,
          aborted_at = excluded.aborted_at, expires_at = excluded.expires_at, log = excluded.log`,
-      t.id, t.kind, t.status, t.base_revision, t.revision, t.changes, t.intent, t.actor, t.created_at, t.committed_at, t.aborted_at, t.expires_at, t.log,
+      t.id, t.kind, t.status, t.base_revision, t.revision, t.changes, t.intent, t.actor, t.created_at, t.committed_at, t.aborted_at, t.expires_at, t.log, t.label,
     );
   }
 
@@ -522,8 +538,12 @@ export class StateDO extends DurableObject<Env> {
     return (Number.isFinite(h) && h > 0 ? h : 24) * 3_600_000;
   }
 
-  private beginTx(actor: string): TxRow {
+  private beginTx(actor: string, label: unknown = null): TxRow {
+    if (label !== null && label !== undefined && (typeof label !== "string" || !LABEL.test(label))) {
+      throw new HttpError(400, "label must be 1 to 200 printable ASCII characters");
+    }
     const t = this.newTx("native", actor);
+    t.label = (label as string | null) ?? null;
     t.base_revision = this.head();
     t.expires_at = t.created_at + this.txTtl();
     this.log(t, "info", t.base_revision ? `opened on revision ${t.base_revision}` : "opened on an empty state");
@@ -555,7 +575,7 @@ export class StateDO extends DurableObject<Env> {
         const r = this.sql.exec<{ tx_id: string }>("SELECT tx_id FROM reservations WHERE address = ?", a).toArray()[0];
         if (r && r.tx_id !== id) conflicts.push({ address: a, tx_id: r.tx_id, reason: "open" });
       }
-      if (conflicts.length) throw new ConflictError("the plan changes resources that other transactions changed or reserved", conflicts);
+      if (conflicts.length) throw new ConflictError("the plan changes resources that other transactions changed or reserved", this.labelled(conflicts));
       this.sql.exec("DELETE FROM reservations WHERE tx_id = ?", id);
       for (const a of addrs) this.sql.exec("INSERT INTO reservations (address, tx_id) VALUES (?, ?)", a, id);
       t.intent = JSON.stringify(addrs);
@@ -563,6 +583,41 @@ export class StateDO extends DurableObject<Env> {
       this.putTx(t);
     });
     return t;
+  }
+
+  /** Adds the other transactions' labels to conflicts. */
+  private labelled(conflicts: Conflict[]): Conflict[] {
+    const labels = new Map<string, string | null>();
+    for (const c of conflicts) {
+      if (!labels.has(c.tx_id)) labels.set(c.tx_id, this.sql.exec<{ label: string | null }>("SELECT label FROM transactions WHERE id = ?", c.tx_id).toArray()[0]?.label ?? null);
+      const l = labels.get(c.tx_id);
+      if (l) c.label = l;
+    }
+    return conflicts;
+  }
+
+  /** Stores the saved plan file of an open transaction, replacing any earlier one. */
+  private async writeTxPlan(id: string, data: Uint8Array): Promise<TxRow> {
+    const t = this.openTx(id);
+    if (data.length === 0) throw new HttpError(400, "the plan file is empty");
+    if (data.length > MAX_PLAN_BYTES) throw new HttpError(413, `plan files are limited to ${MAX_PLAN_BYTES} bytes`);
+    const parts: Uint8Array[] = [];
+    for (let i = 0; i < data.length; i += CHUNK) parts.push(await this.sealer.seal(data.subarray(i, i + CHUNK)));
+    this.ctx.storage.transactionSync(() => {
+      this.openTx(id);
+      this.sql.exec("DELETE FROM tx_plan WHERE tx_id = ?", id);
+      parts.forEach((p, i) => this.sql.exec("INSERT INTO tx_plan (tx_id, i, data) VALUES (?, ?, ?)", id, i, p));
+      this.log(t, "info", `plan file saved (${data.length} bytes)`);
+      this.putTx(t);
+    });
+    return t;
+  }
+
+  private async readTxPlan(id: string): Promise<Uint8Array | null> {
+    this.openTx(id);
+    const rows = this.sql.exec<{ data: ArrayBuffer }>("SELECT data FROM tx_plan WHERE tx_id = ? ORDER BY i", id).toArray();
+    if (!rows.length) return null;
+    return concat(await Promise.all(rows.map((r) => this.sealer.open(new Uint8Array(r.data)))));
   }
 
   private async writeTxState(id: string, text: string): Promise<void> {
@@ -609,6 +664,7 @@ export class StateDO extends DurableObject<Env> {
         t.committed_at = Date.now();
         this.log(t, "info", "committed with no state written");
         this.sql.exec("DELETE FROM reservations WHERE tx_id = ?", id);
+        this.sql.exec("DELETE FROM tx_plan WHERE tx_id = ?", id);
         this.putTx(t);
       });
       return t;
@@ -639,7 +695,7 @@ export class StateDO extends DurableObject<Env> {
       }
       if (conflicts.length) {
         conflicts.sort((a, b) => (a.address < b.address ? -1 : 1));
-        throw new ConflictError("resources in this transaction were changed by other commits", conflicts);
+        throw new ConflictError("resources in this transaction were changed by other commits", this.labelled(conflicts));
       }
       const merged = applyInstances(head, pending, take);
       merged.version = SUPPORTED_VERSION;
@@ -661,6 +717,7 @@ export class StateDO extends DurableObject<Env> {
       this.writeRevision(ref, prepared, graph, t);
       this.sql.exec("DELETE FROM tx_state WHERE tx_id = ?", id);
       this.sql.exec("DELETE FROM reservations WHERE tx_id = ?", id);
+      this.sql.exec("DELETE FROM tx_plan WHERE tx_id = ?", id);
     });
     this.afterWrite();
     return this.getTx(id);
@@ -682,6 +739,7 @@ export class StateDO extends DurableObject<Env> {
       this.log(t, "info", reason);
       this.sql.exec("DELETE FROM tx_state WHERE tx_id = ?", id);
       this.sql.exec("DELETE FROM reservations WHERE tx_id = ?", id);
+      this.sql.exec("DELETE FROM tx_plan WHERE tx_id = ?", id);
       this.putTx(t);
     });
     return t;
@@ -743,7 +801,18 @@ export class StateDO extends DurableObject<Env> {
     }
     if (a === "transactions") {
       if (!b && m === "GET") return json(this.listTransactions(q));
-      if (!b && m === "POST") return json(txView(this.beginTx(actor)), 201);
+      if (!b && m === "POST") {
+        const body = (await req.json().catch(() => ({}))) as { label?: unknown } | null;
+        return json(txView(this.beginTx(actor, body?.label ?? null)), 201);
+      }
+      if (b && c === "plan" && m === "PUT") {
+        const data = new Uint8Array(await req.arrayBuffer());
+        return json(txView(await this.serialize(() => this.writeTxPlan(b, data))));
+      }
+      if (b && c === "plan" && m === "GET") {
+        const data = await this.readTxPlan(b);
+        return data ? new Response(data, { headers: { "content-type": "application/octet-stream" } }) : error(404, "this transaction has no saved plan");
+      }
       if (b && !c && m === "GET") return json(txView(this.getTx(b)));
       if (b && c === "intent" && m === "PUT") {
         const body = (await req.json()) as { addresses?: string[] };
@@ -1060,6 +1129,7 @@ function txView(t: TxRow) {
     aborted_at: iso(t.aborted_at),
     expires_at: iso(t.expires_at),
     log: JSON.parse(t.log) as TxLog[],
+    label: t.label ?? null,
   };
 }
 
