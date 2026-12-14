@@ -1,0 +1,66 @@
+# Resource-level transactions
+
+The `http` backend locks a whole state, so two runs against one state wait
+for each other even when they change unrelated resources. Tofugraph adds
+transactions that work at the level of resource instances, while still
+running the unmodified `tofu` or `terraform` binary.
+
+## How a run works
+
+`tofugraph plan` and `tofugraph apply` wrap the binary:
+
+1. **Begin.** The CLI opens a transaction on the state. The transaction
+   records the revision it starts from (its *base*).
+2. **Plan.** The CLI runs `tofu plan -out=FILE` with the API key sent as
+   `KEY#TXID`. The server routes this run's backend requests to the
+   transaction: reads return the base state, locking always succeeds, and
+   writes are kept in the transaction instead of the state.
+3. **Reserve.** The CLI reads the plan with `tofu show -json` and sends the
+   addresses of the instances it creates, updates, deletes, replaces or moves
+   (its *intent*). Data source reads are left out. The server refuses the
+   intent with 409 if another open transaction has reserved one of these
+   addresses, or if a commit since the base changed one of them. Otherwise
+   the addresses are reserved for this transaction.
+4. **Apply.** `tofugraph apply FILE` runs `tofu apply FILE` in the same
+   transaction. The state it writes is kept in the transaction.
+5. **Commit.** The CLI commits the transaction, even if apply failed part
+   way, because the written state describes what now exists.
+
+The plan file's transaction is recorded next to it in
+`FILE.tofugraph.json`, so plan and apply can run in different jobs.
+
+## How a commit is merged
+
+If nothing was committed since the base, the transaction's state becomes the
+next revision as written.
+
+Otherwise the server compares the transaction's state with its base and
+merges each changed instance into the latest revision:
+
+- An instance in the intent that another commit also changed since the base
+  is a conflict. The commit is refused with 409 and a list of the
+  conflicting addresses; the applied state stays in the transaction and can
+  be downloaded with `tofugraph tx state ID`.
+- Other instances in the intent take the transaction's version.
+- Instances changed outside the intent (refresh drift) take the
+  transaction's version, unless another commit changed them, in which case
+  the committed version is kept and a warning is logged on the transaction.
+- Root outputs are merged three ways: outputs the transaction changed take
+  its version, all others keep the latest.
+
+The merged state gets a serial one higher than both inputs. Commits are
+serialised per state, so each one sees the result of the one before.
+
+## Interplay with plain runs
+
+Plain `tofu apply` runs keep working and use the state lock. A commit waits
+for no one: it is refused with 423 while a plain run holds the lock. Plain
+writes do not check reservations, so a plain run can change a reserved
+instance; the transaction that reserved it then fails to commit with a
+conflict instead of overwriting the change.
+
+## Expiry
+
+Open transactions expire after `TOFUGRAPH_TX_TTL_HOURS` (24 unless set) and
+release their reservations. `tofugraph tx list` shows them and
+`tofugraph tx abort ID` ends one early.

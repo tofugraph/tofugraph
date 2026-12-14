@@ -1,0 +1,309 @@
+// End-to-end tests: the built Worker on a local workerd, driven by real
+// OpenTofu and Terraform binaries and by the tofugraph CLI.
+//
+// The binaries are found through TOFU_BIN and TERRAFORM_BIN, or tofu and
+// terraform on PATH. Tests for a missing binary are skipped.
+
+import { spawn, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import type { Miniflare } from "miniflare";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { ROOT_KEY, startServer } from "./server";
+
+const CLI = resolve("dist/cli.js");
+
+function which(name: string): string | null {
+  const r = spawnSync("sh", ["-c", `command -v ${name}`], { encoding: "utf8" });
+  return r.status === 0 ? r.stdout.trim() : null;
+}
+
+const BINARIES = [
+  { name: "tofu", bin: process.env.TOFU_BIN || which("tofu") },
+  { name: "terraform", bin: process.env.TERRAFORM_BIN || which("terraform") },
+];
+
+const CONFIG = `
+terraform {
+  backend "http" {}
+}
+variable "a" { default = "a1" }
+variable "b" { default = "b1" }
+resource "terraform_data" "a" { input = var.a }
+resource "terraform_data" "b" { input = var.b }
+resource "terraform_data" "c" { input = terraform_data.a.output }
+output "a" { value = terraform_data.a.output }
+output "b" { value = terraform_data.b.output }
+`;
+
+interface Result {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+function run(cmd: string, args: string[], cwd: string, env: Record<string, string> = {}): Promise<Result> {
+  return new Promise((done, fail) => {
+    const child = spawn(cmd, args, {
+      cwd,
+      env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "/tmp", CHECKPOINT_DISABLE: "1", TF_IN_AUTOMATION: "1", ...env },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d: Buffer) => (stdout += d));
+    child.stderr.on("data", (d: Buffer) => (stderr += d));
+    child.on("error", fail);
+    child.on("close", (code) => done({ code: code ?? -1, stdout, stderr }));
+  });
+}
+
+function ok(r: Result): Result {
+  if (r.code !== 0) throw new Error(`exit ${r.code}\n--- stdout\n${r.stdout}\n--- stderr\n${r.stderr}`);
+  return r;
+}
+
+let mf: Miniflare;
+let url: string;
+const keys: Record<string, string> = {};
+
+async function api<T = unknown>(method: string, path: string, key: string, body?: unknown): Promise<{ status: number; body: T }> {
+  const r = await fetch(url + path, { method, headers: { authorization: `Bearer ${key}` }, body: body === undefined ? undefined : JSON.stringify(body) });
+  const text = await r.text();
+  return { status: r.status, body: (text ? JSON.parse(text) : null) as T };
+}
+
+beforeAll(async () => {
+  ok(await run(process.execPath, ["scripts/build.mjs"], process.cwd()));
+  ({ mf, url } = await startServer());
+  expect((await api("POST", "/api/v1/tenants", ROOT_KEY, { name: "acme" })).status).toBe(201);
+  for (const role of ["viewer", "planner", "applier", "admin"]) {
+    const r = await api<{ secret: string }>("POST", "/api/v1/tenants/acme/keys", ROOT_KEY, { name: role, role });
+    keys[role] = r.body.secret;
+  }
+});
+
+afterAll(async () => {
+  await mf?.dispose();
+});
+
+/** A working directory with the test configuration, initialised against state. */
+async function workdir(bin: string, state: string, key = keys.applier!): Promise<{ dir: string; env: Record<string, string> }> {
+  const dir = mkdtempSync(join(tmpdir(), "tofugraph-e2e-"));
+  writeFileSync(join(dir, "main.tf"), CONFIG);
+  const addr = `${url}/acme/${state}`;
+  const env = {
+    TF_HTTP_ADDRESS: addr,
+    TF_HTTP_LOCK_ADDRESS: addr + "/lock",
+    TF_HTTP_UNLOCK_ADDRESS: addr + "/lock",
+    TF_HTTP_USERNAME: "tofugraph",
+    TF_HTTP_PASSWORD: key,
+  };
+  ok(await run(bin, ["init", "-input=false"], dir, env));
+  return { dir, env };
+}
+
+for (const { name, bin } of BINARIES) {
+  describe.skipIf(!bin)(`${name} http backend`, () => {
+    const tf = bin!;
+
+    it("applies, plans clean, and destroys", async () => {
+      const { dir, env } = await workdir(tf, `${name}-basic`);
+      ok(await run(tf, ["apply", "-auto-approve", "-input=false"], dir, env));
+      const plan = await run(tf, ["plan", "-detailed-exitcode", "-input=false"], dir, env);
+      expect(plan.code, plan.stdout + plan.stderr).toBe(0);
+      expect(ok(await run(tf, ["state", "list"], dir, env)).stdout.trim().split("\n").sort()).toEqual(["terraform_data.a", "terraform_data.b", "terraform_data.c"]);
+
+      ok(await run(tf, ["apply", "-auto-approve", "-input=false", "-var", "a=a2"], dir, env));
+      const meta = await api<{ revision: number; instances: number; locked: boolean }>("GET", `/api/v1/states/acme/${name}-basic/default`, keys.viewer!);
+      expect(meta.body).toMatchObject({ revision: 2, instances: 3, locked: false });
+
+      // The exported state is what the binary reads.
+      const pulled = JSON.parse(ok(await run(tf, ["state", "pull"], dir, env)).stdout);
+      const exported = JSON.parse(ok(await run(process.execPath, [CLI, "states", "export", "--state", `acme/${name}-basic`], dir, { TOFUGRAPH_URL: url, TOFUGRAPH_API_KEY: keys.viewer! })).stdout);
+      expect(exported).toEqual(pulled);
+
+      ok(await run(tf, ["destroy", "-auto-approve", "-input=false"], dir, env));
+      const after = await api<{ instances: number }>("GET", `/api/v1/states/acme/${name}-basic/default`, keys.viewer!);
+      expect(after.body.instances).toBe(0);
+    });
+
+    it("keeps workspaces in the URL apart", async () => {
+      const one = await workdir(tf, `${name}-ws/one`);
+      const two = await workdir(tf, `${name}-ws/two`);
+      ok(await run(tf, ["apply", "-auto-approve", "-input=false", "-var", "a=one"], one.dir, one.env));
+      ok(await run(tf, ["apply", "-auto-approve", "-input=false", "-var", "a=two"], two.dir, two.env));
+      const out1 = JSON.parse(ok(await run(tf, ["output", "-json"], one.dir, one.env)).stdout);
+      const out2 = JSON.parse(ok(await run(tf, ["output", "-json"], two.dir, two.env)).stdout);
+      expect(out1.a.value).toBe("one");
+      expect(out2.a.value).toBe("two");
+      const states = await api<{ states: { state: string; workspace: string }[] }>("GET", "/api/v1/tenants/acme/states", keys.viewer!);
+      expect(states.body.states.filter((s) => s.state === `${name}-ws`).map((s) => s.workspace)).toEqual(["one", "two"]);
+    });
+
+    it("reports a held lock and force-unlocks it", async () => {
+      const { dir, env } = await workdir(tf, `${name}-lock`);
+      ok(await run(tf, ["apply", "-auto-approve", "-input=false"], dir, env));
+      const lockUrl = `${url}/acme/${name}-lock/lock`;
+      const info = { ID: "11111111-2222-3333-4444-555555555555", Operation: "OperationTypeApply", Who: "someone@elsewhere", Version: "1.0.0", Created: new Date().toISOString(), Info: "" };
+      const auth = { authorization: "Basic " + Buffer.from(`tofugraph:${keys.applier}`).toString("base64") };
+      expect((await fetch(lockUrl, { method: "LOCK", headers: auth, body: JSON.stringify(info) })).status).toBe(200);
+      const second = await fetch(lockUrl, { method: "LOCK", headers: auth, body: JSON.stringify({ ...info, ID: "other" }) });
+      expect(second.status).toBe(423);
+      expect(((await second.json()) as { ID: string }).ID).toBe(info.ID);
+
+      const blocked = await run(tf, ["apply", "-auto-approve", "-input=false", "-lock-timeout=0s", "-var", "b=b2"], dir, env);
+      expect(blocked.code).not.toBe(0);
+      expect(blocked.stderr).toMatch(/lock/i);
+      expect(blocked.stderr).toContain(info.ID);
+
+      ok(await run(tf, ["force-unlock", "-force", info.ID], dir, env));
+      ok(await run(tf, ["apply", "-auto-approve", "-input=false", "-var", "b=b2"], dir, env));
+    });
+
+    it("enforces roles", async () => {
+      const { dir, env } = await workdir(tf, `${name}-roles`);
+      ok(await run(tf, ["apply", "-auto-approve", "-input=false"], dir, env));
+      const viewerEnv = { ...env, TF_HTTP_PASSWORD: keys.viewer! };
+      ok(await run(tf, ["plan", "-input=false", "-lock=false"], dir, viewerEnv));
+      const denied = await run(tf, ["apply", "-auto-approve", "-input=false", "-var", "a=x"], dir, viewerEnv);
+      expect(denied.code).not.toBe(0);
+      const plannerDenied = await run(tf, ["apply", "-auto-approve", "-input=false", "-var", "a=x"], dir, { ...env, TF_HTTP_PASSWORD: keys.planner! });
+      expect(plannerDenied.code).not.toBe(0);
+      const meta = await api<{ revision: number }>("GET", `/api/v1/states/acme/${name}-roles/default`, keys.viewer!);
+      expect(meta.body.revision).toBe(1);
+    });
+
+    it("applies disjoint plans in parallel and rejects overlapping ones", async () => {
+      const state = `${name}-tx`;
+      const cli = { TOFUGRAPH_URL: url, TOFUGRAPH_API_KEY: keys.applier!, TF_CMD: tf };
+      const first = await workdir(tf, state);
+      ok(await run(tf, ["apply", "-auto-approve", "-input=false"], first.dir, first.env));
+
+      // Two working copies at the same revision: one changes a (and c, which reads a), the other b.
+      const one = await workdir(tf, state);
+      const two = await workdir(tf, state);
+      const args = (v: string) => ["plan", "--state", `acme/${state}`, "--out", "p.tfplan", "--", "-var", v];
+      ok(await run(process.execPath, [CLI, ...args("a=a2")], one.dir, cli));
+      ok(await run(process.execPath, [CLI, ...args("b=b2")], two.dir, cli));
+      const sidecar = JSON.parse(readFileSync(join(one.dir, "p.tfplan.tofugraph.json"), "utf8")) as { tx_id: string };
+      const tx = await api<{ intent: string[]; status: string }>("GET", `/api/v1/states/acme/${state}/default/transactions/${sidecar.tx_id}`, keys.viewer!);
+      expect(tx.body.intent).toEqual(["terraform_data.a", "terraform_data.c"]);
+
+      // A third plan that touches a is refused while the first is open.
+      const three = await workdir(tf, state);
+      const clash = await run(process.execPath, [CLI, ...args("a=a3")], three.dir, cli);
+      expect(clash.code).toBe(1);
+      expect(clash.stderr).toContain("terraform_data.a");
+
+      // Apply the second first: both commit and both changes land.
+      ok(await run(process.execPath, [CLI, "apply", "p.tfplan"], two.dir, cli));
+      ok(await run(process.execPath, [CLI, "apply", "p.tfplan"], one.dir, cli));
+      const out = JSON.parse(ok(await run(tf, ["output", "-json"], first.dir, first.env)).stdout);
+      expect(out.a.value).toBe("a2");
+      expect(out.b.value).toBe("b2");
+      const plan = await run(tf, ["plan", "-detailed-exitcode", "-input=false", "-var", "a=a2", "-var", "b=b2"], first.dir, first.env);
+      expect(plan.code, plan.stdout + plan.stderr).toBe(0);
+
+      const revs = await api<{ revisions: { number: number; tx_id: string }[] }>("GET", `/api/v1/states/acme/${state}/default/revisions`, keys.viewer!);
+      expect(revs.body.revisions.map((r) => r.number)).toEqual([3, 2, 1]);
+      const txs = await api<{ transactions: { kind: string; status: string }[] }>("GET", `/api/v1/states/acme/${state}/default/transactions`, keys.viewer!);
+      expect(txs.body.transactions.filter((t) => t.kind === "native").map((t) => t.status).sort()).toEqual(["aborted", "committed", "committed"]);
+    });
+
+    it("plans and applies in one go, and refuses to commit over a newer direct write", async () => {
+      const state = `${name}-tx2`;
+      const cli = { TOFUGRAPH_URL: url, TOFUGRAPH_API_KEY: keys.applier!, TF_CMD: tf };
+      const w = await workdir(tf, state);
+      const r = ok(await run(process.execPath, [CLI, "apply", "--auto-approve", "--state", `acme/${state}`], w.dir, cli));
+      expect(r.stderr).toMatch(/committed transaction \S+ as revision 1/);
+      const again = ok(await run(process.execPath, [CLI, "apply", "--auto-approve", "--state", `acme/${state}`], w.dir, cli));
+      expect(again.stderr).toContain("no changes to apply");
+
+      // Reserve a, then change a with a plain apply that bypasses transactions.
+      const one = await workdir(tf, state);
+      ok(await run(process.execPath, [CLI, "plan", "--state", `acme/${state}`, "--out", "p.tfplan", "--", "-var", "a=mine"], one.dir, cli));
+      const direct = await run(tf, ["apply", "-auto-approve", "-input=false", "-var", "a=theirs"], w.dir, w.env);
+      const commit = await run(process.execPath, [CLI, "apply", "p.tfplan"], one.dir, cli);
+      // Plain writes are not blocked by reservations; the commit notices instead.
+      ok(direct);
+      expect(commit.code).toBe(1);
+      expect(commit.stderr).toContain("terraform_data.a");
+      expect(commit.stderr).toContain("tofugraph tx state");
+    });
+  });
+}
+
+describe("api", () => {
+  it("searches across a tenant with CEL", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tofugraph-e2e-"));
+    mkdirSync(dir, { recursive: true });
+    const state = {
+      version: 4,
+      terraform_version: "1.13.11",
+      serial: 1,
+      lineage: "search",
+      outputs: { secret: { value: "hunter2", type: "string", sensitive: true } },
+      resources: [
+        {
+          mode: "managed",
+          type: "aws_instance",
+          name: "web",
+          provider: 'provider["registry.opentofu.org/hashicorp/aws"]',
+          instances: [
+            { index_key: 0, schema_version: 1, attributes: { instance_type: "t3.micro", password: "p" }, sensitive_attributes: [[{ type: "get_attr", value: "password" }]] },
+            { index_key: 1, schema_version: 1, attributes: { instance_type: "t3.large", password: "q" }, sensitive_attributes: [[{ type: "get_attr", value: "password" }]] },
+          ],
+        },
+      ],
+    };
+    writeFileSync(join(dir, "s.tfstate"), JSON.stringify(state));
+    const cli = { TOFUGRAPH_URL: url, TOFUGRAPH_API_KEY: keys.applier! };
+    ok(await run(process.execPath, [CLI, "states", "import", "s.tfstate", "--state", "acme/search"], dir, cli));
+
+    const viewer = { TOFUGRAPH_URL: url, TOFUGRAPH_API_KEY: keys.viewer! };
+    const found = JSON.parse(ok(await run(process.execPath, [CLI, "resources", "--tenant", "acme", "--where", 'attrs.instance_type == "t3.micro"', "--json"], dir, viewer)).stdout);
+    expect(found.map((r: { key: string }) => r.key)).toEqual(["aws_instance.web[0]"]);
+    expect(found[0].attrs.password).toBe("(sensitive)");
+    const shown = await run(process.execPath, [CLI, "resources", "--state", "acme/search", "--show-sensitive", "--json"], dir, viewer);
+    expect(shown.code).toBe(1);
+    const outputs = await api<{ outputs: { name: string; value: unknown }[] }>("GET", "/api/v1/states/acme/search/default/outputs", keys.viewer!);
+    expect(JSON.stringify(outputs.body)).not.toContain("hunter2");
+    const bad = await api("GET", "/api/v1/tenants/acme/resources?where=" + encodeURIComponent("type =="), keys.viewer!);
+    expect(bad.status).toBe(400);
+  });
+
+  it("keeps tenants apart", async () => {
+    expect((await api("POST", "/api/v1/tenants", ROOT_KEY, { name: "other" })).status).toBe(201);
+    const k = await api<{ secret: string }>("POST", "/api/v1/tenants/other/keys", ROOT_KEY, { name: "x", role: "admin" });
+    const r = await fetch(`${url}/acme/search`, { headers: { authorization: `Bearer ${k.body.secret}` } });
+    expect(r.status).toBe(403);
+    expect((await api("GET", "/api/v1/tenants/acme/states", k.body.secret)).status).toBe(403);
+    expect((await api("POST", "/api/v1/tenants", keys.admin!, { name: "sneaky" })).status).toBe(403);
+    expect((await fetch(`${url}/acme/search`, { headers: { authorization: "Bearer tgk_acme_" + "x".repeat(43) } })).status).toBe(401);
+  });
+
+  it("sets and applies retention", async () => {
+    const r = await api("PUT", "/api/v1/tenants/acme/retention", keys.admin!, { keep_days: 90, keep_versions: 100, max_days: 360 });
+    expect(r.status).toBe(200);
+    expect((await api("PUT", "/api/v1/tenants/acme/retention", keys.applier!, { keep_days: 1 })).status).toBe(403);
+    expect((await api("PUT", "/api/v1/tenants/acme/retention", keys.admin!, { keep_days: 90, max_days: 10 })).status).toBe(400);
+    const audit = await api<{ events: { action: string }[] }>("GET", "/api/v1/tenants/acme/audit", keys.admin!);
+    expect(audit.body.events.map((e) => e.action)).toContain("tenant.retention");
+
+    // Prune a state down to its newest revision.
+    const exported = await fetch(`${url}/acme/search`, { headers: { authorization: `Bearer ${keys.viewer}` } });
+    const st = (await exported.json()) as { serial: number };
+    for (const serial of [st.serial + 1, st.serial + 2]) {
+      const w = await fetch(`${url}/acme/search`, { method: "POST", headers: { authorization: `Bearer ${keys.applier}` }, body: JSON.stringify({ ...st, serial }) });
+      expect(w.status).toBe(200);
+    }
+    const pruned = await api<{ deleted: number[] }>("POST", "/api/v1/states/acme/search/default/prune", keys.admin!, { keep_versions: 1 });
+    expect(pruned.status).toBe(200);
+    expect(pruned.body.deleted).toEqual([1, 2]);
+    const revs = await api<{ revisions: { number: number }[] }>("GET", "/api/v1/states/acme/search/default/revisions", keys.viewer!);
+    expect(revs.body.revisions.map((r) => r.number)).toEqual([3]);
+    expect((await api("GET", "/api/v1/states/acme/search/default/revisions/1", keys.viewer!)).status).toBe(404);
+  });
+});

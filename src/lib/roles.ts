@@ -1,0 +1,35 @@
+// Roles and what they allow.
+
+export const ROLES = ["viewer", "planner", "applier", "admin"] as const;
+export type Role = (typeof ROLES)[number];
+
+/**
+ * - read: read state, revisions, search, transactions
+ * - plan: take and release the state lock, open transactions, record a plan's intent, write a transaction's state, abort
+ * - apply: write live state, commit transactions
+ * - admin: delete states, manage keys and tenant settings
+ */
+export type Permission = "read" | "plan" | "apply" | "admin";
+
+const RANK: Record<Role, number> = { viewer: 0, planner: 1, applier: 2, admin: 3 };
+const NEEDS: Record<Permission, number> = { read: 0, plan: 1, apply: 2, admin: 3 };
+
+export function allows(role: Role, p: Permission): boolean {
+  return RANK[role] >= NEEDS[p];
+}
+
+export function isRole(s: unknown): s is Role {
+  return typeof s === "string" && (ROLES as readonly string[]).includes(s);
+}
+
+/** Who is making a request, as resolved by the Worker. */
+export interface Principal {
+  /** Key id, or "root" for the deploy-time admin key. */
+  id: string;
+  name: string;
+  /** A tenant name, or "*" for keys that can reach every tenant. */
+  tenant: string;
+  role: Role;
+  /** Optional globs of state names the key is limited to. */
+  states?: string[];
+}

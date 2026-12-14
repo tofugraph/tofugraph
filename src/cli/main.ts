@@ -1,0 +1,500 @@
+// The tofugraph command.
+
+import { readFileSync } from "node:fs";
+import { Command, Option } from "commander";
+import { refString } from "../lib/names";
+import { ApiError, type Connection, UsageError, apiStatePath, connect, statePath, tenantOf } from "./client";
+import { deploy } from "./deploy";
+import { Runner, type Tx, readPlanFile, tfCommand } from "./run";
+
+declare const __VERSION__: string;
+const VERSION = typeof __VERSION__ === "string" ? __VERSION__ : "dev";
+
+const out = (s: string): void => void process.stdout.write(s + "\n");
+const err = (s: string): void => void process.stderr.write(s + "\n");
+const printJson = (v: unknown): void => out(JSON.stringify(v, null, 2));
+
+/** Prints rows as aligned columns. */
+function table(rows: Record<string, unknown>[], cols: string[]) {
+  const cell = (v: unknown) => (v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : String(v));
+  const grid = [cols.map((c) => c.toUpperCase()), ...rows.map((r) => cols.map((c) => cell(r[c])))];
+  const widths = cols.map((_, i) => Math.max(...grid.map((g) => g[i]!.length)));
+  for (const g of grid) out(g.map((v, i) => (i === g.length - 1 ? v : v.padEnd(widths[i]!))).join("  ").trimEnd());
+}
+
+const stateOption = () => new Option("--state <name>", "state as TENANT/STATE[/WORKSPACE] (default: TOFUGRAPH_STATE or the backend address)");
+const tenantOption = () => new Option("--tenant <name>", "tenant (default: TOFUGRAPH_TENANT or the selected state's tenant)");
+const jsonOption = () => new Option("--json", "print JSON");
+
+function conn(opts: { state?: string }, needState = false): Connection {
+  return connect(opts.state, needState);
+}
+
+function needState(c: Connection) {
+  if (!c.state) throw new UsageError("no state selected: use --state TENANT/STATE[/WORKSPACE]");
+  return c.state;
+}
+
+function int(name: string) {
+  return (v: string) => {
+    const n = Number(v);
+    if (!Number.isInteger(n) || n < 0) throw new UsageError(`${name} must be a whole number`);
+    return n;
+  };
+}
+
+const program = new Command("tofugraph")
+  .description("A state server for OpenTofu and Terraform, on Cloudflare Workers.")
+  .version(VERSION, "-v, --version")
+  .showHelpAfterError()
+  .addHelpText(
+    "after",
+    `
+Client commands read TOFUGRAPH_URL and TOFUGRAPH_API_KEY. The state is taken
+from --state TENANT/STATE[/WORKSPACE], TOFUGRAPH_STATE, or the working
+directory's http backend address. Pass arguments for tofu after "--".`,
+  );
+
+// ---- deploy ------------------------------------------------------------------
+
+program
+  .command("deploy")
+  .description("deploy or update the server in a Cloudflare account (needs CLOUDFLARE_API_TOKEN)")
+  .option("--name <name>", "Worker name", "tofugraph")
+  .option("--account-id <id>", "Cloudflare account ID (default: CLOUDFLARE_ACCOUNT_ID, or the only account the token can see)")
+  .option("--rotate-root-key", "replace the root key; the old one stops working")
+  .option("--no-encryption", "on the first deploy, do not create an encryption key for stored state")
+  .action(async (o: { name: string; accountId?: string; rotateRootKey?: boolean; encryption: boolean }) => {
+    const r = await deploy({ name: o.name, accountId: o.accountId, rotateRootKey: !!o.rotateRootKey, encryption: o.encryption, log: err });
+    if (r.migrations.length) err(`Applied Durable Object migrations: ${r.migrations.join(", ")}`);
+    out(r.url ? `Deployed: ${r.url}` : "Deployed.");
+    if (r.rootKey) {
+      out(`\nRoot key (shown once; it can create tenants and admin keys):\n  ${r.rootKey}`);
+      out(`\nNext:\n  export TOFUGRAPH_URL=${r.url ?? "<your Worker URL>"}\n  export TOFUGRAPH_API_KEY=${r.rootKey}\n  tofugraph tenants create NAME`);
+    }
+    if (r.encryptionKey) out(`\nState is encrypted with a key stored as the Worker secret TOFUGRAPH_ENCRYPTION_KEY. Keep a copy somewhere safe:\n  ${r.encryptionKey}`);
+  });
+
+// ---- runs ----------------------------------------------------------------------
+
+program
+  .command("plan")
+  .description("plan in a transaction and reserve the planned changes")
+  .addOption(stateOption())
+  .option("--out <file>", "where to save the plan", "tofugraph.tfplan")
+  .argument("[args...]", "arguments for tofu plan")
+  .action(async (args: string[], o: { state?: string; out: string }) => {
+    const r = new Runner(conn(o, true), tfCommand(), err);
+    await r.plan(o.out, args);
+    err(`tofugraph: apply it with: tofugraph apply ${o.out}`);
+  });
+
+program
+  .command("apply")
+  .description("apply a saved plan and commit it, or plan and apply in one go")
+  .addOption(stateOption())
+  .option("--auto-approve", "apply without asking for confirmation")
+  .argument("[plan-and-args...]", "a plan file from tofugraph plan, then arguments for tofu")
+  .action(async (rest: string[], o: { state?: string; autoApprove?: boolean }) => {
+    if (rest.length && !rest[0]!.startsWith("-")) {
+      const planPath = rest[0]!;
+      const pf = readPlanFile(planPath);
+      const c = connect(refString(pf.state), true);
+      await new Runner(c, tfCommand(), err).apply(planPath, pf.tx_id, rest.slice(1));
+      return;
+    }
+    await new Runner(conn(o, true), tfCommand(), err).planAndApply(rest, !!o.autoApprove);
+  });
+
+// ---- queries -------------------------------------------------------------------
+
+const resources = program
+  .command("resources")
+  .description("search resource instances in one state or across a tenant")
+  .addOption(stateOption())
+  .addOption(tenantOption())
+  .option("--where <expr>", "CEL filter, for example: type == \"aws_instance\" && attrs.instance_type == \"t3.micro\"")
+  .option("--type <type>", "resource type")
+  .option("--module <module>", "module address (empty string for the root module)")
+  .option("--mode <mode>", "managed or data")
+  .option("--address <glob>", "address glob (one state only)")
+  .option("--states <glob>", "state name glob (tenant search only)")
+  .option("--limit <n>", "page size", int("--limit"), 100)
+  .option("--all", "fetch every page")
+  .option("--show-sensitive", "show sensitive values (needs an applier key)")
+  .addOption(jsonOption())
+  .action(async (o: Record<string, string | number | boolean | undefined>) => {
+    const c = connect(o.state as string | undefined, false);
+    const q = new URLSearchParams();
+    for (const [flag, param] of [
+      ["where", "where"],
+      ["type", "type"],
+      ["module", "module"],
+      ["mode", "mode"],
+      ["address", "address"],
+      ["states", "state"],
+    ] as const) {
+      if (o[flag] !== undefined) q.set(param, String(o[flag]));
+    }
+    q.set("limit", String(o.limit));
+    if (o.showSensitive) q.set("show_sensitive", "true");
+    const oneState = !!c.state && !o.tenant;
+    const path = oneState ? `${apiStatePath(c.state!)}/resources` : `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant as string | undefined, c))}/resources`;
+    const items: Record<string, unknown>[] = [];
+    for (;;) {
+      const page = await c.client.json<{ resources: Record<string, unknown>[]; next?: string }>("GET", `${path}?${q}`);
+      items.push(...page.resources);
+      if (!o.all || !page.next) {
+        if (page.next && !o.json) err(`(more results: use --all)`);
+        break;
+      }
+      q.set(oneState ? "after" : "cursor", page.next);
+    }
+    if (o.json) return printJson(items);
+    table(
+      items.map((i) => ({ ...i, state: `${i.state}/${i.workspace}` })),
+      oneState ? ["key", "type", "provider"] : ["state", "key", "type"],
+    );
+  });
+
+resources
+  .command("summary")
+  .description("count managed instances by type, module, provider and state")
+  .addOption(stateOption())
+  .addOption(tenantOption())
+  .option("--states <glob>", "state name glob (tenant summary only)")
+  .addOption(jsonOption())
+  .action(async (o: { state?: string; tenant?: string; states?: string; json?: boolean }) => {
+    const c = connect(o.state, false);
+    const oneState = !!c.state && !o.tenant;
+    const s = oneState
+      ? await c.client.json<Record<string, unknown>>("GET", `${apiStatePath(c.state!)}/summary`)
+      : await c.client.json<Record<string, unknown>>("GET", `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/resources/summary${o.states ? `?state=${encodeURIComponent(o.states)}` : ""}`);
+    if (o.json) return printJson(s);
+    out(`${s.instances} managed instances`);
+    for (const k of ["by_state", "by_type", "by_module", "by_provider"]) {
+      const m = s[k] as Record<string, number> | undefined;
+      if (!m || !Object.keys(m).length) continue;
+      out(`\n${k.slice(3)}:`);
+      for (const [n, v] of Object.entries(m).sort((a, b) => b[1] - a[1])) out(`  ${String(v).padStart(6)}  ${n || "(root)"}`);
+    }
+  });
+
+program
+  .command("blast-radius")
+  .description("list the resources that depend on a resource, directly or indirectly")
+  .argument("<address>", "resource address, for example aws_vpc.main")
+  .addOption(stateOption())
+  .addOption(jsonOption())
+  .action(async (address: string, o: { state?: string; json?: boolean }) => {
+    const c = conn(o, true);
+    const r = await c.client.json<{ address: string; dependents: Record<string, unknown>[] }>("GET", `${apiStatePath(c.state!)}/blast-radius?address=${encodeURIComponent(address)}`);
+    if (o.json) return printJson(r);
+    if (!r.dependents.length) return out(`Nothing depends on ${r.address}.`);
+    table(r.dependents, Object.keys(r.dependents[0]!));
+  });
+
+// ---- states --------------------------------------------------------------------
+
+const states = program.command("states").description("list, inspect, import, export and delete states");
+
+states
+  .command("list")
+  .description("list the states of a tenant")
+  .addOption(tenantOption())
+  .option("--deleted", "include deleted states")
+  .addOption(jsonOption())
+  .action(async (o: { tenant?: string; deleted?: boolean; json?: boolean }) => {
+    const c = connect(undefined, false);
+    const r = await c.client.json<{ states: Record<string, unknown>[] }>("GET", `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/states${o.deleted ? "?deleted=true" : ""}`);
+    if (o.json) return printJson(r.states);
+    table(r.states, ["state", "workspace", "revision", "serial", "instances", "updated_at"]);
+  });
+
+states
+  .command("show")
+  .description("show a state's metadata")
+  .addOption(stateOption())
+  .addOption(jsonOption())
+  .action(async (o: { state?: string; json?: boolean }) => {
+    const c = conn(o, true);
+    const m = await c.client.json<Record<string, unknown>>("GET", `${apiStatePath(c.state!)}/meta`);
+    if (o.json) return printJson(m);
+    for (const [k, v] of Object.entries(m)) out(`${k.padEnd(18)} ${v === null ? "" : typeof v === "object" ? JSON.stringify(v) : v}`);
+  });
+
+states
+  .command("revisions")
+  .description("list a state's revisions, newest first")
+  .addOption(stateOption())
+  .option("--limit <n>", "how many", int("--limit"), 20)
+  .option("--before <n>", "revisions before this one", int("--before"))
+  .addOption(jsonOption())
+  .action(async (o: { state?: string; limit: number; before?: number; json?: boolean }) => {
+    const c = conn(o, true);
+    const q = new URLSearchParams({ limit: String(o.limit) });
+    if (o.before) q.set("before", String(o.before));
+    const r = await c.client.json<{ revisions: Record<string, unknown>[] }>("GET", `${apiStatePath(c.state!)}/revisions?${q}`);
+    if (o.json) return printJson(r.revisions);
+    table(r.revisions, ["number", "serial", "size", "actor", "tx_id", "created_at"]);
+  });
+
+states
+  .command("outputs")
+  .description("show a state's outputs")
+  .addOption(stateOption())
+  .option("--show-sensitive", "show sensitive values (needs an applier key)")
+  .action(async (o: { state?: string; showSensitive?: boolean }) => {
+    const c = conn(o, true);
+    printJson(await c.client.json("GET", `${apiStatePath(c.state!)}/outputs${o.showSensitive ? "?show_sensitive=true" : ""}`));
+  });
+
+states
+  .command("diff")
+  .description("list the instances that changed between two revisions")
+  .addOption(stateOption())
+  .option("--from <n>", "older revision (default: the one before --to)", int("--from"))
+  .option("--to <n>", "newer revision (default: the latest)", int("--to"))
+  .addOption(jsonOption())
+  .action(async (o: { state?: string; from?: number; to?: number; json?: boolean }) => {
+    const c = conn(o, true);
+    const q = new URLSearchParams();
+    if (o.from !== undefined) q.set("from", String(o.from));
+    if (o.to !== undefined) q.set("to", String(o.to));
+    const r = await c.client.json<{ from: number; to: number; changes: { key: string; action: string }[] }>("GET", `${apiStatePath(c.state!)}/diff?${q}`);
+    if (o.json) return printJson(r);
+    out(`revision ${r.from} -> ${r.to}: ${r.changes.length} changes`);
+    for (const ch of r.changes) out(`  ${ch.action.padEnd(8)} ${ch.key}`);
+  });
+
+states
+  .command("export")
+  .description("write a state (or an older revision) to stdout")
+  .addOption(stateOption())
+  .option("--revision <n>", "revision number", int("--revision"))
+  .action(async (o: { state?: string; revision?: number }) => {
+    const c = conn(o, true);
+    const body = o.revision ? await c.client.text("GET", `${apiStatePath(c.state!)}/revisions/${o.revision}`) : await c.client.text("GET", statePath(c.state!));
+    process.stdout.write(body);
+  });
+
+states
+  .command("import")
+  .description("upload a .tfstate file as the state's next revision")
+  .argument("<file>", "state file, or - for stdin")
+  .addOption(stateOption())
+  .action(async (file: string, o: { state?: string }) => {
+    const c = conn(o, true);
+    const data = new Uint8Array(readFileSync(file === "-" ? 0 : file));
+    await c.client.request("POST", statePath(c.state!), data, { "content-type": "application/json" });
+    const m = await c.client.json<{ revision: number; instances: number }>("GET", `${apiStatePath(c.state!)}/meta`);
+    err(`Imported ${refString(c.state!)} as revision ${m.revision} (${m.instances} instances).`);
+  });
+
+states
+  .command("delete")
+  .description("delete a state (its revisions are kept until retention removes them)")
+  .addOption(stateOption())
+  .requiredOption("--yes", "confirm")
+  .action(async (o: { state?: string }) => {
+    const c = conn(o, true);
+    await c.client.request("DELETE", statePath(c.state!));
+    err(`Deleted ${refString(c.state!)}.`);
+  });
+
+states
+  .command("lock")
+  .description("show who holds a state's lock")
+  .addOption(stateOption())
+  .action(async (o: { state?: string }) => {
+    const c = conn(o, true);
+    try {
+      printJson(await c.client.json("GET", `${apiStatePath(c.state!)}/lock`));
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) return out("not locked");
+      throw e;
+    }
+  });
+
+// ---- transactions --------------------------------------------------------------
+
+const tx = program.command("tx").description("inspect and abort transactions");
+const txPath = (c: Connection, id = "", rest = "") => `${apiStatePath(needState(c))}/transactions${id ? "/" + encodeURIComponent(id) : ""}${rest}`;
+
+tx.command("list")
+  .description("list a state's transactions")
+  .addOption(stateOption())
+  .option("--status <status>", "open, committed, aborted or expired")
+  .addOption(jsonOption())
+  .action(async (o: { state?: string; status?: string; json?: boolean }) => {
+    const c = conn(o, true);
+    const r = await c.client.json<{ transactions: Tx[] }>("GET", txPath(c) + (o.status ? `?status=${encodeURIComponent(o.status)}` : ""));
+    if (o.json) return printJson(r.transactions);
+    table(
+      r.transactions.map((t) => ({ ...t, intent: t.intent?.length ?? "", changes: t.changes.length })),
+      ["id", "status", "base_revision", "revision", "intent", "changes", "actor", "created_at"],
+    );
+  });
+
+tx.command("show")
+  .description("show a transaction, with its log")
+  .argument("<id>")
+  .addOption(stateOption())
+  .action(async (id: string, o: { state?: string }) => {
+    const c = conn(o, true);
+    printJson(await c.client.json("GET", txPath(c, id)));
+  });
+
+tx.command("abort")
+  .description("abort an open transaction and release its reservations")
+  .argument("<id>")
+  .addOption(stateOption())
+  .action(async (id: string, o: { state?: string }) => {
+    const c = conn(o, true);
+    await c.client.json("POST", txPath(c, id, "/abort"));
+    err(`Aborted ${id}.`);
+  });
+
+tx.command("state")
+  .description("write the state a transaction holds to stdout")
+  .argument("<id>")
+  .addOption(stateOption())
+  .action(async (id: string, o: { state?: string }) => {
+    const c = conn(o, true);
+    process.stdout.write(await c.client.text("GET", txPath(c, id, "/state")));
+  });
+
+// ---- tenants and keys ----------------------------------------------------------
+
+const tenants = program.command("tenants").description("list and create tenants (create needs the root key)");
+tenants
+  .command("list")
+  .addOption(jsonOption())
+  .action(async (o: { json?: boolean }) => {
+    const r = await connect(undefined, false).client.json<{ tenants: Record<string, unknown>[] }>("GET", "/api/v1/tenants");
+    if (o.json) return printJson(r.tenants);
+    table(r.tenants, ["name", "created_at", "created_by"]);
+  });
+tenants
+  .command("create")
+  .argument("<name>")
+  .action(async (name: string) => {
+    await connect(undefined, false).client.json("POST", "/api/v1/tenants", { name });
+    err(`Created tenant ${name}. Create a key for it with: tofugraph keys create --tenant ${name} --name NAME --role admin`);
+  });
+
+const keys = program.command("keys").description("manage a tenant's API keys");
+keys
+  .command("list")
+  .addOption(tenantOption())
+  .addOption(jsonOption())
+  .action(async (o: { tenant?: string; json?: boolean }) => {
+    const c = connect(undefined, false);
+    const r = await c.client.json<{ keys: Record<string, unknown>[] }>("GET", `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/keys`);
+    if (o.json) return printJson(r.keys);
+    table(r.keys, ["id", "name", "role", "states", "created_at", "created_by"]);
+  });
+keys
+  .command("create")
+  .addOption(tenantOption())
+  .requiredOption("--name <name>", "what the key is for, for example ci or alice")
+  .addOption(new Option("--role <role>", "what the key may do").choices(["viewer", "planner", "applier", "admin"]).makeOptionMandatory())
+  .option("--states <globs...>", "limit the key to these state name globs")
+  .action(async (o: { tenant?: string; name: string; role: string; states?: string[] }) => {
+    const c = connect(undefined, false);
+    const r = await c.client.json<{ key: { id: string }; secret: string }>("POST", `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/keys`, {
+      name: o.name,
+      role: o.role,
+      states: o.states ?? null,
+    });
+    err(`Created key ${r.key.id}. The secret is shown once:`);
+    out(r.secret);
+  });
+keys
+  .command("delete")
+  .argument("<id>")
+  .addOption(tenantOption())
+  .action(async (id: string, o: { tenant?: string }) => {
+    const c = connect(undefined, false);
+    await c.client.request("DELETE", `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/keys/${encodeURIComponent(id)}`);
+    err(`Deleted key ${id}.`);
+  });
+
+const adminKeys = program.command("admin-keys").description("manage admin keys, which can reach every tenant (needs the root key)");
+adminKeys
+  .command("list")
+  .addOption(jsonOption())
+  .action(async (o: { json?: boolean }) => {
+    const r = await connect(undefined, false).client.json<{ keys: Record<string, unknown>[] }>("GET", "/api/v1/admin-keys");
+    if (o.json) return printJson(r.keys);
+    table(r.keys, ["id", "name", "created_at", "created_by"]);
+  });
+adminKeys
+  .command("create")
+  .requiredOption("--name <name>")
+  .action(async (o: { name: string }) => {
+    const r = await connect(undefined, false).client.json<{ key: { id: string }; secret: string }>("POST", "/api/v1/admin-keys", { name: o.name });
+    err(`Created admin key ${r.key.id}. The secret is shown once:`);
+    out(r.secret);
+  });
+adminKeys
+  .command("delete")
+  .argument("<id>")
+  .action(async (id: string) => {
+    await connect(undefined, false).client.request("DELETE", `/api/v1/admin-keys/${encodeURIComponent(id)}`);
+    err(`Deleted admin key ${id}.`);
+  });
+
+// ---- retention and audit -------------------------------------------------------
+
+const retention = program.command("retention").description("show or set how long revisions are kept, per tenant or per state");
+retention
+  .command("get")
+  .addOption(stateOption())
+  .addOption(tenantOption())
+  .action(async (o: { state?: string; tenant?: string }) => {
+    const c = connect(o.state, false);
+    const path = o.state ? `${apiStatePath(c.state!)}/retention` : `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/retention`;
+    printJson(await c.client.json("GET", path));
+  });
+retention
+  .command("set")
+  .description("set a policy: revisions older than --max-days, or older than --keep-days and beyond the newest --keep-versions, are deleted")
+  .addOption(stateOption())
+  .addOption(tenantOption())
+  .option("--keep-days <n>", "keep every revision younger than this", int("--keep-days"))
+  .option("--keep-versions <n>", "beyond --keep-days, keep this many of the newest revisions", int("--keep-versions"))
+  .option("--max-days <n>", "delete every revision older than this", int("--max-days"))
+  .option("--clear", "remove the policy (a state then follows its tenant; a tenant keeps everything)")
+  .action(async (o: { state?: string; tenant?: string; keepDays?: number; keepVersions?: number; maxDays?: number; clear?: boolean }) => {
+    const c = connect(o.state, false);
+    const path = o.state ? `${apiStatePath(c.state!)}/retention` : `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/retention`;
+    const policy = o.clear ? null : { keep_days: o.keepDays ?? null, keep_versions: o.keepVersions ?? null, max_days: o.maxDays ?? null };
+    printJson(await c.client.json("PUT", path, policy));
+  });
+
+program
+  .command("audit")
+  .description("show a tenant's audit log, newest first")
+  .addOption(tenantOption())
+  .option("--limit <n>", "how many", int("--limit"), 50)
+  .addOption(jsonOption())
+  .action(async (o: { tenant?: string; limit: number; json?: boolean }) => {
+    const c = connect(undefined, false);
+    const r = await c.client.json<{ events: Record<string, unknown>[] }>("GET", `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/audit?limit=${o.limit}`);
+    if (o.json) return printJson(r.events);
+    table(r.events, ["time", "actor", "action", "target", "detail"]);
+  });
+
+program
+  .command("whoami")
+  .description("show the API key in use")
+  .action(async () => printJson(await connect(undefined, false).client.json("GET", "/api/v1/whoami")));
+
+try {
+  await program.parseAsync(process.argv);
+} catch (e) {
+  err(`tofugraph: ${e instanceof Error ? e.message : String(e)}`);
+  if (process.env.TOFUGRAPH_DEBUG && e instanceof Error && !(e instanceof UsageError) && !(e instanceof ApiError)) err(e.stack ?? "");
+  process.exit(1);
+}

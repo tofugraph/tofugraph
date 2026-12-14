@@ -1,0 +1,87 @@
+# HTTP API
+
+All endpoints are under `/api/v1` and take an API key as
+`Authorization: Bearer <key>` (or as the password of Basic authentication).
+Responses are JSON. Errors look like `{"error": "..."}`, and conflicts add a
+`conflicts` list of `{address, tx_id, reason}`.
+
+## Keys and roles
+
+There are three kinds of key:
+
+| Key | Looks like | Can |
+| --- | --- | --- |
+| Root key | `tga_...` | everything; created by `tofugraph deploy`, stored only as a SHA-256 hash in the Worker secret `TOFUGRAPH_ROOT_KEY_SHA256` |
+| Admin key | `tga_...` | everything in every tenant, except creating tenants and admin keys |
+| Tenant key | `tgk_<tenant>_...` | what its role allows, in one tenant, optionally only in states matching a list of globs |
+
+Roles build on each other:
+
+| Role | Can |
+| --- | --- |
+| `viewer` | read states, revisions, outputs (masked), resources and transactions |
+| `planner` | also lock states, open transactions and reserve plans |
+| `applier` | also write states, commit transactions, and see sensitive values |
+| `admin` | also delete states, set retention, manage the tenant's keys and read its audit log |
+
+Keys are stored as SHA-256 hashes. A deleted key may keep working for up to
+a minute, because lookups are cached.
+
+## Endpoints
+
+| Method and path | Role | Does |
+| --- | --- | --- |
+| `GET /whoami` | any | the key in use |
+| `GET /tenants` | any | tenants the key can reach |
+| `POST /tenants` `{name}` | root | create a tenant |
+| `GET, POST /admin-keys`, `DELETE /admin-keys/{id}` | root | manage admin keys |
+| `GET, POST /tenants/{t}/keys` `{name, role, states}`, `DELETE /tenants/{t}/keys/{id}` | admin | manage tenant keys; the secret is returned once |
+| `GET, PUT /tenants/{t}/retention` | viewer, admin | the tenant's retention policy |
+| `GET /tenants/{t}/states[?deleted=true]` | viewer | the tenant's states and workspaces |
+| `GET /tenants/{t}/audit[?limit=&before=]` | admin | audit log, newest first |
+| `GET /tenants/{t}/resources` | viewer | search every state; see below |
+| `GET /tenants/{t}/resources/summary[?state=GLOB]` | viewer | instance counts by type, module, provider and state |
+| `GET /states/{t}/{s}/{w}` | viewer | metadata of one state |
+| `GET /states/{t}/{s}/{w}/revisions[?limit=&before=]` | viewer | revisions, newest first |
+| `GET /states/{t}/{s}/{w}/revisions/{n}` | viewer | the state file of revision n |
+| `GET /states/{t}/{s}/{w}/outputs[?show_sensitive=true]` | viewer | root outputs |
+| `GET /states/{t}/{s}/{w}/resources` | viewer | search one state |
+| `GET /states/{t}/{s}/{w}/summary` | viewer | instance counts |
+| `GET /states/{t}/{s}/{w}/diff?from=&to=` | viewer | instances that changed between two revisions |
+| `GET /states/{t}/{s}/{w}/blast-radius?address=` | viewer | resources that depend on a resource, directly or not |
+| `GET /states/{t}/{s}/{w}/lock` | viewer | the lock holder, or 404 |
+| `GET, PUT /states/{t}/{s}/{w}/retention` | viewer, admin | the state's retention override |
+| `POST /states/{t}/{s}/{w}/prune` `{policy}` | admin | apply a retention policy now |
+| `GET /states/{t}/{s}/{w}/transactions[?status=]` | viewer | transactions, newest first |
+| `POST /states/{t}/{s}/{w}/transactions` | planner | open a transaction |
+| `GET /states/{t}/{s}/{w}/transactions/{id}` | viewer | a transaction with its log |
+| `PUT /states/{t}/{s}/{w}/transactions/{id}/intent` `{addresses}` | planner | reserve planned changes |
+| `POST /states/{t}/{s}/{w}/transactions/{id}/commit` | applier | commit |
+| `POST /states/{t}/{s}/{w}/transactions/{id}/abort` | planner | abort |
+| `GET /states/{t}/{s}/{w}/transactions/{id}/state` | viewer | the state the transaction holds |
+
+## Searching resources
+
+The resource endpoints return `{resources: [...], next}`. Pass `next` back as
+`after` (one state) or `cursor` (tenant) for the next page. Parameters:
+
+- `type`, `module`, `mode`, `provider`: exact matches.
+- `address`: a glob on the instance address (one state only).
+- `state`, `workspace`: a glob on state names and an exact workspace (tenant only).
+- `where`: a [CEL](https://cel.dev) expression over each instance.
+- `limit`: page size, up to 1000 (default 100).
+- `show_sensitive=true`: unmask sensitive attributes (applier).
+
+Each instance has `tenant`, `state`, `workspace`, `key`, `address`,
+`resource`, `module`, `mode`, `type`, `name`, `provider`, `index`,
+`deposed`, `status`, `attrs` and `dependencies`, and the `where` expression
+can use all of them:
+
+```
+type == "aws_s3_bucket" && !has(attrs.versioning)
+module.startsWith("module.network") && attrs.tags.env == "prod"
+attrs.ingress.exists(r, r.cidr_blocks.exists(c, c == "0.0.0.0/0"))
+```
+
+An expression that fails on an instance (for example a missing attribute)
+does not match it.

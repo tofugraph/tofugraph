@@ -1,0 +1,1066 @@
+// StateDO: one Durable Object per tenant/state/workspace. It holds the
+// state's revisions, its resource graph, the HTTP backend lock and the
+// native transactions, all in the object's own SQLite database.
+
+import { DurableObject } from "cloudflare:workers";
+import type { Env } from "../env";
+import { maxStateBytes } from "../env";
+import {
+  applyInstances,
+  canonical,
+  diff,
+  edges,
+  encodeState,
+  entryFingerprint,
+  instances,
+  keyAddress,
+  mergeOutputs,
+  parseState,
+  plain,
+  resourceAddress,
+  StateError,
+  SUPPORTED_VERSION,
+  type Change,
+  type Json,
+  type State,
+} from "../lib/tfstate";
+import { gunzip, gzip, md5Base64, randomId, Sealer, sha256Hex } from "../lib/crypto";
+import { error, HttpError, intParam, json } from "../lib/http";
+import { refString, type StateRef } from "../lib/names";
+import { effectivePolicy, revisionsToDelete, validatePolicy, type RetentionPolicy } from "../lib/retention";
+import { compileFilter, maskSensitive, type SearchItem } from "../lib/search";
+
+const CHUNK = 1024 * 1024; // revision blobs are stored in 1 MiB chunks
+const DAY = 86_400_000;
+
+interface Meta {
+  tenant: string;
+  state: string;
+  workspace: string;
+  revision: number; // head revision, 0 when there is none
+  serial: number;
+  lineage: string;
+  terraform_version: string;
+  resources: number;
+  instances: number;
+  deleted: boolean;
+  created_at: number;
+  updated_at: number;
+  retention: RetentionPolicy | null;
+}
+
+interface TxRow {
+  id: string;
+  kind: string;
+  status: string;
+  base_revision: number;
+  revision: number | null;
+  changes: string;
+  intent: string | null;
+  actor: string;
+  created_at: number;
+  committed_at: number | null;
+  aborted_at: number | null;
+  expires_at: number | null;
+  log: string;
+  [k: string]: SqlStorageValue;
+}
+
+interface TxLog {
+  time: string;
+  level: "info" | "warn";
+  message: string;
+}
+
+export interface Conflict {
+  address: string;
+  tx_id: string;
+  reason: "committed" | "open";
+}
+
+class ConflictError extends HttpError {
+  constructor(message: string, conflicts: Conflict[] = []) {
+    super(409, message, { conflicts });
+  }
+}
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS meta (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS revisions (
+  number INTEGER PRIMARY KEY, serial INTEGER NOT NULL, lineage TEXT NOT NULL, size INTEGER NOT NULL,
+  sha256 TEXT NOT NULL, tx_id TEXT NOT NULL, actor TEXT NOT NULL, created_at INTEGER NOT NULL, chunks INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS revision_chunks (number INTEGER NOT NULL, i INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (number, i));
+CREATE TABLE IF NOT EXISTS instances (
+  key TEXT PRIMARY KEY, address TEXT NOT NULL, resource TEXT NOT NULL, module TEXT NOT NULL, mode TEXT NOT NULL,
+  type TEXT NOT NULL, name TEXT NOT NULL, provider TEXT NOT NULL, idx TEXT, deposed TEXT, status TEXT,
+  schema_version INTEGER, attrs BLOB, sensitive TEXT, deps TEXT NOT NULL, fp TEXT NOT NULL,
+  last_rev INTEGER NOT NULL, last_tx TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS edges (src TEXT NOT NULL, dst TEXT NOT NULL, PRIMARY KEY (src, dst));
+CREATE TABLE IF NOT EXISTS outputs (name TEXT PRIMARY KEY, value BLOB NOT NULL, sensitive INTEGER NOT NULL, fp TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS lock (id INTEGER PRIMARY KEY CHECK (id = 1), lock_id TEXT NOT NULL, info TEXT NOT NULL, actor TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS transactions (
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL, base_revision INTEGER NOT NULL, revision INTEGER,
+  changes TEXT NOT NULL, intent TEXT, actor TEXT NOT NULL, created_at INTEGER NOT NULL, committed_at INTEGER,
+  aborted_at INTEGER, expires_at INTEGER, log TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS reservations (address TEXT PRIMARY KEY, tx_id TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS tx_state (tx_id TEXT NOT NULL, i INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (tx_id, i));
+`;
+
+export interface Prepared {
+  text: string;
+  state: State;
+  chunks: Uint8Array[];
+  sha256: string;
+}
+
+export class StateDO extends DurableObject<Env> {
+  private sql: SqlStorage;
+  private sealer: Sealer;
+  private queue: Promise<unknown> = Promise.resolve();
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.sql = ctx.storage.sql;
+    this.sealer = new Sealer(env.TOFUGRAPH_ENCRYPTION_KEY);
+    ctx.blockConcurrencyWhile(async () => {
+      for (const stmt of SCHEMA.split(";").map((s) => s.trim()).filter(Boolean)) this.sql.exec(stmt);
+    });
+  }
+
+  /** Runs write operations one at a time, so that awaits inside a write cannot interleave with another write. */
+  private serialize<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(fn, fn);
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  // ---- metadata --------------------------------------------------------
+
+  private meta(): Meta | null {
+    const row = this.sql.exec<{ data: string }>("SELECT data FROM meta WHERE id = 1").toArray()[0];
+    return row ? (JSON.parse(row.data) as Meta) : null;
+  }
+
+  private putMeta(m: Meta): void {
+    this.sql.exec("INSERT INTO meta (id, data) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET data = excluded.data", JSON.stringify(m));
+  }
+
+  private head(): number {
+    const m = this.meta();
+    return m && !m.deleted ? m.revision : 0;
+  }
+
+  // ---- request routing -------------------------------------------------
+
+  override async fetch(req: Request): Promise<Response> {
+    const url = new URL(req.url);
+    const ref = JSON.parse(req.headers.get("x-tg-ref") ?? "null") as StateRef;
+    const actor = req.headers.get("x-tg-actor") ?? "unknown";
+    try {
+      const [, area, ...rest] = url.pathname.split("/");
+      if (area === "backend") return await this.backend(req, url, ref, actor, rest.join("/"));
+      if (area === "api") return await this.api(req, url, ref, actor, rest);
+      return error(404, "not found");
+    } catch (e) {
+      if (e instanceof LockedError) return lockResponse(423, e.info);
+      if (e instanceof HttpError) return error(e.status, e.message, e.extra);
+      if (e instanceof StateError) return error(400, e.message);
+      console.error(e);
+      return error(500, "internal error");
+    }
+  }
+
+  // ---- HTTP backend ----------------------------------------------------
+
+  private async backend(req: Request, url: URL, ref: StateRef, actor: string, op: string): Promise<Response> {
+    const txId = req.headers.get("x-tg-tx");
+    if (txId) return this.txBackend(req, ref, op, txId);
+    switch (op) {
+      case "get":
+        return this.getState(url, req.method === "HEAD");
+      case "put":
+        return this.serialize(() => this.putState(req, url, ref, actor));
+      case "delete":
+        return this.serialize(() => this.deleteState(url, actor));
+      case "lock":
+        return this.lock(req, actor);
+      case "unlock":
+        return this.unlock(req);
+      case "getlock": {
+        const l = this.currentLock();
+        return l ? lockResponse(200, l.info) : error(404, "state is not locked");
+      }
+    }
+    return error(404, "not found");
+  }
+
+  private async getState(url: URL, head: boolean): Promise<Response> {
+    const n = intParam(url.searchParams.get("revision"), "revision") ?? this.head();
+    if (!n) return error(404, "no such state");
+    const data = await this.readRevision(n);
+    if (!data) return error(404, n === this.head() ? "no such state" : "no such revision");
+    return new Response(head ? null : data, {
+      headers: {
+        "content-type": "application/json",
+        "content-md5": await md5Base64(data),
+        "content-length": String(data.length),
+      },
+    });
+  }
+
+  private async readBody(req: Request): Promise<string> {
+    const max = maxStateBytes(this.env);
+    const declared = Number(req.headers.get("content-length"));
+    if (declared > max) throw new HttpError(413, `state is larger than ${max} bytes`);
+    const buf = new Uint8Array(await req.arrayBuffer());
+    if (buf.length > max) throw new HttpError(413, `state is larger than ${max} bytes`);
+    const want = req.headers.get("content-md5");
+    if (want && (await md5Base64(buf)) !== want) throw new HttpError(400, "Content-MD5 does not match the request body");
+    return new TextDecoder().decode(buf);
+  }
+
+  /** Parses, compresses and seals a state file before it is written. */
+  private async prepare(text: string): Promise<Prepared> {
+    const state = parseState(text);
+    const bytes = new TextEncoder().encode(text);
+    const z = await gzip(bytes);
+    const chunks: Uint8Array[] = [];
+    for (let i = 0; i < z.length || i === 0; i += CHUNK) chunks.push(await this.sealer.seal(z.subarray(i, i + CHUNK)));
+    return { text, state, chunks, sha256: await sha256Hex(bytes) };
+  }
+
+  private checkLock(lockId: string | null): void {
+    const l = this.currentLock();
+    if (l && l.lock_id !== lockId) throw new LockedError(l.info);
+  }
+
+  private async putState(req: Request, url: URL, ref: StateRef, actor: string): Promise<Response> {
+    this.checkLock(url.searchParams.get("ID"));
+    const prepared = await this.prepare(await this.readBody(req));
+    const graph = await this.prepareGraph(prepared.state);
+    this.checkLock(url.searchParams.get("ID"));
+    const tx = this.newTx("backend", actor);
+    this.ctx.storage.transactionSync(() => this.writeRevision(ref, prepared, graph, tx));
+    this.afterWrite();
+    return new Response(null, { status: 200 });
+  }
+
+  private async deleteState(url: URL, actor: string): Promise<Response> {
+    this.checkLock(url.searchParams.get("ID"));
+    const m = this.meta();
+    if (!m || m.deleted) return error(404, "no such state");
+    this.ctx.storage.transactionSync(() => {
+      const now = Date.now();
+      this.sql.exec("UPDATE instances SET deleted = 1, last_rev = ?, last_tx = ? WHERE deleted = 0", m.revision + 1, "delete");
+      this.sql.exec("DELETE FROM edges");
+      this.sql.exec("DELETE FROM outputs");
+      const id = randomId();
+      this.sql.exec(
+        "INSERT INTO transactions (id, kind, status, base_revision, revision, changes, actor, created_at, committed_at, log) VALUES (?, 'delete', 'committed', ?, NULL, '[]', ?, ?, ?, '[]')",
+        id, m.revision, actor, now, now,
+      );
+      // A deleted state keeps its revision numbers so they never repeat.
+      this.putMeta({ ...m, deleted: true, resources: 0, instances: 0, updated_at: now, revision: m.revision });
+    });
+    this.afterWrite();
+    return new Response(null, { status: 200 });
+  }
+
+  private currentLock(): { lock_id: string; info: string; actor: string; created_at: number } | null {
+    return this.sql.exec<{ lock_id: string; info: string; actor: string; created_at: number }>("SELECT lock_id, info, actor, created_at FROM lock WHERE id = 1").toArray()[0] ?? null;
+  }
+
+  private async readLockBody(req: Request, allowEmpty: boolean): Promise<{ id: string; info: string } | null> {
+    const body = (await req.text()).slice(0, 1 << 20);
+    const t = body.trim();
+    if (allowEmpty && (t === "" || t === "null")) return null;
+    let id: unknown;
+    try {
+      id = (JSON.parse(body) as { ID?: unknown }).ID;
+    } catch {
+      id = undefined;
+    }
+    if (typeof id !== "string" || id === "") throw new HttpError(400, "the body must be a JSON lock info object with an ID");
+    return { id, info: body };
+  }
+
+  private async lock(req: Request, actor: string): Promise<Response> {
+    const b = await this.readLockBody(req, false);
+    const l = this.currentLock();
+    if (l) return l.lock_id === b!.id ? lockResponse(200, l.info) : lockResponse(423, l.info);
+    this.sql.exec("INSERT INTO lock (id, lock_id, info, actor, created_at) VALUES (1, ?, ?, ?, ?)", b!.id, b!.info, actor, Date.now());
+    return lockResponse(200, b!.info);
+  }
+
+  /** Releases the lock named in the body. An empty body releases any lock (terraform force-unlock). */
+  private async unlock(req: Request): Promise<Response> {
+    const b = await this.readLockBody(req, true);
+    const l = this.currentLock();
+    if (!l) return new Response(null, { status: 200 });
+    if (b && b.id !== l.lock_id) return lockResponse(409, l.info);
+    this.sql.exec("DELETE FROM lock WHERE id = 1");
+    return new Response(null, { status: 200 });
+  }
+
+  // ---- writing revisions -----------------------------------------------
+
+  private async readRevision(n: number): Promise<Uint8Array | null> {
+    const rows = this.sql.exec<{ data: ArrayBuffer }>("SELECT data FROM revision_chunks WHERE number = ? ORDER BY i", n).toArray();
+    if (rows.length === 0) return null;
+    const parts = await Promise.all(rows.map((r) => this.sealer.open(new Uint8Array(r.data))));
+    return gunzip(concat(parts));
+  }
+
+  private async readRevisionState(n: number): Promise<State | null> {
+    if (!n) return null;
+    const data = await this.readRevision(n);
+    if (!data) throw new Error(`revision ${n} is missing`);
+    return parseState(new TextDecoder().decode(data));
+  }
+
+  /** Per-instance rows and their fingerprints, computed before the synchronous write. */
+  private async prepareGraph(s: State): Promise<GraphRows> {
+    const rows = new Map<string, InstanceRow>();
+    for (const [key, e] of instances(s)) {
+      const fp = await sha256Hex(entryFingerprint(e));
+      rows.set(key, { key, entry: e, fp, attrs: null });
+    }
+    const outputs = new Map<string, { value: Uint8Array; sensitive: boolean; fp: string }>();
+    for (const [name, o] of Object.entries(s.outputs)) {
+      const c = canonical(o as Json);
+      outputs.set(name, { value: await this.sealer.sealText(c), sensitive: !!o.sensitive, fp: await sha256Hex(c) });
+    }
+    // Seal attributes only for instances that changed since the head.
+    const known = new Map(this.sql.exec<{ key: string; fp: string }>("SELECT key, fp FROM instances WHERE deleted = 0").toArray().map((r) => [r.key, r.fp]));
+    for (const r of rows.values()) {
+      if (known.get(r.key) !== r.fp) r.attrs = await this.sealer.sealText(canonical(r.entry.instance.attributes ?? null));
+    }
+    return { rows, outputs };
+  }
+
+  /**
+   * Writes a prepared state as the next revision and updates the graph.
+   * Must run inside transactionSync.
+   */
+  private writeRevision(ref: StateRef, p: Prepared, g: GraphRows, tx: TxRow): Change[] {
+    const now = Date.now();
+    const m = this.meta();
+    const rev = (m?.revision ?? 0) + 1;
+    const live = !!m && !m.deleted;
+
+    this.sql.exec(
+      "INSERT INTO revisions (number, serial, lineage, size, sha256, tx_id, actor, created_at, chunks) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      rev, p.state.serial, p.state.lineage, new TextEncoder().encode(p.text).length, p.sha256, tx.id, tx.actor, now, p.chunks.length,
+    );
+    p.chunks.forEach((c, i) => this.sql.exec("INSERT INTO revision_chunks (number, i, data) VALUES (?, ?, ?)", rev, i, c));
+
+    // Instances: write only what changed; keep deleted ones as tombstones for conflict checks.
+    const known = new Map(
+      this.sql.exec<{ key: string; fp: string; deleted: number }>("SELECT key, fp, deleted FROM instances").toArray().map((r) => [r.key, r]),
+    );
+    const changes: Change[] = [];
+    const touched = new Set<string>();
+    for (const r of g.rows.values()) {
+      const k = known.get(r.key);
+      const isLive = live && k && !k.deleted;
+      if (isLive && k!.fp === r.fp) continue;
+      changes.push({ key: r.key, action: isLive ? "update" : "create" });
+      touched.add(resourceAddress(r.entry.resource));
+      const e = r.entry;
+      const inst = e.instance;
+      this.sql.exec(
+        `INSERT INTO instances (key, address, resource, module, mode, type, name, provider, idx, deposed, status, schema_version, attrs, sensitive, deps, fp, last_rev, last_tx, deleted)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+         ON CONFLICT (key) DO UPDATE SET address = excluded.address, resource = excluded.resource, module = excluded.module,
+           mode = excluded.mode, type = excluded.type, name = excluded.name, provider = excluded.provider, idx = excluded.idx,
+           deposed = excluded.deposed, status = excluded.status, schema_version = excluded.schema_version, attrs = excluded.attrs,
+           sensitive = excluded.sensitive, deps = excluded.deps, fp = excluded.fp, last_rev = excluded.last_rev,
+           last_tx = excluded.last_tx, deleted = 0`,
+        r.key, keyAddress(r.key), resourceAddress(e.resource), e.resource.module ?? "", e.resource.mode, e.resource.type,
+        e.resource.name, e.resource.provider, inst.index_key === undefined || inst.index_key === null ? null : canonical(inst.index_key),
+        inst.deposed ?? null, inst.status ?? null, typeof inst.schema_version === "number" ? inst.schema_version : 0,
+        r.attrs ?? missingAttrs(), canonical(inst.sensitive_attributes ?? []), JSON.stringify(inst.dependencies ?? []), r.fp, rev, tx.id,
+      );
+    }
+    for (const [key, k] of known) {
+      if (k.deleted || g.rows.has(key)) continue;
+      if (!live) continue;
+      changes.push({ key, action: "delete" });
+      const res = this.sql.exec<{ resource: string }>("SELECT resource FROM instances WHERE key = ?", key).one().resource;
+      touched.add(res);
+      this.sql.exec("UPDATE instances SET deleted = 1, last_rev = ?, last_tx = ? WHERE key = ?", rev, tx.id, key);
+    }
+    if (!live) {
+      // A first write (or a write after a delete) rebuilds the whole graph.
+      this.sql.exec("DELETE FROM edges");
+      this.sql.exec("DELETE FROM outputs");
+      for (const [key, k] of known) if (!k.deleted && !g.rows.has(key)) this.sql.exec("UPDATE instances SET deleted = 1 WHERE key = ?", key);
+    }
+
+    // Edges of resources whose instances changed.
+    const all = edges(p.state);
+    for (const res of touched) {
+      this.sql.exec("DELETE FROM edges WHERE src = ?", res);
+      for (const e of all) if (e.from === res) this.sql.exec("INSERT OR IGNORE INTO edges (src, dst) VALUES (?, ?)", e.from, e.to);
+    }
+
+    // Outputs.
+    const oldOutputs = new Map(this.sql.exec<{ name: string; fp: string }>("SELECT name, fp FROM outputs").toArray().map((r) => [r.name, r.fp]));
+    for (const [name, o] of g.outputs) {
+      if (oldOutputs.get(name) === o.fp) continue;
+      this.sql.exec(
+        "INSERT INTO outputs (name, value, sensitive, fp) VALUES (?, ?, ?, ?) ON CONFLICT (name) DO UPDATE SET value = excluded.value, sensitive = excluded.sensitive, fp = excluded.fp",
+        name, o.value, o.sensitive ? 1 : 0, o.fp,
+      );
+    }
+    for (const name of oldOutputs.keys()) if (!g.outputs.has(name)) this.sql.exec("DELETE FROM outputs WHERE name = ?", name);
+
+    changes.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    tx.status = "committed";
+    tx.revision = rev;
+    tx.committed_at = now;
+    tx.changes = JSON.stringify(changes);
+    tx.base_revision = tx.base_revision || (live ? m!.revision : 0);
+    this.putTx(tx);
+
+    this.putMeta({
+      tenant: ref.tenant,
+      state: ref.state,
+      workspace: ref.workspace,
+      revision: rev,
+      serial: p.state.serial,
+      lineage: p.state.lineage,
+      terraform_version: p.state.terraform_version,
+      resources: p.state.resources.length,
+      instances: g.rows.size,
+      deleted: false,
+      created_at: m?.created_at ?? now,
+      updated_at: now,
+      retention: m?.retention ?? null,
+    });
+    return changes;
+  }
+
+  /** Tells the tenant about the new summary and makes sure the daily alarm is set. */
+  private afterWrite(): void {
+    const m = this.meta();
+    if (!m) return;
+    this.ctx.waitUntil(
+      (async () => {
+        try {
+          const t = this.env.TENANT.getByName(m.tenant);
+          await t.stateChanged({
+            state: m.state,
+            workspace: m.workspace,
+            revision: m.revision,
+            serial: m.serial,
+            resources: m.resources,
+            instances: m.instances,
+            deleted: m.deleted,
+            terraform_version: m.terraform_version,
+            updated_at: m.updated_at,
+          });
+        } catch (e) {
+          console.error("updating tenant catalog", e);
+        }
+      })(),
+    );
+    this.ensureAlarm();
+  }
+
+  // ---- transactions ----------------------------------------------------
+
+  private newTx(kind: string, actor: string): TxRow {
+    return {
+      id: randomId(),
+      kind,
+      status: "open",
+      base_revision: 0,
+      revision: null,
+      changes: "[]",
+      intent: null,
+      actor,
+      created_at: Date.now(),
+      committed_at: null,
+      aborted_at: null,
+      expires_at: null,
+      log: "[]",
+    };
+  }
+
+  private putTx(t: TxRow): void {
+    this.sql.exec(
+      `INSERT INTO transactions (id, kind, status, base_revision, revision, changes, intent, actor, created_at, committed_at, aborted_at, expires_at, log)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO UPDATE SET status = excluded.status, base_revision = excluded.base_revision, revision = excluded.revision,
+         changes = excluded.changes, intent = excluded.intent, actor = excluded.actor, committed_at = excluded.committed_at,
+         aborted_at = excluded.aborted_at, expires_at = excluded.expires_at, log = excluded.log`,
+      t.id, t.kind, t.status, t.base_revision, t.revision, t.changes, t.intent, t.actor, t.created_at, t.committed_at, t.aborted_at, t.expires_at, t.log,
+    );
+  }
+
+  private getTx(id: string): TxRow {
+    const t = this.sql.exec<TxRow>("SELECT * FROM transactions WHERE id = ?", id).toArray()[0];
+    if (!t) throw new HttpError(404, "no such transaction");
+    return t;
+  }
+
+  private openTx(id: string): TxRow {
+    const t = this.getTx(id);
+    if (t.status !== "open") throw new HttpError(409, `transaction ${id} is ${t.status}`);
+    return t;
+  }
+
+  private log(t: TxRow, level: TxLog["level"], message: string): void {
+    const l = JSON.parse(t.log) as TxLog[];
+    l.push({ time: new Date().toISOString(), level, message });
+    t.log = JSON.stringify(l);
+  }
+
+  private txTtl(): number {
+    const h = Number(this.env.TOFUGRAPH_TX_TTL_HOURS);
+    return (Number.isFinite(h) && h > 0 ? h : 24) * 3_600_000;
+  }
+
+  private beginTx(actor: string): TxRow {
+    const t = this.newTx("native", actor);
+    t.base_revision = this.head();
+    t.expires_at = t.created_at + this.txTtl();
+    this.log(t, "info", t.base_revision ? `opened on revision ${t.base_revision}` : "opened on an empty state");
+    this.putTx(t);
+    this.ensureAlarm();
+    return t;
+  }
+
+  /** Maps every address changed by a commit after revision base to the transaction that changed it. */
+  private committedSince(base: number): Map<string, string> {
+    const rows = this.sql.exec<{ address: string; last_tx: string }>("SELECT address, last_tx FROM instances WHERE last_rev > ?", base).toArray();
+    return new Map(rows.map((r) => [r.address, r.last_tx]));
+  }
+
+  private setIntent(id: string, keys: string[]): TxRow {
+    if (!Array.isArray(keys) || keys.some((k) => typeof k !== "string")) throw new HttpError(400, "intent must be a list of instance addresses");
+    let t!: TxRow;
+    this.ctx.storage.transactionSync(() => {
+      t = this.openTx(id);
+      const committed = this.committedSince(t.base_revision);
+      const conflicts: Conflict[] = [];
+      const addrs = [...new Set(keys.map(keyAddress))].sort();
+      for (const a of addrs) {
+        const c = committed.get(a);
+        if (c) {
+          conflicts.push({ address: a, tx_id: c, reason: "committed" });
+          continue;
+        }
+        const r = this.sql.exec<{ tx_id: string }>("SELECT tx_id FROM reservations WHERE address = ?", a).toArray()[0];
+        if (r && r.tx_id !== id) conflicts.push({ address: a, tx_id: r.tx_id, reason: "open" });
+      }
+      if (conflicts.length) throw new ConflictError("the plan changes resources that other transactions changed or reserved", conflicts);
+      this.sql.exec("DELETE FROM reservations WHERE tx_id = ?", id);
+      for (const a of addrs) this.sql.exec("INSERT INTO reservations (address, tx_id) VALUES (?, ?)", a, id);
+      t.intent = JSON.stringify(addrs);
+      this.log(t, "info", `plan will change ${addrs.length} instances`);
+      this.putTx(t);
+    });
+    return t;
+  }
+
+  private async writeTxState(id: string, text: string): Promise<void> {
+    const t = this.openTx(id);
+    const s = parseState(text);
+    const z = await gzip(new TextEncoder().encode(text));
+    const parts: Uint8Array[] = [];
+    for (let i = 0; i < z.length || i === 0; i += CHUNK) parts.push(await this.sealer.seal(z.subarray(i, i + CHUNK)));
+    this.ctx.storage.transactionSync(() => {
+      this.openTx(id);
+      this.sql.exec("DELETE FROM tx_state WHERE tx_id = ?", id);
+      parts.forEach((p, i) => this.sql.exec("INSERT INTO tx_state (tx_id, i, data) VALUES (?, ?, ?)", id, i, p));
+      this.log(t, "info", `state written (serial ${s.serial})`);
+      this.putTx(t);
+    });
+  }
+
+  private async readTxState(id: string): Promise<Uint8Array | null> {
+    const t = this.getTx(id);
+    const rows = this.sql.exec<{ data: ArrayBuffer }>("SELECT data FROM tx_state WHERE tx_id = ? ORDER BY i", id).toArray();
+    if (rows.length) return gunzip(concat(await Promise.all(rows.map((r) => this.sealer.open(new Uint8Array(r.data))))));
+    if (!t.base_revision) return null;
+    return this.readRevision(t.base_revision);
+  }
+
+  /**
+   * Commits a native transaction. If nothing was committed since the
+   * transaction began, its state becomes the next revision as written.
+   * Otherwise it is merged into the head instance by instance:
+   *  - an instance in the intent that another commit changed since the base is a conflict;
+   *  - other instances in the intent take the transaction's version;
+   *  - instances changed outside the intent (refresh drift) take the transaction's
+   *    version unless another commit changed them, in which case the committed
+   *    version is kept and a warning is logged;
+   *  - root outputs merge three ways.
+   */
+  private async commitTx(ref: StateRef, id: string, actor: string): Promise<TxRow> {
+    const t = this.openTx(id);
+    if (this.currentLock()) throw new LockedError(this.currentLock()!.info);
+    const pendingRaw = await this.readPendingTxState(id);
+    if (!pendingRaw) {
+      this.ctx.storage.transactionSync(() => {
+        t.status = "committed";
+        t.committed_at = Date.now();
+        this.log(t, "info", "committed with no state written");
+        this.sql.exec("DELETE FROM reservations WHERE tx_id = ?", id);
+        this.putTx(t);
+      });
+      return t;
+    }
+    const pending = parseState(pendingRaw);
+    const m = this.meta();
+    const headRev = this.head();
+    if (headRev === 0 && t.base_revision !== 0) throw new ConflictError("the state was deleted after this transaction began");
+    const head = await this.readRevisionState(headRev);
+    if (head && head.lineage !== pending.lineage) {
+      throw new ConflictError(`lineage ${pending.lineage} does not match the state's lineage ${head.lineage}`);
+    }
+    let text = pendingRaw;
+    if (headRev !== t.base_revision) {
+      const base = await this.readRevisionState(t.base_revision);
+      const committed = this.committedSince(t.base_revision);
+      const intent = t.intent ? new Set(JSON.parse(t.intent) as string[]) : null;
+      const take: string[] = [];
+      const conflicts: Conflict[] = [];
+      for (const c of diff(base, pending)) {
+        const addr = keyAddress(c.key);
+        const other = committed.get(addr);
+        const planned = !intent || intent.has(addr);
+        if (planned && other) conflicts.push({ address: addr, tx_id: other, reason: "committed" });
+        else if (planned) take.push(c.key);
+        else if (other) this.log(t, "warn", `${c.key} changed outside the plan (refresh drift) and was also changed by transaction ${other}; keeping the committed version`);
+        else take.push(c.key);
+      }
+      if (conflicts.length) {
+        conflicts.sort((a, b) => (a.address < b.address ? -1 : 1));
+        throw new ConflictError("resources in this transaction were changed by other commits", conflicts);
+      }
+      const merged = applyInstances(head, pending, take);
+      merged.version = SUPPORTED_VERSION;
+      merged.lineage = pending.lineage;
+      merged.terraform_version = pending.terraform_version;
+      merged.outputs = mergeOutputs(base, pending, head);
+      for (const k of Object.keys(merged)) if (!["version", "terraform_version", "serial", "lineage", "outputs", "resources"].includes(k)) delete merged[k];
+      for (const [k, v] of Object.entries(pending)) if (!(k in merged)) merged[k] = v;
+      merged.serial = Math.max(pending.serial, head?.serial ?? 0) + 1;
+      text = encodeState(merged);
+      this.log(t, "info", `merged with ${new Set(committed.values()).size} transactions committed since revision ${t.base_revision}`);
+    }
+    const prepared = await this.prepare(text);
+    const graph = await this.prepareGraph(prepared.state);
+    if (this.head() !== headRev) throw new HttpError(409, "the state changed during the commit; try again");
+    t.actor = actor || t.actor;
+    this.log(t, "info", `committed as revision ${(m?.revision ?? 0) + 1}`);
+    this.ctx.storage.transactionSync(() => {
+      this.writeRevision(ref, prepared, graph, t);
+      this.sql.exec("DELETE FROM tx_state WHERE tx_id = ?", id);
+      this.sql.exec("DELETE FROM reservations WHERE tx_id = ?", id);
+    });
+    this.afterWrite();
+    return this.getTx(id);
+  }
+
+  private async readPendingTxState(id: string): Promise<string | null> {
+    const rows = this.sql.exec<{ data: ArrayBuffer }>("SELECT data FROM tx_state WHERE tx_id = ? ORDER BY i", id).toArray();
+    if (!rows.length) return null;
+    const z = concat(await Promise.all(rows.map((r) => this.sealer.open(new Uint8Array(r.data)))));
+    return new TextDecoder().decode(await gunzip(z));
+  }
+
+  private abortTx(id: string, reason = "aborted"): TxRow {
+    let t!: TxRow;
+    this.ctx.storage.transactionSync(() => {
+      t = this.openTx(id);
+      t.status = "aborted";
+      t.aborted_at = Date.now();
+      this.log(t, "info", reason);
+      this.sql.exec("DELETE FROM tx_state WHERE tx_id = ?", id);
+      this.sql.exec("DELETE FROM reservations WHERE tx_id = ?", id);
+      this.putTx(t);
+    });
+    return t;
+  }
+
+  /** HTTP backend requests made on behalf of a transaction (password KEY#TXID). */
+  private async txBackend(req: Request, ref: StateRef, op: string, txId: string): Promise<Response> {
+    this.getTx(txId);
+    switch (op) {
+      case "lock":
+      case "unlock":
+        await req.arrayBuffer();
+        return new Response(null, { status: 200 });
+      case "getlock":
+        return error(404, "state is not locked");
+      case "get": {
+        const data = await this.readTxState(txId);
+        if (!data) return error(404, "no such state");
+        return new Response(req.method === "HEAD" ? null : data, { headers: { "content-type": "application/json" } });
+      }
+      case "put": {
+        const text = await this.readBody(req);
+        await this.serialize(() => this.writeTxState(txId, text));
+        return new Response(null, { status: 200 });
+      }
+    }
+    return error(405, "method not allowed in a transaction");
+  }
+
+  // ---- REST API --------------------------------------------------------
+
+  private async api(req: Request, url: URL, ref: StateRef, actor: string, path: string[]): Promise<Response> {
+    const q = url.searchParams;
+    const [a, b, c] = path;
+    const m = req.method;
+    if (a === "meta" && m === "GET") {
+      const meta = this.meta();
+      if (!meta) return error(404, "no such state");
+      return json(this.metaView(meta));
+    }
+    if (a === "revisions" && !b && m === "GET") return json(this.listRevisions(q));
+    if (a === "revisions" && b && m === "GET") {
+      const n = intParam(b, "revision")!;
+      const data = await this.readRevision(n);
+      return data ? new Response(data, { headers: { "content-type": "application/json" } }) : error(404, "no such revision");
+    }
+    if (a === "outputs" && m === "GET") return json(await this.listOutputs(q.get("show_sensitive") === "true"));
+    if (a === "resources" && m === "GET") return json(await this.search(ref, q));
+    if (a === "summary" && m === "GET") return json(this.summary());
+    if (a === "diff" && m === "GET") return json(await this.diffRevisions(q));
+    if (a === "blast-radius" && m === "GET") return json(this.blastRadius(q.get("address") ?? ""));
+    if (a === "lock" && m === "GET") {
+      const l = this.currentLock();
+      return l ? json({ id: l.lock_id, info: JSON.parse(l.info), actor: l.actor, created_at: iso(l.created_at) }) : error(404, "state is not locked");
+    }
+    if (a === "retention") {
+      if (m === "GET") return json({ policy: this.meta()?.retention ?? null });
+      if (m === "PUT") return json(await this.serialize(async () => this.setRetention((await req.json()) as RetentionPolicy | null)));
+    }
+    if (a === "transactions") {
+      if (!b && m === "GET") return json(this.listTransactions(q));
+      if (!b && m === "POST") return json(txView(this.beginTx(actor)), 201);
+      if (b && !c && m === "GET") return json(txView(this.getTx(b)));
+      if (b && c === "intent" && m === "PUT") {
+        const body = (await req.json()) as { addresses?: string[] };
+        return json(txView(this.setIntent(b, body.addresses ?? [])));
+      }
+      if (b && c === "commit" && m === "POST") return json(txView(await this.serialize(() => this.commitTx(ref, b, actor))));
+      if (b && c === "abort" && m === "POST") return json(txView(await this.serialize(async () => this.abortTx(b))));
+      if (b && c === "state" && m === "GET") {
+        const data = await this.readTxState(b);
+        return data ? new Response(data, { headers: { "content-type": "application/json" } }) : error(404, "no state");
+      }
+    }
+    if (a === "prune" && m === "POST") {
+      const policy = (await req.json()) as RetentionPolicy;
+      return json(await this.serialize(() => this.prune(policy)));
+    }
+    return error(404, "not found");
+  }
+
+  private metaView(m: Meta) {
+    return {
+      tenant: m.tenant,
+      state: m.state,
+      workspace: m.workspace,
+      revision: m.revision,
+      serial: m.serial,
+      lineage: m.lineage,
+      terraform_version: m.terraform_version,
+      resources: m.resources,
+      instances: m.instances,
+      deleted: m.deleted,
+      created_at: iso(m.created_at),
+      updated_at: iso(m.updated_at),
+      locked: !!this.currentLock(),
+      retention: m.retention,
+    };
+  }
+
+  private listRevisions(q: URLSearchParams) {
+    const limit = Math.min(intParam(q.get("limit"), "limit", 100)!, 1000);
+    const before = intParam(q.get("before"), "before");
+    const rows = this.sql
+      .exec<{ number: number; serial: number; lineage: string; size: number; sha256: string; tx_id: string; actor: string; created_at: number }>(
+        `SELECT number, serial, lineage, size, sha256, tx_id, actor, created_at FROM revisions ${before ? "WHERE number < ?" : ""} ORDER BY number DESC LIMIT ?`,
+        ...(before ? [before, limit] : [limit]),
+      )
+      .toArray();
+    return { revisions: rows.map((r) => ({ ...r, created_at: iso(r.created_at) })) };
+  }
+
+  private async listOutputs(reveal: boolean) {
+    const rows = this.sql.exec<{ name: string; value: ArrayBuffer; sensitive: number }>("SELECT name, value, sensitive FROM outputs ORDER BY name").toArray();
+    const outputs = [];
+    for (const r of rows) {
+      const o = JSON.parse(await this.sealer.openText(new Uint8Array(r.value))) as { value: unknown; type?: unknown };
+      outputs.push({ name: r.name, sensitive: !!r.sensitive, type: o.type ?? null, value: r.sensitive && !reveal ? "(sensitive)" : o.value });
+    }
+    return { outputs };
+  }
+
+  /** Lists instances, narrowed by SQL and then filtered by a CEL expression. */
+  async search(ref: StateRef, q: URLSearchParams): Promise<{ resources: SearchItem[]; next?: string }> {
+    const where: string[] = ["deleted = 0"];
+    const args: (string | number)[] = [];
+    for (const f of ["type", "module", "provider", "mode"] as const) {
+      const v = q.get(f);
+      if (v !== null) {
+        where.push(`${f} = ?`);
+        args.push(v);
+      }
+    }
+    const addr = q.get("address");
+    if (addr) {
+      where.push("address GLOB ?");
+      args.push(addr);
+    }
+    const after = q.get("after");
+    if (after) {
+      where.push("key > ?");
+      args.push(after);
+    }
+    const limit = Math.min(intParam(q.get("limit"), "limit", 100)!, 1000);
+    const filter = compileFilter(q.get("where") ?? "");
+    const reveal = q.get("show_sensitive") === "true";
+    const out: SearchItem[] = [];
+    const cursor = this.sql.exec<InstanceSqlRow>(`SELECT * FROM instances WHERE ${where.join(" AND ")} ORDER BY key`, ...args);
+    let last: string | undefined;
+    for (const r of cursor) {
+      const item = await this.item(ref, r, reveal);
+      last = r.key;
+      if (filter && !filter(item)) continue;
+      out.push(item);
+      if (out.length >= limit) break;
+    }
+    const more = out.length >= limit && last !== undefined;
+    return more ? { resources: out, next: last } : { resources: out };
+  }
+
+  private async item(ref: StateRef, r: InstanceSqlRow, reveal: boolean): Promise<SearchItem> {
+    let attrs = r.attrs ? (JSON.parse(await this.sealer.openText(new Uint8Array(r.attrs))) as unknown) : {};
+    attrs = plain(attrs as Json);
+    if (!reveal) attrs = maskSensitive(attrs, JSON.parse(r.sensitive ?? "[]") as unknown);
+    return {
+      tenant: ref.tenant,
+      state: ref.state,
+      workspace: ref.workspace,
+      key: r.key,
+      address: r.address,
+      resource: r.resource,
+      module: r.module,
+      mode: r.mode,
+      type: r.type,
+      name: r.name,
+      provider: r.provider,
+      index: r.idx === null ? null : JSON.parse(r.idx),
+      deposed: r.deposed ?? "",
+      status: r.status ?? "",
+      attrs,
+      dependencies: JSON.parse(r.deps) as string[],
+    };
+  }
+
+  private summary() {
+    const by = (col: string) =>
+      Object.fromEntries(
+        this.sql
+          .exec<{ k: string; n: number }>(`SELECT ${col} AS k, COUNT(*) AS n FROM instances WHERE deleted = 0 AND mode = 'managed' GROUP BY ${col} ORDER BY n DESC, k`)
+          .toArray()
+          .map((r) => [r.k, r.n]),
+      );
+    const total = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM instances WHERE deleted = 0 AND mode = 'managed'").one().n;
+    return { instances: total, by_type: by("type"), by_module: by("module"), by_provider: by("provider") };
+  }
+
+  private async diffRevisions(q: URLSearchParams) {
+    const head = this.head();
+    const to = intParam(q.get("to"), "to", head)!;
+    const from = intParam(q.get("from"), "from", Math.max(to - 1, 0))!;
+    const a = from ? await this.readRevisionState(from) : null;
+    const b = to ? await this.readRevisionState(to) : null;
+    return { from, to, changes: diff(a, b) };
+  }
+
+  /** Every resource that depends on address, directly or through others, with its distance. */
+  private blastRadius(address: string) {
+    if (!address) throw new HttpError(400, "address is required");
+    const res = address.replace(/\[[^\]]*\]$/, "");
+    const rows = this.sql
+      .exec<{ address: string; distance: number }>(
+        `WITH RECURSIVE dep(address, distance) AS (
+           SELECT src, 1 FROM edges WHERE dst = ?
+           UNION SELECT e.src, d.distance + 1 FROM edges e JOIN dep d ON e.dst = d.address WHERE d.distance < 100)
+         SELECT address, MIN(distance) AS distance FROM dep WHERE address != ? GROUP BY address ORDER BY distance, address`,
+        res, res,
+      )
+      .toArray();
+    return { address: res, dependents: rows };
+  }
+
+  private listTransactions(q: URLSearchParams) {
+    const limit = Math.min(intParam(q.get("limit"), "limit", 50)!, 500);
+    const status = q.get("status");
+    const rows = this.sql
+      .exec<TxRow>(`SELECT * FROM transactions ${status ? "WHERE status = ?" : ""} ORDER BY created_at DESC LIMIT ?`, ...(status ? [status, limit] : [limit]))
+      .toArray();
+    return { transactions: rows.map(txView) };
+  }
+
+  private async setRetention(p: RetentionPolicy | null) {
+    if (p) {
+      const msg = validatePolicy(p);
+      if (msg) throw new HttpError(400, msg);
+    }
+    const m = this.meta();
+    if (!m) throw new HttpError(404, "no such state");
+    this.putMeta({ ...m, retention: p });
+    return { policy: p };
+  }
+
+  // ---- retention and expiry --------------------------------------------
+
+  private ensureAlarm(): void {
+    this.ctx.waitUntil(
+      (async () => {
+        const cur = await this.ctx.storage.getAlarm();
+        const next = Date.now() + this.nextAlarmDelay();
+        if (cur === null || cur > next) await this.ctx.storage.setAlarm(next);
+      })(),
+    );
+  }
+
+  private nextAlarmDelay(): number {
+    const e = this.sql.exec<{ t: number | null }>("SELECT MIN(expires_at) AS t FROM transactions WHERE status = 'open'").one().t;
+    const daily = DAY;
+    return e ? Math.max(Math.min(e - Date.now(), daily), 1000) : daily;
+  }
+
+  override async alarm(): Promise<void> {
+    const now = Date.now();
+    for (const t of this.sql.exec<{ id: string }>("SELECT id FROM transactions WHERE status = 'open' AND expires_at <= ?", now).toArray()) {
+      await this.serialize(async () => this.abortTx(t.id, "expired"));
+    }
+    const m = this.meta();
+    if (m) {
+      try {
+        const tenantPolicy = await this.env.TENANT.getByName(m.tenant).retention();
+        await this.serialize(() => this.prune(effectivePolicy(tenantPolicy, m.retention)));
+      } catch (e) {
+        console.error("retention", e);
+      }
+    }
+    await this.ctx.storage.setAlarm(Date.now() + this.nextAlarmDelay());
+  }
+
+  /** Deletes revisions the policy no longer keeps, and old tombstones and transactions. */
+  async prune(policy: RetentionPolicy): Promise<{ deleted: number[] }> {
+    const head = this.head();
+    const revs = this.sql.exec<{ number: number; created_at: number }>("SELECT number, created_at FROM revisions").toArray();
+    const open = this.sql.exec<{ base_revision: number }>("SELECT base_revision FROM transactions WHERE status = 'open'").toArray();
+    const protectedRevs = new Set(open.map((o) => o.base_revision));
+    const lastRev = this.meta()?.revision ?? 0;
+    const del = revisionsToDelete(revs, policy, head || lastRev, protectedRevs, Date.now());
+    this.ctx.storage.transactionSync(() => {
+      for (const n of del) {
+        this.sql.exec("DELETE FROM revision_chunks WHERE number = ?", n);
+        this.sql.exec("DELETE FROM revisions WHERE number = ?", n);
+      }
+      // Tombstones are only needed while an open transaction is based on an older revision.
+      const minBase = open.length ? Math.min(...open.map((o) => o.base_revision)) : lastRev;
+      this.sql.exec("DELETE FROM instances WHERE deleted = 1 AND last_rev <= ?", minBase);
+      // Finished transactions are kept as history for 400 days.
+      this.sql.exec("DELETE FROM transactions WHERE status != 'open' AND created_at < ?", Date.now() - 400 * DAY);
+    });
+    return { deleted: del };
+  }
+}
+
+// ---- helpers -------------------------------------------------------------
+
+interface InstanceRow {
+  key: string;
+  entry: { resource: State["resources"][number]; instance: State["resources"][number]["instances"][number] };
+  fp: string;
+  attrs: Uint8Array | null;
+}
+
+interface GraphRows {
+  rows: Map<string, InstanceRow>;
+  outputs: Map<string, { value: Uint8Array; sensitive: boolean; fp: string }>;
+}
+
+interface InstanceSqlRow {
+  key: string;
+  address: string;
+  resource: string;
+  module: string;
+  mode: string;
+  type: string;
+  name: string;
+  provider: string;
+  idx: string | null;
+  deposed: string | null;
+  status: string | null;
+  attrs: ArrayBuffer | null;
+  sensitive: string | null;
+  deps: string;
+  [k: string]: SqlStorageValue;
+}
+
+/** Changed rows always have sealed attributes; this marks a bug instead of storing bad data. */
+function missingAttrs(): never {
+  throw new Error("attributes were not sealed for a changed instance");
+}
+
+class LockedError extends HttpError {
+  constructor(info: string) {
+    super(423, "the state is locked");
+    this.info = info;
+  }
+  info: string;
+}
+
+function lockResponse(status: number, info: string): Response {
+  return new Response(info, { status, headers: { "content-type": "application/json" } });
+}
+
+function concat(parts: Uint8Array[]): Uint8Array {
+  const n = parts.reduce((s, p) => s + p.length, 0);
+  const out = new Uint8Array(n);
+  let o = 0;
+  for (const p of parts) {
+    out.set(p, o);
+    o += p.length;
+  }
+  return out;
+}
+
+function iso(ms: number | null): string | null {
+  return ms === null ? null : new Date(ms).toISOString();
+}
+
+function txView(t: TxRow) {
+  return {
+    id: t.id,
+    kind: t.kind,
+    status: t.status,
+    base_revision: t.base_revision,
+    revision: t.revision,
+    changes: JSON.parse(t.changes) as Change[],
+    intent: t.intent ? (JSON.parse(t.intent) as string[]) : null,
+    actor: t.actor,
+    created_at: iso(t.created_at),
+    committed_at: iso(t.committed_at),
+    aborted_at: iso(t.aborted_at),
+    expires_at: iso(t.expires_at),
+    log: JSON.parse(t.log) as TxLog[],
+  };
+}
+
+export { LockedError };

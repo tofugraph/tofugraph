@@ -2,7 +2,127 @@
 
 Tofugraph is a state server for [OpenTofu](https://opentofu.org) and Terraform
 that runs on [Cloudflare Workers](https://developers.cloudflare.com/workers/)
-in your own Cloudflare account.
+in your own Cloudflare account. It works on the Workers Free plan.
+
+- **A standard `http` backend.** Point `tofu` or `terraform` at it with no
+  plugins or wrappers. State locking, every revision kept, gzip and optional
+  AES-256-GCM encryption at rest.
+- **Resource-level transactions.** Runs started with `tofugraph plan` and
+  `tofugraph apply` reserve only the resource instances their plan changes,
+  so two runs that touch different resources of one state can plan and apply
+  at the same time. Each commit merges the changed instances into the latest
+  state and refuses with a clear conflict list when someone else changed the
+  same instance.
+- **State queries.** Search resource instances across every state of a
+  tenant with [CEL](https://cel.dev) filters, count them by type, module and
+  provider, diff revisions, and list what depends on a resource.
+- **Teams.** Many tenants in one deployment, API keys with roles (viewer,
+  planner, applier, admin) that can be limited to some states, an audit log,
+  and retention policies for old revisions.
+
+## Quick start
+
+You need Node.js 22.19 or later and a Cloudflare account.
+
+1. Create a Cloudflare API token with the **Workers Scripts: Edit**
+   permission, and deploy:
+
+   ```sh
+   export CLOUDFLARE_API_TOKEN=...
+   npx tofugraph deploy
+   ```
+
+   `deploy` uploads the Worker, creates its Durable Objects, turns on its
+   `workers.dev` URL, and prints a root key once. Run it again to upgrade; the
+   root key and encryption key are kept. Set `CLOUDFLARE_ACCOUNT_ID` if the
+   token can see more than one account.
+
+2. Create a tenant and an API key:
+
+   ```sh
+   export TOFUGRAPH_URL=https://tofugraph.<your-subdomain>.workers.dev
+   export TOFUGRAPH_API_KEY=<root key>
+   npx tofugraph tenants create acme
+   npx tofugraph keys create --tenant acme --name ci --role applier
+   ```
+
+3. Use it as the backend of a configuration:
+
+   ```hcl
+   terraform {
+     backend "http" {
+       address        = "https://tofugraph.<your-subdomain>.workers.dev/acme/network"
+       lock_address   = "https://tofugraph.<your-subdomain>.workers.dev/acme/network/lock"
+       unlock_address = "https://tofugraph.<your-subdomain>.workers.dev/acme/network/lock"
+       username       = "tofugraph"
+     }
+   }
+   ```
+
+   ```sh
+   export TF_HTTP_PASSWORD=<tenant key>
+   tofu init
+   tofu apply
+   ```
+
+   The address is `/{tenant}/{state}` for the `default` workspace, or
+   `/{tenant}/{state}/{workspace}`. To move an existing state, run
+   `tofu init -migrate-state` after changing the backend block.
+
+## Parallel runs
+
+Plain `tofu apply` takes the state lock as usual. To let runs that change
+different resources proceed together, run them through the CLI:
+
+```sh
+export TOFUGRAPH_URL=... TOFUGRAPH_API_KEY=<applier key>
+tofugraph plan --out plan.tfplan -- -var-file=prod.tfvars
+tofugraph apply plan.tfplan
+```
+
+`plan` opens a transaction, runs `tofu plan`, and reserves the instances the
+plan changes. A second plan that wants any of them is refused at once. `apply`
+applies the saved plan and commits the transaction. `tofugraph apply
+--auto-approve` does both in one step. The state is taken from `--state`,
+`TOFUGRAPH_STATE`, or the backend address recorded by `tofu init`. The
+binary is `TF_CMD`, or `tofu`, or `terraform`.
+
+See [docs/transactions.md](docs/transactions.md) for how commits are
+checked and merged.
+
+## Queries
+
+```sh
+tofugraph resources --tenant acme --where 'type == "aws_instance" && attrs.instance_type.startsWith("t3.")'
+tofugraph resources summary --tenant acme
+tofugraph blast-radius aws_vpc.main --state acme/network
+tofugraph states diff --state acme/network --from 41 --to 42
+```
+
+Sensitive values recorded in the state are shown as `(sensitive)` unless an
+applier passes `--show-sensitive`. Every command has `--json`. The HTTP API
+behind these commands is described in [docs/api.md](docs/api.md).
+
+## Retention
+
+Every write is kept as a revision. A retention policy, set per tenant and
+overridable per state, deletes old ones once a day:
+
+```sh
+tofugraph retention set --tenant acme --keep-days 90 --keep-versions 100 --max-days 360
+```
+
+A revision is deleted when it is older than `max_days`, or when it is older
+than `keep_days` and not among the newest `keep_versions`. The current
+revision is never deleted. With no policy, everything is kept.
+
+## Documentation
+
+- [docs/http-backend.md](docs/http-backend.md): the backend protocol, locking and limits
+- [docs/transactions.md](docs/transactions.md): resource-level transactions
+- [docs/api.md](docs/api.md): the HTTP API, keys and roles
+- [docs/architecture.md](docs/architecture.md): how it runs on Workers and Durable Objects
+- [docs/development.md](docs/development.md): building and testing
 
 ## License
 

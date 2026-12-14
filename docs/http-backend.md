@@ -1,0 +1,66 @@
+# The HTTP backend
+
+Tofugraph implements the protocol of the `http` backend that ships with
+OpenTofu and Terraform, so no provider, plugin or wrapper is needed.
+
+## Addresses
+
+| Purpose | Address |
+| --- | --- |
+| State of the `default` workspace | `/{tenant}/{state}` |
+| State of another workspace | `/{tenant}/{state}/{workspace}` |
+| Lock | the state address plus `/lock` |
+
+Tenant, state and workspace names are 1 to 128 letters, digits, `.`, `-` and
+`_`, starting with a letter or digit. A state or workspace may not be named
+`lock`, and the tenants `api`, `healthz`, `github`, `ui` and `assets` are
+reserved.
+
+The `http` backend does not support `tofu workspace`, so each workspace has
+its own address. Give each one its own backend configuration, for example
+with `-backend-config=address=...` or `TF_HTTP_ADDRESS`.
+
+## Authentication
+
+Send an API key as the password, with any user name:
+
+```sh
+export TF_HTTP_USERNAME=tofugraph
+export TF_HTTP_PASSWORD=tgk_acme_...
+```
+
+`Authorization: Bearer <key>` works too. Reading a state needs the viewer
+role, locking it the planner role, and writing it the applier role. Deleting
+a state needs the admin role.
+
+## Requests
+
+| Method | Path | Does |
+| --- | --- | --- |
+| `GET` | state | returns the current state, or 404 if there is none |
+| `POST` | state | stores a new revision; `?ID=` must name the held lock, if any |
+| `DELETE` | state | deletes the state (admin) |
+| `LOCK` | lock | takes the lock; 423 with the holder's lock info if it is held |
+| `UNLOCK` | lock | releases the lock; an empty body releases any lock (force-unlock) |
+
+`PUT`/`POST` on the lock address work as `LOCK`, and `DELETE` as `UNLOCK`,
+for clients that set `lock_method` and `unlock_method`.
+
+`GET` on a state accepts `?revision=N` to read an older revision. Responses
+carry `Content-MD5`; uploads that send `Content-MD5` are checked against it.
+
+## What is checked on write
+
+A new state must be a version 4 state file with a `lineage` and a `serial`,
+and each resource instance may appear in it once. Lineage and serial checks
+are left to the client, as with other backends, so `tofu state push -force`
+works. States larger than `TOFUGRAPH_MAX_STATE_BYTES` (32 MiB unless set) are
+refused with 413.
+
+## Storage
+
+Each write becomes a numbered revision, stored gzip-compressed in 1 MiB
+chunks. When the Worker has a `TOFUGRAPH_ENCRYPTION_KEY` secret (created by
+`tofugraph deploy` unless `--no-encryption` is given), revisions and resource
+attributes are encrypted with AES-256-GCM before they are stored. Keep a copy
+of the key: without it the stored states cannot be read.
