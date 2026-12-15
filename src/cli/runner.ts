@@ -4,6 +4,7 @@
 // project in the run's transaction and reports the result.
 
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -25,8 +26,12 @@ export interface ClaimedRun {
     tx_id: string;
     state: StateRef;
     project: Project;
+    /** For an apply, the SHA-256 of the approved plan file. */
+    plan_sha256?: string | null;
   };
 }
+
+const sha256 = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
 
 interface PlanJson {
   resource_changes?: { change: { actions: string[] } }[];
@@ -116,13 +121,23 @@ export async function executeRun(
     if (run.command === "plan") {
       const tx = await r.plan(planPath, varArgs, run.tx_id, tee);
       const instances = tx.intent?.length ?? 0;
-      if (instances) await client.request("PUT", `${txPath}/plan`, readFileSync(planPath));
+      let planSha: string | null = null;
+      if (instances) {
+        const plan = readFileSync(planPath);
+        planSha = sha256(plan);
+        await client.request("PUT", `${txPath}/plan`, plan);
+      }
       // Nothing to apply: end the transaction now. A plan writes no state, so there is nothing to commit.
-      else await client.json("POST", `${txPath}/abort`);
-      await report({ ok: true, summary: planSummary(tx.showJson, instances) });
+      else await client.json("POST", `${txPath}/abort`, { reason: "the plan has no changes" });
+      await report({ ok: true, summary: planSummary(tx.showJson, instances), plan_sha256: planSha });
     } else {
       const res = await client.request("GET", `${txPath}/plan`);
-      writeFileSync(planPath, new Uint8Array(await res.arrayBuffer()), { mode: 0o600 });
+      const plan = new Uint8Array(await res.arrayBuffer());
+      // Apply only the plan that was approved.
+      if (run.plan_sha256 && sha256(plan) !== run.plan_sha256) {
+        throw new Error(`the downloaded plan (sha256 ${sha256(plan)}) is not the plan that was approved (sha256 ${run.plan_sha256}); nothing was applied`);
+      }
+      writeFileSync(planPath, plan, { mode: 0o600 });
       await r.apply(planPath, run.tx_id, [], tee);
       await report({ ok: true });
     }

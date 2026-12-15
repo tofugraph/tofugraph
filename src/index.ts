@@ -100,15 +100,31 @@ async function authenticate(env: Env, secret: string): Promise<Principal | null>
   return p;
 }
 
-function canReach(p: Principal, tenant: string, state?: string): boolean {
+function canReach(p: Principal, tenant: string, state?: string, workspace?: string): boolean {
   if (p.tenant !== "*" && p.tenant !== tenant) return false;
   if (state !== undefined && p.states && !p.states.some((g) => globMatch(g, state))) return false;
+  if (workspace !== undefined && p.workspace !== undefined && p.workspace !== workspace) return false;
   return true;
 }
 
-function need(p: Principal, perm: Permission, tenant: string, state?: string): void {
-  if (!canReach(p, tenant, state)) throw new HttpError(403, `this API key cannot access ${state ? `state ${tenant}/${state}` : `tenant ${tenant}`}`);
+function need(p: Principal, perm: Permission, tenant: string, state?: string, workspace?: string): void {
+  if (!canReach(p, tenant, state, workspace)) {
+    throw new HttpError(403, `this API key cannot access ${state ? `state ${tenant}/${state}${workspace ? "/" + workspace : ""}` : `tenant ${tenant}`}`);
+  }
   if (!allows(p.role, perm)) throw new HttpError(403, `this API key's role (${p.role}) does not allow this`);
+}
+
+/**
+ * A pull request run's token is bound to its run, its state and workspace,
+ * and its transaction. It may report on its run and use its transaction,
+ * and nothing else.
+ */
+function needOwnRun(p: Principal, parts: readonly string[]): void {
+  if (p.tx === undefined) return;
+  const [a, t, b, c, d, e] = parts;
+  if (a === "tenants" && t === p.tenant && b === "runs" && `run:${c}` === p.id && (d === "heartbeat" || d === "report") && parts.length === 5) return;
+  if (a === "states" && t === p.tenant && d === "transactions" && e === p.tx) return;
+  throw new HttpError(403, "a run token can only report on its own run and use its own transaction");
 }
 
 function needRootAdmin(p: Principal): void {
@@ -187,7 +203,8 @@ async function backend(req: Request, url: URL, env: Env, p: Principal, txId: str
   }
   const perm = backendPermission(op, !!txId);
   if (!perm) return error(405, "method not allowed", {});
-  need(p, perm, ref.tenant, ref.state);
+  need(p, perm, ref.tenant, ref.state, ref.workspace);
+  if (p.tx !== undefined && txId !== p.tx) throw new HttpError(403, "a run token can only use its own transaction");
   if (perm !== "read") await tenantExists(env, p, ref.tenant);
   const target = new URL(`https://state/backend/${op}`);
   target.search = url.search;
@@ -206,9 +223,15 @@ function stateStub(env: Env, ref: StateRef) {
   return env.STATE.getByName(`${ref.tenant}/${ref.state}/${ref.workspace}`);
 }
 
-/** Headers that tell a state object which state it is and who is calling with which role. */
+/**
+ * Headers that tell a state object which state it is and who is calling:
+ * the caller's name for logs, its key id, its role, and for a run token
+ * the one transaction it may use.
+ */
 function internalHeaders(ref: StateRef, p: Principal): Headers {
-  return new Headers({ "x-tg-ref": JSON.stringify(ref), "x-tg-actor": actorOf(p), "x-tg-role": p.role });
+  const h = new Headers({ "x-tg-ref": JSON.stringify(ref), "x-tg-actor": actorOf(p), "x-tg-principal": p.id, "x-tg-role": p.role });
+  if (p.tx !== undefined) h.set("x-tg-bound-tx", p.tx);
+  return h;
 }
 
 /**
@@ -246,6 +269,7 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
   const q = url.searchParams;
   const root = env.ROOT.getByName("root");
   const actor = actorOf(p);
+  needOwnRun(p, parts);
 
   if (parts[0] === "whoami" && parts.length === 1 && m === "GET") return json({ id: p.id, name: p.name, tenant: p.tenant, role: p.role, states: p.states ?? null });
 
@@ -403,7 +427,7 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
     const rest = parts.length > 4 ? parts.slice(4) : ["meta"];
     const route = stateRoute(m, rest, q);
     if (!route) return error(404, "not found");
-    need(p, route.perm, ref.tenant, ref.state);
+    need(p, route.perm, ref.tenant, ref.state, ref.workspace);
     if (route.perm !== "read") await tenantExists(env, p, ref.tenant);
     if (m === "GET") return stateApi(env, ref, p, m, rest, q);
     // Plan files are raw bytes; every other body is JSON.

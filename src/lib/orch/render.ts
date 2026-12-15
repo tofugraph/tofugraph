@@ -37,12 +37,27 @@ export interface ProjectView {
   apply: RunView | null;
 }
 
+/**
+ * A transaction that an apply may have changed and that no one has
+ * committed or discarded: the resources it changed may exist without being
+ * in the state.
+ */
+export interface HeldTx {
+  tx_id: string;
+  project: string;
+  tenant: string;
+  state: string;
+  workspace: string;
+  why: string;
+}
+
 export interface CommentInput {
   sha: string;
   apply: ApplyMode;
   projects: ProjectView[];
   note: string | null;
   configError: string | null;
+  held?: HeldTx[];
 }
 
 /** Cuts text to at most max characters, keeping the end and starting at a line boundary. */
@@ -113,8 +128,26 @@ function link(text: string, url: string | null): string {
   return url ? `[${text}](${url})` : text;
 }
 
+function heldLines(held: HeldTx[]): string[] {
+  if (!held.length) return [];
+  const lines = [
+    "**Needs attention:** an apply may have changed these transactions, so the resources they changed may exist without being in the state. Check the run, then commit the transaction, or discard it if the apply changed nothing:",
+    "",
+  ];
+  for (const h of held) {
+    const ref = `${h.tenant}/${h.state}/${h.workspace}`;
+    lines.push(
+      `- ${h.project} (${h.state}/${h.workspace}), transaction \`${h.tx_id}\`: ${h.why.replace(/\s+/g, " ").slice(0, 400)}. ` +
+        `Commit: \`tofugraph tx commit ${h.tx_id} --state ${ref}\`. Discard: \`tofugraph tx abort ${h.tx_id} --state ${ref} --discard-state\`.`,
+    );
+  }
+  lines.push("");
+  return lines;
+}
+
 export function renderComment(c: CommentInput): string {
   const lines = [COMMENT_MARKER, "### Tofugraph", ""];
+  lines.push(...heldLines(c.held ?? []));
   if (c.note) lines.push(c.note, "");
   if (c.configError) {
     lines.push(`The configuration could not be read: ${c.configError}`, "");
@@ -170,7 +203,9 @@ export function statuses(c: CommentInput): Record<"tofugraph/plan" | "tofugraph/
   }
   let apply: CommitStatus;
   const changed = c.projects.filter(hasChanges);
-  if (plan.state !== "success") apply = { state: "pending", description: "waiting for plans" };
+  const held = c.held?.length ?? 0;
+  if (held) apply = { state: "failure", description: `${held} transaction${held > 1 ? "s" : ""} from an apply need${held > 1 ? "" : "s"} attention` };
+  else if (plan.state !== "success") apply = { state: "pending", description: "waiting for plans" };
   else if (!changed.length) apply = { state: "success", description: "nothing to apply" };
   else {
     const applied = changed.filter((p) => p.apply?.status === "succeeded").length;

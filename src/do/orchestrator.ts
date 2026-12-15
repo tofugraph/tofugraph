@@ -24,7 +24,7 @@ import {
   type RepoConfig,
   type RunnerKind,
 } from "../lib/orch/config";
-import { renderComment, statuses, tail, type CommentInput, type PlanSummary, type ProjectView, type RunStatus, type RunView } from "../lib/orch/render";
+import { renderComment, statuses, tail, type CommentInput, type HeldTx, type PlanSummary, type ProjectView, type RunStatus, type RunView } from "../lib/orch/render";
 import type { GitHubApp } from "./root";
 
 export const ORCH_SCHEMA = `
@@ -51,6 +51,8 @@ const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["agents", "concurrency", "INTEGER"],
   ["pulls", "default_branch", "TEXT"],
   ["runs", "idle_at", "INTEGER"],
+  ["runs", "plan_sha256", "TEXT"],
+  ["pulls", "held", "TEXT NOT NULL DEFAULT '[]'"],
 ];
 
 export function migrateOrchestration(sql: SqlStorage): void {
@@ -89,6 +91,8 @@ export const CLAIM_TIMEOUT = 15 * MIN;
 export const MAX_QUEUED = 6 * 60 * MIN;
 export const HEARTBEAT_TIMEOUT = 10 * MIN;
 export const MAX_RUN = 6 * 60 * MIN;
+/** How long the token of an apply that timed out keeps working for its own transaction, in case the job is still running. */
+const LATE_APPLY = 24 * 60 * MIN;
 const OUTPUT_MAX = 64 * 1024;
 const MAX_CHANGED_FILES_PAGES = 30;
 const ACTIVE: RunStatus[] = ["waiting", "dispatched", "running"];
@@ -111,6 +115,8 @@ interface PullRow {
   comment_id: number | null;
   comment_hash: string | null;
   statuses: string;
+  /** JSON list of HeldTx: transactions an apply may have changed that no one has committed or discarded yet. */
+  held: string;
   updated_at: number;
   [k: string]: SqlStorageValue;
 }
@@ -140,6 +146,8 @@ export interface RunRow {
   created_at: number;
   started_at: number | null;
   finished_at: number | null;
+  /** For a plan run, the SHA-256 of the plan file it saved, recorded when its plan was frozen. */
+  plan_sha256: string | null;
   [k: string]: SqlStorageValue;
 }
 
@@ -157,12 +165,16 @@ export interface ClaimedRun {
     tx_id: string;
     state: StateRef;
     project: Project;
+    /** For an apply, the SHA-256 of the plan file to apply; the runner checks the file it downloads against it. */
+    plan_sha256?: string | null;
   };
 }
 
 export interface RunReport {
   ok: boolean;
   summary?: PlanSummary | null;
+  /** For a plan with changes, the SHA-256 of the plan file the run saved. */
+  plan_sha256?: string | null;
   output?: string | null;
   error?: string | null;
   log_url?: string | null;
@@ -329,14 +341,14 @@ export class Orchestrator {
   private savePull(p: PullRow): void {
     p.updated_at = Date.now();
     this.sql.exec(
-      `INSERT INTO pulls (repo, number, repo_id, installation_id, head_sha, base_ref, default_branch, fork, state, config, config_error, projects, note, comment_id, comment_hash, statuses, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO pulls (repo, number, repo_id, installation_id, head_sha, base_ref, default_branch, fork, state, config, config_error, projects, note, comment_id, comment_hash, statuses, held, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (repo, number) DO UPDATE SET repo_id = excluded.repo_id, installation_id = excluded.installation_id, head_sha = excluded.head_sha,
          base_ref = excluded.base_ref, default_branch = excluded.default_branch, fork = excluded.fork, state = excluded.state, config = excluded.config, config_error = excluded.config_error,
          projects = excluded.projects, note = excluded.note, comment_id = excluded.comment_id, comment_hash = excluded.comment_hash,
-         statuses = excluded.statuses, updated_at = excluded.updated_at`,
+         statuses = excluded.statuses, held = excluded.held, updated_at = excluded.updated_at`,
       p.repo, p.number, p.repo_id, p.installation_id, p.head_sha, p.base_ref, p.default_branch, p.fork, p.state, p.config, p.config_error, p.projects, p.note,
-      p.comment_id, p.comment_hash, p.statuses, p.updated_at,
+      p.comment_id, p.comment_hash, p.statuses, p.held, p.updated_at,
     );
   }
 
@@ -367,6 +379,7 @@ export class Orchestrator {
       comment_id: null,
       comment_hash: null,
       statuses: "{}",
+      held: "[]",
       updated_at: 0,
     };
     return { pull, moved: true };
@@ -670,13 +683,13 @@ export class Orchestrator {
   private putRun(r: RunRow): void {
     this.sql.exec(
       `INSERT INTO runs (id, repo, number, project, project_json, command, executor, status, sha, tx_id, token_hash, deadline, gh_run_id, agent, idle_at, log_url,
-         summary, output, error, actor, created_at, started_at, finished_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         summary, output, error, actor, created_at, started_at, finished_at, plan_sha256)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET status = excluded.status, tx_id = excluded.tx_id, token_hash = excluded.token_hash, deadline = excluded.deadline,
          gh_run_id = excluded.gh_run_id, agent = excluded.agent, idle_at = excluded.idle_at, log_url = excluded.log_url, summary = excluded.summary, output = excluded.output, error = excluded.error,
-         started_at = excluded.started_at, finished_at = excluded.finished_at`,
+         started_at = excluded.started_at, finished_at = excluded.finished_at, plan_sha256 = excluded.plan_sha256`,
       r.id, r.repo, r.number, r.project, r.project_json, r.command, r.executor, r.status, r.sha, r.tx_id, r.token_hash, r.deadline, r.gh_run_id,
-      r.agent, r.idle_at ?? null, r.log_url, r.summary, r.output, r.error, r.actor, r.created_at, r.started_at, r.finished_at,
+      r.agent, r.idle_at ?? null, r.log_url, r.summary, r.output, r.error, r.actor, r.created_at, r.started_at, r.finished_at, r.plan_sha256 ?? null,
     );
   }
 
@@ -726,6 +739,7 @@ export class Orchestrator {
       created_at: Date.now(),
       started_at: null,
       finished_at: null,
+      plan_sha256: null,
     };
   }
 
@@ -793,7 +807,10 @@ export class Orchestrator {
   /**
    * Discards plans: cancels plan runs that have not finished and aborts the
    * transactions of finished plans that were not applied. A transaction
-   * that is being applied is never touched. With names, only those projects.
+   * that is being applied is never touched, and the state object refuses to
+   * abort one that an apply may have changed: that one is kept and shown on
+   * the pull request until someone commits or discards it. With names, only
+   * those projects.
    */
   private async discardPlans(pull: PullRow, names: Set<string> | null, why: string): Promise<void> {
     const runs = this.runs(pull);
@@ -811,7 +828,7 @@ export class Orchestrator {
       r.token_hash = null;
       r.deadline = null;
       this.putRun(r);
-      if (r.tx_id) await this.abortTx(JSON.parse(r.project_json) as Project, r.tx_id, why);
+      if (r.tx_id) await this.abortTx(pull, r, r.tx_id, why);
     }
     for (const r of runs) {
       // Applies that wait for a plan run that is now gone are cancelled too.
@@ -828,16 +845,69 @@ export class Orchestrator {
     return this.env.STATE.getByName(`${ref.tenant}/${ref.state}/${ref.workspace}`).fetch(
       new Request(`https://state/api/${path}`, {
         method,
-        // Opening and aborting transactions needs no more than a planner.
-        headers: { "x-tg-ref": JSON.stringify(ref), "x-tg-actor": "tofugraph", "x-tg-role": "planner", "content-type": "application/json" },
+        // Admin, because the orchestrator names the run that owns each
+        // transaction it opens and freezes a plan once it is reported; both
+        // need admin. Its other calls (read, abort) need no more than a planner.
+        headers: { "x-tg-ref": JSON.stringify(ref), "x-tg-actor": "tofugraph", "x-tg-principal": "tofugraph", "x-tg-role": "admin", "content-type": "application/json" },
         body: body === undefined ? null : JSON.stringify(body),
       }),
     );
   }
 
-  private async abortTx(p: Project, txId: string, why: string): Promise<void> {
+  /**
+   * Aborts the transaction of run r. The state object refuses when an apply
+   * may have changed it; the transaction is then kept and listed on the
+   * pull request instead.
+   */
+  private async abortTx(pull: PullRow, r: RunRow, txId: string, why: string): Promise<void> {
+    const p = JSON.parse(r.project_json) as Project;
     const res = await this.stateCall(this.stateRef(p), "POST", `transactions/${encodeURIComponent(txId)}/abort`, { reason: why });
-    if (!res.ok && res.status !== 409 && res.status !== 404) console.error("aborting transaction", txId, res.status, await res.text());
+    if (res.ok) return;
+    const body = (await res.json().catch(() => ({}))) as { error?: string; applied?: string };
+    if (res.status === 409 && body.applied) this.hold(pull, r, txId, `it was not aborted when ${why}: ${body.error ?? ""}`);
+    else if (res.status !== 409 && res.status !== 404) console.error("aborting transaction", txId, res.status, body.error);
+  }
+
+  /** Lists a transaction that an apply may have changed on its pull request, until someone commits or discards it. */
+  private hold(pull: PullRow, r: RunRow, txId: string, why: string): void {
+    const p = JSON.parse(r.project_json) as Project;
+    const held = JSON.parse(pull.held) as HeldTx[];
+    const entry: HeldTx = { tx_id: txId, project: p.name, tenant: this.tenant(), state: p.state, workspace: p.workspace, why };
+    const i = held.findIndex((h) => h.tx_id === txId && h.state === p.state && h.workspace === p.workspace);
+    if (i >= 0) held[i] = entry;
+    else held.push(entry);
+    pull.held = JSON.stringify(held);
+    this.savePull(pull);
+  }
+
+  /**
+   * Whether an apply may have changed resources of run r's transaction: it
+   * is open and the state object says an apply started or wrote state. When
+   * the state object cannot say, the answer is yes.
+   */
+  private async mayBeApplied(r: RunRow): Promise<boolean> {
+    const res = await this.stateCall(this.stateRef(JSON.parse(r.project_json) as Project), "GET", `transactions/${encodeURIComponent(r.tx_id!)}`);
+    if (res.status === 404) return false;
+    if (!res.ok) return true;
+    const t = (await res.json()) as { status: string; applied?: string | null };
+    return t.status === "open" && t.applied !== null;
+  }
+
+  /** Drops held transactions that someone has since committed or discarded. */
+  private async refreshHeld(pull: PullRow): Promise<HeldTx[]> {
+    const held = JSON.parse(pull.held ?? "[]") as HeldTx[];
+    if (!held.length) return held;
+    const keep: HeldTx[] = [];
+    for (const h of held) {
+      const res = await this.stateCall({ tenant: this.tenant(), state: h.state, workspace: h.workspace }, "GET", `transactions/${encodeURIComponent(h.tx_id)}`);
+      if (res.status === 404) continue;
+      if (!res.ok || ((await res.json()) as { status: string }).status === "open") keep.push(h);
+    }
+    if (keep.length !== held.length) {
+      pull.held = JSON.stringify(keep);
+      this.savePull(pull);
+    }
+    return keep;
   }
 
   // ---- runner API ---------------------------------------------------------------
@@ -898,13 +968,19 @@ export class Orchestrator {
     return r;
   }
 
-  /** Starts a claimed run: opens a plan's transaction and issues the run token. */
+  /**
+   * Starts a claimed run. A plan gets a new transaction that only its run
+   * token can use. An apply is told the SHA-256 of the plan it must apply.
+   */
   private async start(r: RunRow, pull: PullRow, by: Partial<Pick<RunRow, "gh_run_id" | "log_url" | "agent">>): Promise<ClaimedRun> {
     const p = JSON.parse(r.project_json) as Project;
+    let planSha: string | null = null;
     if (r.command === "plan") {
-      const res = await this.stateCall(this.stateRef(p), "POST", "transactions", { label: `${r.repo}#${r.number} (${p.name})` });
+      const res = await this.stateCall(this.stateRef(p), "POST", "transactions", { label: `${r.repo}#${r.number} (${p.name})`, owner: `run:${r.id}` });
       if (!res.ok) throw new HttpError(502, `opening a transaction on ${p.state}/${p.workspace}: ${((await res.json()) as { error: string }).error}`);
       r.tx_id = ((await res.json()) as { id: string }).id;
+    } else {
+      planSha = this.runs(pull).find((x) => x.command === "plan" && x.tx_id === r.tx_id)?.plan_sha256 ?? null;
     }
     const token = `tgr_${this.tenant()}_${randomSecret()}`;
     const now = Date.now();
@@ -920,7 +996,18 @@ export class Orchestrator {
     await this.publish(pull);
     return {
       token,
-      run: { id: r.id, tenant: this.tenant(), command: r.command, repo: r.repo, number: r.number, sha: r.sha, tx_id: r.tx_id!, state: this.stateRef(p), project: p },
+      run: {
+        id: r.id,
+        tenant: this.tenant(),
+        command: r.command,
+        repo: r.repo,
+        number: r.number,
+        sha: r.sha,
+        tx_id: r.tx_id!,
+        state: this.stateRef(p),
+        project: p,
+        ...(r.command === "apply" ? { plan_sha256: planSha } : {}),
+      },
     };
   }
 
@@ -1017,10 +1104,20 @@ export class Orchestrator {
       }));
   }
 
-  /** Resolves a runner token to the principal its state requests run as. */
+  /**
+   * Resolves a runner token to the principal its state requests run as. The
+   * token is bound to its run's state, workspace and transaction. An apply
+   * that timed out may still be running, so its token keeps working for a
+   * while: it can still write to and commit its own transaction.
+   */
   authenticateRunner(hash: string): Principal | null {
-    const r = this.sql.exec<RunRow>("SELECT * FROM runs WHERE token_hash = ? AND status = 'running'", hash).toArray()[0];
-    if (!r) return null;
+    const r = this.sql
+      .exec<RunRow>(
+        `SELECT * FROM runs WHERE token_hash = ? AND (status = 'running' OR (command = 'apply' AND status = 'failed' AND started_at IS NOT NULL AND finished_at > ?))`,
+        hash, Date.now() - LATE_APPLY,
+      )
+      .toArray()[0];
+    if (!r || !r.tx_id) return null;
     const p = JSON.parse(r.project_json) as Project;
     return {
       id: `run:${r.id}`,
@@ -1028,6 +1125,8 @@ export class Orchestrator {
       tenant: this.tenant(),
       role: r.command === "apply" ? "applier" : "planner",
       states: [p.state],
+      workspace: p.workspace,
+      tx: r.tx_id,
     };
   }
 
@@ -1046,10 +1145,20 @@ export class Orchestrator {
       const r = this.getRun(id);
       if (!r) throw new HttpError(404, "no such run");
       const pull = this.pull(r.repo, r.number)!;
-      if (r.status !== "running") {
+      // An apply that timed out but kept running reports late; what it says still counts.
+      const late = r.command === "apply" && r.status === "failed" && r.started_at !== null && r.token_hash !== null;
+      if (r.status !== "running" && !late) {
         // The run was cancelled while it ran; make sure its plan holds nothing.
-        if (r.command === "plan" && r.tx_id) await this.abortTx(JSON.parse(r.project_json) as Project, r.tx_id, "the run was cancelled");
+        if (r.command === "plan" && r.tx_id) await this.abortTx(pull, r, r.tx_id, "the run was cancelled");
         return { status: r.status };
+      }
+      if (r.command === "plan" && rep.ok && rep.summary?.instances && r.tx_id) {
+        // Freeze the plan the run saved, so that what is approved is what is applied.
+        const sha = typeof rep.plan_sha256 === "string" ? rep.plan_sha256 : null;
+        const res = await this.stateCall(this.stateRef(JSON.parse(r.project_json) as Project), "POST", `transactions/${encodeURIComponent(r.tx_id)}/freeze`, { plan_sha256: sha });
+        const body = (await res.json().catch(() => ({}))) as { error?: string; plan_sha256?: string };
+        if (res.ok) r.plan_sha256 = body.plan_sha256 ?? null;
+        else rep = { ...rep, ok: false, error: `the saved plan could not be frozen for its apply: ${body.error ?? `status ${res.status}`}` };
       }
       r.status = rep.ok ? "succeeded" : "failed";
       r.summary = rep.summary ? JSON.stringify(rep.summary) : null;
@@ -1060,7 +1169,11 @@ export class Orchestrator {
       r.token_hash = null;
       r.deadline = null;
       this.putRun(r);
-      if (r.command === "plan" && !rep.ok && r.tx_id) await this.abortTx(JSON.parse(r.project_json) as Project, r.tx_id, "the plan failed");
+      if (r.command === "plan" && !rep.ok && r.tx_id) await this.abortTx(pull, r, r.tx_id, "the plan failed");
+      // A failed apply that may have changed resources leaves its transaction open; publish drops it again once it is resolved.
+      if (r.command === "apply" && !rep.ok && r.tx_id && (await this.mayBeApplied(r))) {
+        this.hold(pull, r, r.tx_id, `apply run ${r.id} failed: ${(r.error ?? "").slice(0, 300)}`);
+      }
       if (r.command === "apply" && !this.activeRuns(pull, "apply").length) await this.pump(pull);
       await this.publish(pull);
       return { status: r.status };
@@ -1103,12 +1216,18 @@ export class Orchestrator {
     }
   }
 
-  /** Fails a run that will not report. A plan's transaction is aborted; a claimed apply's is kept, since it may have changed resources. */
+  /**
+   * Fails a run that will not report. A plan's transaction is aborted. A
+   * claimed apply's is kept, since it may have changed resources, and the
+   * apply's token keeps working for its transaction for a while, since its
+   * job may still be running.
+   */
   private async fail(r: RunRow, why: string, logUrl?: string): Promise<void> {
+    const applying = r.command === "apply" && r.started_at !== null && r.status === "running";
     r.status = "failed";
     r.error = why;
     r.finished_at = Date.now();
-    r.token_hash = null;
+    if (!applying) r.token_hash = null;
     r.deadline = null;
     if (logUrl) r.log_url ??= logUrl;
     const p = JSON.parse(r.project_json) as Project;
@@ -1122,8 +1241,9 @@ export class Orchestrator {
       r.error += `. The apply may have changed resources, so transaction ${r.tx_id} on ${p.state}/${p.workspace} is kept open: check the job, then run tofugraph tx commit ${r.tx_id} or tofugraph tx abort ${r.tx_id} with --state ${this.tenant()}/${p.state}/${p.workspace}`;
     }
     this.putRun(r);
-    if (r.command === "plan" && r.tx_id) await this.abortTx(p, r.tx_id, why);
     const pull = this.pull(r.repo, r.number)!;
+    if (r.command === "plan" && r.tx_id) await this.abortTx(pull, r, r.tx_id, why);
+    if (applying && r.tx_id) this.hold(pull, r, r.tx_id, `apply run ${r.id} stopped reporting: ${why}`);
     if (r.command === "apply" && !this.activeRuns(pull, "apply").length) await this.pump(pull);
     await this.publish(pull);
   }
@@ -1200,8 +1320,9 @@ export class Orchestrator {
 
   private async publishNow(pull: PullRow): Promise<void> {
     const cfg = this.config(pull);
-    if (!cfg && !pull.config_error && !pull.note) return;
-    const input: CommentInput = { sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects: this.views(pull), note: pull.note, configError: pull.config_error };
+    if (!cfg && !pull.config_error && !pull.note && !(JSON.parse(pull.held ?? "[]") as HeldTx[]).length) return;
+    const held = await this.refreshHeld(pull);
+    const input: CommentInput = { sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects: this.views(pull), note: pull.note, configError: pull.config_error, held };
     const body = renderComment(input);
     const gh = await this.gh(pull.installation_id);
     const hash = await sha256Hex(body);

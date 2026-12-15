@@ -198,11 +198,35 @@ describe.skipIf(!BIN)("pull requests", () => {
     expect((await fetch(`${url}/api/v1/tenants/${tenant}/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${wrongAud.value}` } })).status).toBe(401);
     const good = await claim("");
     expect(good.status).toBe(201);
-    const { token } = (await good.json()) as { token: string };
+    const { token, run: claimed } = (await good.json()) as { token: string; run: { tx_id: string } };
     // A run is claimed once.
     expect((await claim("")).status).toBe(409);
-    // The run token reaches only its own state.
+    // The run token reaches only its own state, and in it only its own transaction.
     expect((await api("GET", "/api/v1/states/acme/other/default", token)).status).toBe(403);
+    const S = "/api/v1/states/acme/app/default";
+    const mine = `${S}/transactions/${claimed.tx_id}`;
+    expect((await api("GET", mine, token)).status).toBe(200);
+    expect((await api("PUT", `${mine}/intent`, token, { addresses: [] })).status).toBe(200);
+    const theirs = (await api<{ id: string }>("POST", `${S}/transactions`, adminKey, {})).body.id;
+    for (const [method, path, body] of [
+      ["GET", S],
+      ["GET", `${S}/transactions`],
+      ["POST", `${S}/transactions`, {}],
+      ["GET", `${S}/transactions/${theirs}`],
+      ["PUT", `${S}/transactions/${theirs}/plan`, "PLAN"],
+      ["POST", `${S}/transactions/${theirs}/abort`, {}],
+      ["GET", "/api/v1/tenants/acme/runs"],
+      ["GET", "/api/v1/whoami"],
+    ] as [string, string, unknown?][]) {
+      expect((await api(method, path, token, body)).status, `${method} ${path}`).toBe(403);
+    }
+    // Through the backend, only with its own transaction.
+    const backend = (password: string) => fetch(`${url}/acme/app`, { headers: { authorization: `Basic ${btoa(`x:${password}`)}` } });
+    expect((await backend(`${token}#${claimed.tx_id}`)).status).toBe(200);
+    expect((await backend(token)).status).toBe(403);
+    expect((await backend(`${token}#${theirs}`)).status).toBe(403);
+    expect((await api("GET", `${S}/transactions/${theirs}`, adminKey)).status).toBe(200);
+    expect((await api("POST", `${S}/transactions/${theirs}/abort`, adminKey, {})).status).toBe(200);
     expect((await api("POST", `/api/v1/tenants/acme/runs/${id}/report`, token, { ok: false, error: "stopped by the test" })).status).toBe(200);
     // The token ends with the run.
     expect((await api("GET", "/api/v1/whoami", token)).status).toBe(401);

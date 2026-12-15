@@ -152,9 +152,17 @@ runs. A run fails when:
 A failed plan's transaction is aborted. If an apply fails before any
 runner claimed it, its plan is kept: comment `tofugraph apply` to try
 again, or, once the pull request is merged or closed, drop the plan with
-the `tofugraph tx abort` command in the message. Once an apply was claimed, its transaction is kept open on failure,
-because the apply may have changed resources: look at the job, then run
-`tofugraph tx commit ID` or `tofugraph tx abort ID`.
+the `tofugraph tx abort` command in the message. Once an apply started,
+its transaction is kept open on failure, because the apply may have changed
+resources. A new push, `tofugraph unlock`, closing or merging the pull
+request does not end it either. The comment lists it under **Needs
+attention**, and the `tofugraph/apply` status fails, until someone looks at
+the job and runs `tofugraph tx commit ID`, or, if the apply changed
+nothing, `tofugraph tx abort ID --discard-state` with an applier key.
+
+When a plan run reports, its plan is frozen: the plan file and the
+reserved changes can no longer be replaced, and the apply run checks that
+the plan file it downloads is the one that was planned and approved.
 
 Transactions expire after `TOFUGRAPH_TX_TTL_HOURS` (24 by default), so a
 plan that waits longer must be made again with `tofugraph plan`.
@@ -166,8 +174,11 @@ whose audience is the server's URL and claims its run with it. The server
 checks the token's signature and issuer, that its repository is the pull
 request's repository, and that it comes from the configured workflow file.
 A run can be claimed once. The claim returns a run token (`tgr_...`) that
-reaches only the project's state, with planner rights for a plan and
-applier rights for an apply, and stops working when the run ends.
+reaches only the run's own transaction on the project's state and
+workspace, with planner rights for a plan and applier rights for an apply,
+and stops working when the run ends. An apply that stopped sending
+heartbeats may still be running, so its token keeps working for its own
+transaction for 24 hours after the run failed.
 
 ## Self-hosted agents
 

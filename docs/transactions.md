@@ -22,10 +22,16 @@ running the unmodified `tofu` or `terraform` binary.
    intent with 409 if another open transaction has reserved one of these
    addresses, or if a commit since the base changed one of them. Otherwise
    the addresses are reserved for this transaction.
-4. **Apply.** `tofugraph apply FILE` runs `tofu apply FILE` in the same
-   transaction. The state it writes is kept in the transaction.
+4. **Apply.** `tofugraph apply FILE` first asks the server whether the plan
+   can still be committed: if a commit since the base changed a planned
+   instance, it stops before anything is changed. The server marks the
+   transaction as being applied. Then the CLI runs `tofu apply FILE` in the
+   same transaction. The state it writes is kept in the transaction, and
+   each write moves the transaction's expiry out.
 5. **Commit.** The CLI commits the transaction, even if apply failed part
-   way, because the written state describes what now exists.
+   way, because the written state describes what now exists. A commit
+   refused because a plain run holds the lock (423), or by a server error,
+   is tried again for up to ten minutes (`TOFUGRAPH_COMMIT_RETRY_SECONDS`).
 
 The plan file's transaction is recorded next to it in
 `FILE.tofugraph.json`, so plan and apply can run in different jobs. A
@@ -33,6 +39,10 @@ transaction can also hold the plan file itself (`PUT
 .../transactions/{id}/plan`), which is how pull request runs pass plans
 from the plan job to the apply job. It is deleted when the transaction
 ends.
+
+A transaction belongs to the key that opened it: only that key, or an
+applier or admin key, can change it, read its plan and pending state, or
+abort it.
 
 A transaction can carry a label, such as the pull request that opened it.
 Conflicts name the other transaction's label, so `tofugraph plan` reports
@@ -68,8 +78,16 @@ writes do not check reservations, so a plain run can change a reserved
 instance; the transaction that reserved it then fails to commit with a
 conflict instead of overwriting the change.
 
-## Expiry
+## Expiry and aborting
 
 Open transactions expire after `TOFUGRAPH_TX_TTL_HOURS` (24 unless set) and
 release their reservations. `tofugraph tx list` shows them and
 `tofugraph tx abort ID` ends one early.
+
+A transaction whose apply started, or that holds state an apply wrote, is
+never ended on its own, because the resources it changed may exist without
+being in the state. It does not expire: it stays open, with its
+reservations, and `tofugraph tx list` shows why in its `attention` column.
+Commit it with `tofugraph tx commit ID`. If the apply changed nothing, an
+applier can discard it with `tofugraph tx abort ID --discard-state`; the
+state it held stays readable with `tofugraph tx state ID` for 30 days.

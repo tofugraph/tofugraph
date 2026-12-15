@@ -334,7 +334,7 @@ tx.command("list")
     if (o.json) return printJson(r.transactions);
     table(
       r.transactions.map((t) => ({ ...t, intent: t.intent?.length ?? "", changes: t.changes.length })),
-      ["id", "status", "base_revision", "revision", "intent", "changes", "actor", "created_at"],
+      ["id", "status", "base_revision", "revision", "intent", "changes", "actor", "created_at", "attention"],
     );
   });
 
@@ -351,9 +351,11 @@ tx.command("abort")
   .description("abort an open transaction and release its reservations")
   .argument("<id>")
   .addOption(stateOption())
-  .action(async (id: string, o: { state?: string }) => {
+  .option("--reason <text>", "why, for the transaction's log")
+  .option("--discard-state", "also abort a transaction that an apply may have changed (needs an applier key); its state stays readable for 30 days")
+  .action(async (id: string, o: { state?: string; reason?: string; discardState?: boolean }) => {
     const c = conn(o, true);
-    await c.client.json("POST", txPath(c, id, "/abort"));
+    await c.client.json("POST", txPath(c, id, "/abort"), { reason: o.reason ?? null, discard_state: !!o.discardState });
     err(`Aborted ${id}.`);
   });
 

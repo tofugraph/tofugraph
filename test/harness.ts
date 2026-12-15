@@ -92,6 +92,8 @@ export class Harness {
   /** Checkouts by commit. */
   readonly checkouts = new Map<string, string>();
   readonly runnerResults: Result[] = [];
+  /** More environment for the GitHub Actions jobs' runner. */
+  readonly runnerEnv: Record<string, string> = {};
 
   /** Starts the built Worker and the fake GitHub, and installs the App for tenant acme. */
   async start(vars: Record<string, string> = {}): Promise<void> {
@@ -144,6 +146,7 @@ export class Harness {
       ACTIONS_ID_TOKEN_REQUEST_URL: `${this.gh.url}/oidc-token?workflow=${d.workflow}&ref=${encodeURIComponent(d.ref)}`,
       ACTIONS_ID_TOKEN_REQUEST_TOKEN: "job-token",
       TF_CMD: BIN!,
+      ...this.runnerEnv,
     });
     this.runnerResults.push(r);
   }

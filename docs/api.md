@@ -65,13 +65,15 @@ a minute, because lookups are cached.
 | `GET, PUT /states/{t}/{s}/{w}/retention` | viewer, admin | the state's retention override |
 | `POST /states/{t}/{s}/{w}/prune` `{policy}` | admin | apply a retention policy now |
 | `GET /states/{t}/{s}/{w}/transactions[?status=]` | viewer | transactions, newest first |
-| `POST /states/{t}/{s}/{w}/transactions` `{label}` | planner | open a transaction, with an optional label shown in conflicts |
-| `GET /states/{t}/{s}/{w}/transactions/{id}` | viewer | a transaction with its log |
-| `PUT /states/{t}/{s}/{w}/transactions/{id}/intent` `{addresses}` | planner | reserve planned changes |
+| `POST /states/{t}/{s}/{w}/transactions` `{label}` | planner | open a transaction owned by the calling key, with an optional label shown in conflicts |
+| `GET /states/{t}/{s}/{w}/transactions/{id}` | viewer | a transaction with its log; `applied` says whether an apply may have changed it (see below) |
+| `PUT /states/{t}/{s}/{w}/transactions/{id}/intent` `{addresses}` | owner or applier | reserve planned changes |
+| `PUT, GET /states/{t}/{s}/{w}/transactions/{id}/plan` | owner or applier | save or download the transaction's plan file (raw bytes, up to 64 MiB) |
+| `GET /states/{t}/{s}/{w}/transactions/{id}/state` | owner or applier | the state the transaction holds, also after it was discarded |
+| `POST /states/{t}/{s}/{w}/transactions/{id}/applying` | applier | check that the plan can still be committed, and mark the apply as started; see below |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/commit` | applier | commit |
-| `POST /states/{t}/{s}/{w}/transactions/{id}/abort` | planner | abort |
-| `GET /states/{t}/{s}/{w}/transactions/{id}/state` | viewer | the state the transaction holds |
-| `PUT, GET /states/{t}/{s}/{w}/transactions/{id}/plan` | planner | save or download the transaction's plan file (raw bytes, up to 64 MiB) |
+| `POST /states/{t}/{s}/{w}/transactions/{id}/abort` `{reason, discard_state}` | owner or applier | abort; see below |
+| `POST /states/{t}/{s}/{w}/transactions/{id}/freeze` `{plan_sha256}` | admin | freeze the plan and intent; the orchestrator calls this when a plan run reports |
 | `GET, PUT /tenants/{t}/orchestration` | viewer, admin | the tenant's pull request settings |
 | `GET /tenants/{t}/github` | admin | the GitHub App and the tenant's installations |
 | `POST /tenants/{t}/github/install` `{account}` | admin | a link that installs the App on a GitHub account for the tenant |
@@ -83,6 +85,30 @@ a minute, because lookups are cached.
 | `GET /tenants/{t}/agents` | viewer | the tenant's agents: open connections, runs in progress, last seen |
 | `POST /tenants/{t}/runs/{id}/heartbeat`, `POST /tenants/{t}/runs/{id}/report` | the run's token | keep a run alive, report its result |
 | `GET /github`, `POST /github/setup` `{name, org, public}` | root | the GitHub App; a link that creates it |
+
+### Transaction owners
+
+A transaction belongs to the key that opened it. Its intent, plan and
+pending state can be written and read, and it can be aborted, only by that
+key or by an applier or admin key. A pull request run's token (`tgr_...`)
+is bound to its run's state, workspace and transaction, and can use nothing
+else. A transaction opened before owners were recorded has none, so only
+applier and admin keys can use it. When a plan run reports, its plan and
+intent are frozen: from then on neither can change, and the apply run
+checks that the plan file it downloads has the frozen plan's SHA-256.
+
+`applying` is called right before `tofu apply`. It refuses with 409 when a
+commit since the transaction's base changed a planned instance, or the
+state was deleted, so nothing is applied that could not be committed. It
+then marks the apply as started and moves the expiry out.
+
+A transaction that holds state written by an apply, or whose apply
+started, may stand for resources that now exist. `abort` refuses it with
+409 and `"applied": "state"` or `"applied": "apply"`, unless
+`discard_state` is true and the caller is an applier or admin. The
+discarded state stays readable for 30 days. Such a transaction never
+expires either: once its time is up it is kept open, with its reservations,
+and its `attention` field says why.
 
 ## Searching resources
 

@@ -5,8 +5,8 @@ export type Role = (typeof ROLES)[number];
 
 /**
  * - read: read state, revisions, search, transactions
- * - plan: take and release the state lock, open transactions, record a plan's intent, write a transaction's state, abort
- * - apply: write live state, commit transactions
+ * - plan: take and release the state lock, open transactions; record the intent, plan and state of a transaction it opened, and abort it
+ * - apply: write live state; commit, change and abort any transaction
  * - admin: delete states, manage keys and tenant settings
  */
 export type Permission = "read" | "plan" | "apply" | "admin";
@@ -32,4 +32,7 @@ export interface Principal {
   role: Role;
   /** Optional globs of state names the key is limited to. */
   states?: string[];
+  /** For a pull request run's token: the one workspace and transaction it may use. */
+  workspace?: string;
+  tx?: string;
 }
