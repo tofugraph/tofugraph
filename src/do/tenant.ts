@@ -75,6 +75,7 @@ export class TenantDO extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
+    this.orch = new Orchestrator(this.sql, ctx, env, () => this.info()?.name ?? "", (a, b, c, d) => this.audit(a, b, c, d));
     ctx.blockConcurrencyWhile(async () => {
       for (const s of (SCHEMA + ORCH_SCHEMA).split(";").map((x) => x.trim()).filter(Boolean)) this.sql.exec(s);
       for (const [table, column, type] of ADDED_COLUMNS) {
@@ -82,11 +83,11 @@ export class TenantDO extends DurableObject<Env> {
           this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
         }
       }
-      migrateOrchestration(this.sql);
+      // Applies that were running when the server learned to fence them are listed until they are confirmed.
+      if (migrateOrchestration(this.sql).has("runs.protocol")) this.orch.adoptLegacyRuns();
     });
     // Agents ping to keep their connection open; the answer needs no wake-up.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
-    this.orch = new Orchestrator(this.sql, ctx, env, () => this.info()?.name ?? "", (a, b, c, d) => this.audit(a, b, c, d));
   }
 
   private info(): { name: string; created_at: number; retention: string | null } | null {
@@ -282,12 +283,12 @@ export class TenantDO extends DurableObject<Env> {
     }
   }
 
-  async claimRun(id: string, claims: ActionsClaims, logUrl: string | null): Promise<ClaimedRun | { status: number; error: string }> {
-    return this.wrap(() => this.orch.claim(id, claims, logUrl));
+  async claimRun(id: string, claims: ActionsClaims, logUrl: string | null, protocol: number | null): Promise<ClaimedRun | { status: number; error: string }> {
+    return this.wrap(() => this.orch.claim(id, claims, logUrl, protocol));
   }
 
-  async claimRunForAgent(id: string, agent: AgentInfo): Promise<ClaimedRun | { status: number; error: string }> {
-    return this.wrap(() => this.orch.claimForAgent(id, agent));
+  async claimRunForAgent(id: string, agent: AgentInfo, protocol: number | null): Promise<ClaimedRun | { status: number; error: string }> {
+    return this.wrap(() => this.orch.claimForAgent(id, agent, protocol));
   }
 
   async queuedForAgent(agent: AgentInfo) {

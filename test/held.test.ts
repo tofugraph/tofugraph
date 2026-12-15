@@ -68,7 +68,9 @@ describe.skipIf(!BIN)("an apply that cannot commit", () => {
 
     const [a] = await h.finished(1, "apply");
     expect(a!.status, a!.error ?? "").toBe("succeeded");
-    expect(h.runnerResults.at(-1)!.stderr).toContain(`committing transaction ${tx.id} failed`);
+    // The apply's own runner retried the commit; its result may land after the run reported.
+    const mine = await until("the apply runner's result", async () => h.runnerResults.find((r) => r.stderr.includes(`apply of app (acme/infra#1)`)));
+    expect(mine.stderr).toContain(`committing transaction ${tx.id} failed`);
     expect((await h.state())["terraform_data.a"]).toBe("a2");
     expect(h.gh.comment(1)).not.toContain("Needs attention");
   });

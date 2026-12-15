@@ -25,6 +25,7 @@ import {
   type RunnerKind,
 } from "../lib/orch/config";
 import { renderComment, statuses, tail, type CommentInput, type HeldTx, type PlanSummary, type ProjectView, type RunStatus, type RunView } from "../lib/orch/render";
+import { heartbeatEvery, MIN_RUNNER_PROTOCOL } from "../lib/orch/protocol";
 import type { GitHubApp } from "./root";
 
 export const ORCH_SCHEMA = `
@@ -55,13 +56,20 @@ const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["pulls", "held", "TEXT NOT NULL DEFAULT '[]'"],
   ["pulls", "publish_at", "INTEGER"],
   ["pulls", "publish_tries", "INTEGER NOT NULL DEFAULT 0"],
+  ["runs", "protocol", "INTEGER"],
 ];
 
-export function migrateOrchestration(sql: SqlStorage): void {
+/** Adds the columns that are missing. Returns them, as "table.column". */
+export function migrateOrchestration(sql: SqlStorage): Set<string> {
+  const added = new Set<string>();
   for (const [table, column, type] of ADDED_COLUMNS) {
     const has = sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().some((c) => c.name === column);
-    if (!has) sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+    if (!has) {
+      sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+      added.add(`${table}.${column}`);
+    }
   }
+  return added;
 }
 
 /** A self-hosted agent, as its agent key describes it. */
@@ -100,6 +108,18 @@ const PUBLISH_TRIES = 10;
 const OUTPUT_MAX = 64 * 1024;
 const MAX_CHANGED_FILES_PAGES = 30;
 const ACTIVE: RunStatus[] = ["waiting", "dispatched", "running"];
+
+/** What the state object says about a transaction. */
+interface TxStatus {
+  status: string;
+  /** What an apply may have left in it, while it is open. */
+  applied: string | null;
+  revision: number | null;
+  intent: string[] | null;
+}
+
+/** Whether a runner that speaks runner protocol p may claim runs. */
+const compatible = (p: unknown) => typeof p === "number" && Number.isInteger(p) && p >= MIN_RUNNER_PROTOCOL;
 
 interface PullRow {
   repo: string;
@@ -152,6 +172,8 @@ export interface RunRow {
   finished_at: number | null;
   /** For a plan run, the SHA-256 of the plan file it saved, recorded when its plan was frozen. */
   plan_sha256: string | null;
+  /** The runner protocol of the runner that claimed the run; null for runs claimed before it was recorded. */
+  protocol: number | null;
   [k: string]: SqlStorageValue;
 }
 
@@ -172,6 +194,8 @@ export interface ClaimedRun {
     /** For an apply, the SHA-256 of the plan file to apply; the runner checks the file it downloads against it. */
     plan_sha256?: string | null;
   };
+  /** How often the runner must send a heartbeat, in seconds. */
+  heartbeat_seconds: number;
 }
 
 export interface RunReport {
@@ -245,6 +269,8 @@ export function runView(r: RunRow): RunView & Record<string, unknown> {
 export class Orchestrator {
   private queue: Promise<unknown> = Promise.resolve();
   private app: { app: GitHubApp; key: CryptoKey; exp: number } | null = null;
+  /** When the alarm this object last set goes off; null when unknown. */
+  private armed: number | null = null;
   private tokens = new Map<number, { token: string; exp: number }>();
 
   constructor(
@@ -578,7 +604,7 @@ export class Orchestrator {
     const unfrozen = todo.filter((v) => !this.frozenPlan(pull, v.plan!.tx_id)).map((v) => v.name);
     if (unfrozen.length) return refuse(`these projects were planned before plans were frozen for their apply; plan them again: ${unfrozen.join(", ")}.`);
     // An apply runs once per plan: one that may have changed resources must be committed or discarded first.
-    const held = new Set((await this.refreshHeld(pull)).map((h) => h.tx_id));
+    const held = new Set((await this.refreshHeld(pull)).held.map((h) => h.tx_id));
     const again = todo.filter((v) => held.has(v.plan!.tx_id!)).map((v) => v.name);
     if (again.length) return refuse(`an apply of these projects already started and is waiting to be committed or discarded: ${again.join(", ")}.`);
     const teams = this.central().apply_teams;
@@ -698,13 +724,13 @@ export class Orchestrator {
   private putRun(r: RunRow): void {
     this.sql.exec(
       `INSERT INTO runs (id, repo, number, project, project_json, command, executor, status, sha, tx_id, token_hash, deadline, gh_run_id, agent, idle_at, log_url,
-         summary, output, error, actor, created_at, started_at, finished_at, plan_sha256)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         summary, output, error, actor, created_at, started_at, finished_at, plan_sha256, protocol)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET status = excluded.status, tx_id = excluded.tx_id, token_hash = excluded.token_hash, deadline = excluded.deadline,
          gh_run_id = excluded.gh_run_id, agent = excluded.agent, idle_at = excluded.idle_at, log_url = excluded.log_url, summary = excluded.summary, output = excluded.output, error = excluded.error,
-         started_at = excluded.started_at, finished_at = excluded.finished_at, plan_sha256 = excluded.plan_sha256`,
+         started_at = excluded.started_at, finished_at = excluded.finished_at, plan_sha256 = excluded.plan_sha256, protocol = excluded.protocol`,
       r.id, r.repo, r.number, r.project, r.project_json, r.command, r.executor, r.status, r.sha, r.tx_id, r.token_hash, r.deadline, r.gh_run_id,
-      r.agent, r.idle_at ?? null, r.log_url, r.summary, r.output, r.error, r.actor, r.created_at, r.started_at, r.finished_at, r.plan_sha256 ?? null,
+      r.agent, r.idle_at ?? null, r.log_url, r.summary, r.output, r.error, r.actor, r.created_at, r.started_at, r.finished_at, r.plan_sha256 ?? null, r.protocol ?? null,
     );
   }
 
@@ -755,6 +781,7 @@ export class Orchestrator {
       started_at: null,
       finished_at: null,
       plan_sha256: null,
+      protocol: null,
     };
   }
 
@@ -908,13 +935,13 @@ export class Orchestrator {
    * What the state object says about a transaction: whether it is open and
    * whether an apply may have changed it. null when it cannot say.
    */
-  private async txStatus(ref: StateRef, txId: string): Promise<{ status: string; applied: string | null } | "gone" | null> {
+  private async txStatus(ref: StateRef, txId: string): Promise<TxStatus | "gone" | null> {
     try {
       const res = await this.stateCall(ref, "GET", `transactions/${encodeURIComponent(txId)}`);
       if (res.status === 404) return "gone";
       if (!res.ok) return null;
-      const t = (await res.json()) as { status: string; applied?: string | null };
-      return { status: t.status, applied: t.applied ?? null };
+      const t = (await res.json()) as { status: string; applied?: string | null; revision?: number | null; intent?: string[] | null };
+      return { status: t.status, applied: t.applied ?? null, revision: t.revision ?? null, intent: t.intent ?? null };
     } catch (e) {
       console.error("reading transaction", txId, e);
       return null;
@@ -923,37 +950,142 @@ export class Orchestrator {
 
   /**
    * Keeps held transactions that are open with what an apply left in them,
-   * and those the state object cannot tell about; drops the others.
+   * those an apply run that stopped reporting may still start to apply, and
+   * those the state object cannot tell about; drops the others. unknown is
+   * set when something could not be found out, so it is asked again later.
    */
-  private async refreshHeld(pull: PullRow): Promise<HeldTx[]> {
+  private async refreshHeld(pull: PullRow): Promise<{ held: HeldTx[]; unknown: boolean }> {
     const held = this.heldOf(pull);
-    if (!held.length) return held;
+    if (!held.length) return { held, unknown: false };
     const keep: HeldTx[] = [];
+    let unknown = false;
     for (const h of held) {
       const t = await this.txStatus({ tenant: this.tenant(), state: h.state, workspace: h.workspace }, h.tx_id);
-      if (t === null || (t !== "gone" && t.status === "open" && t.applied !== null)) keep.push(h);
+      if (t === null) {
+        unknown = true;
+        keep.push(h);
+        continue;
+      }
+      if (t === "gone" || t.status !== "open") continue;
+      if (t.applied !== null) {
+        keep.push(h);
+        continue;
+      }
+      // No apply started yet. A run that stopped reporting may still start one until it is fenced off.
+      let settled = true;
+      for (const r of this.lateRuns(h.tx_id)) {
+        const f = await this.fenceRun(r);
+        if (f === null) unknown = true;
+        if (f !== "fenced") settled = false;
+      }
+      if (!settled) keep.push(h);
     }
     if (keep.length !== held.length) {
       pull.held = JSON.stringify(keep);
       this.savePull(pull);
     }
-    return keep;
+    return { held: keep, unknown };
   }
 
-  /** Updates each pull request that lists a transaction as held, after someone committed or discarded it. */
+  /**
+   * Apply runs of transaction txId whose token still works though they no
+   * longer report: those that stopped reporting recently, and those that
+   * were running when the server started fencing applies.
+   */
+  private lateRuns(txId: string): RunRow[] {
+    return this.sql
+      .exec<RunRow>(
+        `SELECT * FROM runs WHERE tx_id = ? AND command = 'apply' AND token_hash IS NOT NULL AND started_at IS NOT NULL
+           AND ((status = 'failed' AND finished_at > ?) OR (status = 'running' AND protocol IS NULL))`,
+        txId, Date.now() - LATE_APPLY,
+      )
+      .toArray();
+  }
+
+  /**
+   * Settles whether apply run r, which no longer reports, started its
+   * apply. If it did not, the state object no longer lets it start one,
+   * and its token is revoked. Returns "started" when the run started the
+   * apply, or ran before runners asked first, so its token keeps working
+   * for a while; "fenced" when it did not; null when the state object
+   * cannot say.
+   */
+  private async fenceRun(r: RunRow): Promise<"started" | "fenced" | null> {
+    if (r.protocol === null || !r.tx_id) return "started";
+    const p = JSON.parse(r.project_json) as Project;
+    try {
+      const res = await this.stateCall(this.stateRef(p), "POST", `transactions/${encodeURIComponent(r.tx_id)}/fence`, { principal: `run:${r.id}` });
+      if (res.status !== 404) {
+        if (!res.ok) return null;
+        if (((await res.json()) as { started_by_run: boolean }).started_by_run) return "started";
+      }
+    } catch (e) {
+      console.error("fencing run", r.id, e);
+      return null;
+    }
+    this.sql.exec("UPDATE runs SET token_hash = NULL WHERE id = ?", r.id);
+    r.token_hash = null;
+    return "fenced";
+  }
+
+  /** Takes a transaction off the pull request's list of held transactions. */
+  private unhold(pull: PullRow, txId: string, state: string, workspace: string): void {
+    const held = this.heldOf(pull);
+    const rest = held.filter((h) => !(h.tx_id === txId && h.state === state && h.workspace === workspace));
+    if (rest.length === held.length) return;
+    pull.held = JSON.stringify(rest);
+    this.savePull(pull);
+  }
+
+  /**
+   * Marks the pull request's comment and statuses as out of date, with the
+   * change that made them so: if the object stops before they are
+   * published, the alarm publishes them.
+   */
+  private due(pull: PullRow): void {
+    const now = Date.now();
+    this.sql.exec("UPDATE pulls SET publish_at = MIN(COALESCE(publish_at, ?), ?) WHERE repo = ? AND number = ?", now, now, pull.repo, pull.number);
+    this.armAlarm();
+  }
+
+  /**
+   * Lists the applies that were running when the server started fencing
+   * applies. Their runners apply without asking the server first and are
+   * never fenced, so their transactions stay listed until the state object
+   * says how they ended.
+   */
+  adoptLegacyRuns(): void {
+    for (const r of this.sql.exec<RunRow>("SELECT * FROM runs WHERE status = 'running' AND command = 'apply' AND tx_id IS NOT NULL").toArray()) {
+      const pull = this.pull(r.repo, r.number);
+      if (!pull) continue;
+      this.hold(pull, r, r.tx_id!, `apply run ${r.id} was running when the server was upgraded; check that it finished`);
+      this.due(pull);
+    }
+  }
+
+  /** Takes a transaction that someone committed or discarded off the pull requests that list it, and updates them. */
   async txResolved(state: string, workspace: string, txId: string): Promise<void> {
     await this.serialize(async () => {
       const pulls = this.sql.exec<PullRow>("SELECT * FROM pulls WHERE held != '[]'").toArray();
       for (const pull of pulls) {
-        if (this.heldOf(pull).some((h) => h.tx_id === txId && h.state === state && h.workspace === workspace)) await this.publish(pull);
+        const before = pull.held;
+        this.unhold(pull, txId, state, workspace);
+        if (pull.held === before) continue;
+        this.due(pull);
+        await this.publish(pull);
       }
     });
   }
 
   // ---- runner API ---------------------------------------------------------------
 
-  /** Claims a dispatched run for a GitHub Actions job, after its OIDC token was verified. */
-  async claim(id: string, claims: ActionsClaims, logUrl: string | null): Promise<ClaimedRun> {
+  /**
+   * Claims a dispatched run for a GitHub Actions job, after its OIDC token
+   * was verified. protocol is the version of the runner protocol the job's
+   * runner speaks; an older runner fails the run, since the workflow file
+   * must be brought up to date first.
+   */
+  async claim(id: string, claims: ActionsClaims, logUrl: string | null, protocol: unknown): Promise<ClaimedRun> {
     return this.serialize(async () => {
       const r = this.claimable(id, "actions");
       const pull = this.pull(r.repo, r.number)!;
@@ -966,12 +1098,21 @@ export class Orchestrator {
       if (ref.slice(0, -at.length).toLowerCase() !== pull.repo.toLowerCase() || !ref.endsWith(at)) {
         throw new HttpError(403, `runs must be claimed from .github/workflows/${workflow} on ${branch}`);
       }
-      return this.start(r, pull, { gh_run_id: String(claims.run_id), log_url: logUrl });
+      if (!compatible(protocol)) {
+        const why = `the workflow runs a tofugraph runner older than this server; update .github/workflows/${workflow} with tofugraph github workflow, then run the command again`;
+        await this.fail(r, why);
+        throw new HttpError(426, why);
+      }
+      return this.start(r, pull, { gh_run_id: String(claims.run_id), log_url: logUrl, protocol: Number(protocol) });
     });
   }
 
-  /** Claims a dispatched run for a self-hosted agent whose key covers the run's repository. */
-  async claimForAgent(id: string, agent: AgentInfo): Promise<ClaimedRun> {
+  /**
+   * Claims a dispatched run for a self-hosted agent whose key covers the
+   * run's repository. An agent older than the server is refused; the run
+   * stays queued for another agent.
+   */
+  async claimForAgent(id: string, agent: AgentInfo, protocol: unknown): Promise<ClaimedRun> {
     return this.serialize(async () => {
       const r = this.claimable(id, "agent");
       if (!agentServes(agent, r.repo)) throw new HttpError(403, `agent key ${agent.name} does not cover ${r.repo}`);
@@ -979,6 +1120,7 @@ export class Orchestrator {
         await this.fail(r, "agents are not allowed in this tenant");
         throw new HttpError(403, "agents are not allowed in this tenant");
       }
+      if (!compatible(protocol)) throw new HttpError(426, "this tofugraph agent is older than the server; upgrade it");
       const pull = this.pull(r.repo, r.number)!;
       // A token that can only read this one repository, for downloading the run's commit.
       const { app, key } = await this.gitHubApp();
@@ -989,7 +1131,7 @@ export class Orchestrator {
         { repository_ids: [pull.repo_id], permissions: { contents: "read" } },
       );
       this.seen(agent, true);
-      const claimed = await this.start(r, pull, { agent: agent.id });
+      const claimed = await this.start(r, pull, { agent: agent.id, protocol: Number(protocol) });
       claimed.checkout = { tarball_url: `${urls.api}/repos/${r.repo}/tarball/${r.sha}`, token: t.token };
       return claimed;
     });
@@ -1017,7 +1159,7 @@ export class Orchestrator {
    * Starts a claimed run. A plan gets a new transaction that only its run
    * token can use. An apply is told the SHA-256 of the plan it must apply.
    */
-  private async start(r: RunRow, pull: PullRow, by: Partial<Pick<RunRow, "gh_run_id" | "log_url" | "agent">>): Promise<ClaimedRun> {
+  private async start(r: RunRow, pull: PullRow, by: Partial<Pick<RunRow, "gh_run_id" | "log_url" | "agent" | "protocol">>): Promise<ClaimedRun> {
     const p = JSON.parse(r.project_json) as Project;
     let planSha: string | null = null;
     if (r.command === "plan") {
@@ -1057,6 +1199,7 @@ export class Orchestrator {
         project: p,
         ...(r.command === "apply" ? { plan_sha256: planSha } : {}),
       },
+      heartbeat_seconds: heartbeatEvery(this.heartbeatTimeout()) / 1000,
     };
   }
 
@@ -1202,6 +1345,11 @@ export class Orchestrator {
         return { status: r.status };
       }
       const ref = this.stateRef(JSON.parse(r.project_json) as Project);
+      if (r.command === "plan" && rep.ok && !rep.summary?.instances && r.tx_id) {
+        // A plan with no changes leaves nothing to apply: its transaction must reserve nothing, and it is closed.
+        const why = await this.closeEmptyPlan(ref, r.tx_id);
+        if (why) rep = { ...rep, ok: false, error: `the run reported a plan with no changes, but ${why}` };
+      }
       if (r.command === "plan" && rep.ok && rep.summary?.instances && r.tx_id) {
         // Freeze the plan the run saved and the changes it reserved, so that what is approved is what is applied.
         const res = await this.stateCall(ref, "POST", `transactions/${encodeURIComponent(r.tx_id)}/freeze`, {
@@ -1214,15 +1362,28 @@ export class Orchestrator {
       }
       // An apply that may have changed resources is listed on the pull request before anything can fail below;
       // publish drops it again once the state object says it was committed, discarded or never applied.
-      let check: Awaited<ReturnType<Orchestrator["txStatus"]>> = "gone";
       if (r.command === "apply" && r.tx_id) {
         const why = rep.ok ? `apply run ${r.id} reported success, but its commit could not be confirmed` : `apply run ${r.id} failed: ${String(rep.error ?? "").slice(0, 300)}`;
         this.hold(pull, r, r.tx_id, why);
-        check = await this.txStatus(ref, r.tx_id);
-        // A successful apply commits its transaction; one that is still open did not finish.
-        if (rep.ok && check !== null && check !== "gone" && check.status === "open") {
-          rep = { ...rep, ok: false, error: `the run reported success, but transaction ${r.tx_id} is still open` };
-          this.hold(pull, r, r.tx_id, `apply run ${r.id} reported success, but transaction ${r.tx_id} is still open`);
+        this.due(pull);
+        if (rep.ok) {
+          // Success needs the state object to say so: the transaction was committed as a new revision.
+          const t = await this.txStatus(ref, r.tx_id);
+          if (t !== null && t !== "gone" && t.status === "committed" && t.revision !== null) this.unhold(pull, r.tx_id, ref.state, ref.workspace);
+          else {
+            const what =
+              t === null
+                ? `whether transaction ${r.tx_id} was committed could not be checked`
+                : t === "gone"
+                  ? `transaction ${r.tx_id} does not exist`
+                  : t.status === "open"
+                    ? `transaction ${r.tx_id} is still open`
+                    : t.status === "aborted"
+                      ? `transaction ${r.tx_id} was discarded`
+                      : `transaction ${r.tx_id} was committed without state`;
+            rep = { ...rep, ok: false, error: `the run reported success, but ${what}` };
+            this.hold(pull, r, r.tx_id, `apply run ${r.id} reported success, but ${what}`);
+          }
         }
       }
       r.status = rep.ok ? "succeeded" : "failed";
@@ -1239,6 +1400,26 @@ export class Orchestrator {
       await this.publish(pull);
       return { status: r.status };
     });
+  }
+
+  /**
+   * Closes the transaction of a plan that reported no changes. Returns why
+   * it cannot: the transaction reserves changes, or the state object
+   * cannot say. null when it was closed or was already.
+   */
+  private async closeEmptyPlan(ref: StateRef, txId: string): Promise<string | null> {
+    const t = await this.txStatus(ref, txId);
+    if (t === null) return `its transaction ${txId} could not be checked`;
+    if (t === "gone" || t.status === "aborted") return null;
+    if (t.intent?.length) return `its transaction ${txId} reserves ${t.intent.length} changes`;
+    if (t.status !== "open") return `its transaction ${txId} is ${t.status}`;
+    try {
+      const res = await this.stateCall(ref, "POST", `transactions/${encodeURIComponent(txId)}/abort`, { reason: "the plan has no changes" });
+      if (res.ok || res.status === 404) return null;
+      return `its transaction ${txId} could not be closed: ${((await res.json().catch(() => ({}))) as { error?: string }).error ?? `status ${res.status}`}`;
+    } catch (e) {
+      return `its transaction ${txId} could not be closed: ${(e as Error).message}`;
+    }
   }
 
   /** Starts plan runs that waited for an apply to finish. */
@@ -1258,7 +1439,7 @@ export class Orchestrator {
     if (w.path !== workflow && !w.path?.startsWith(workflow + "@")) return;
     // An apply that timed out keeps its token in case its job still runs; once the job ended, it cannot report any more.
     this.sql.exec("UPDATE runs SET token_hash = NULL WHERE gh_run_id = ? AND repo = ? AND executor = 'actions' AND status = 'failed'", String(w.id), repo.full_name);
-    if (w.conclusion === "success") return;
+    // A job that ended, even successfully, without its run reporting will not report: its run fails now.
     const title = w.display_title ?? "";
     const m = /^tofugraph ([^/\s]+)\/([A-Za-z0-9_-]+)$/.exec(title);
     const byTitle = m && m[1] === this.tenant() ? this.getRun(m[2]!) : null;
@@ -1275,7 +1456,7 @@ export class Orchestrator {
         const branch = this.pull(r.repo, r.number)?.default_branch ?? repo.default_branch;
         if (w.event !== "workflow_dispatch" || w.head_repository?.full_name !== repo.full_name || w.head_branch !== branch) continue;
       }
-      await this.fail(r, `the workflow run ended (${w.conclusion}) before the run reported back`, w.html_url, true);
+      await this.fail(r, `the workflow run ended (${w.conclusion ?? "unknown"}) before the run reported back`, w.html_url, true);
     }
   }
 
@@ -1295,42 +1476,60 @@ export class Orchestrator {
     r.deadline = null;
     if (logUrl) r.log_url ??= logUrl;
     const p = JSON.parse(r.project_json) as Project;
-    const abort = `tofugraph tx abort ${r.tx_id} --state ${this.tenant()}/${p.state}/${p.workspace}`;
-    if (r.command === "apply" && r.tx_id && r.started_at === null) {
-      const open = this.pull(r.repo, r.number);
-      r.error +=
-        open && !this.frozenPlan(open, r.tx_id)
-          ? `. The apply never started; the plan in transaction ${r.tx_id} cannot be applied, so drop it with ${abort}`
-          : open?.state === "open"
-            ? `. The apply never started, so the plan in transaction ${r.tx_id} is kept: comment tofugraph apply to try again, or drop it with ${abort}`
-            : `. The apply never started, so the plan in transaction ${r.tx_id} is still open: drop it with ${abort}`;
-    } else if (r.command === "apply" && r.tx_id) {
+    if (r.command === "apply" && r.tx_id && r.started_at === null) r.error += this.neverStarted(r, p);
+    else if (r.command === "apply" && r.tx_id) {
       r.error += `. The apply may have changed resources, so transaction ${r.tx_id} on ${p.state}/${p.workspace} is kept open: check the job, then run tofugraph tx commit ${r.tx_id} or tofugraph tx abort ${r.tx_id} with --state ${this.tenant()}/${p.state}/${p.workspace}`;
     }
     const pull = this.pull(r.repo, r.number)!;
+    // Held first, with the change, so that it is listed whatever happens below.
     if (applying && r.tx_id) this.hold(pull, r, r.tx_id, `apply run ${r.id} stopped reporting: ${why}`);
     this.putRun(r);
+    this.due(pull);
+    if (applying && r.tx_id && !ended && (await this.fenceRun(r)) === "fenced") {
+      // The run never started its apply, and now it cannot: nothing changed, and the plan can be applied again.
+      r.error = why + this.neverStarted(r, p);
+      this.putRun(r);
+      this.unhold(pull, r.tx_id, p.state, p.workspace);
+    }
     if (r.command === "plan" && r.tx_id) await this.abortTx(pull, r, r.tx_id, why);
     if (r.command === "apply" && !this.activeRuns(pull, "apply").length) await this.pump(pull);
     await this.publish(pull);
   }
 
+  /** What happens to the plan of an apply run that failed before its apply started. */
+  private neverStarted(r: RunRow, p: Project): string {
+    const abort = `tofugraph tx abort ${r.tx_id} --state ${this.tenant()}/${p.state}/${p.workspace}`;
+    const open = this.pull(r.repo, r.number);
+    return open && !this.frozenPlan(open, r.tx_id)
+      ? `. The apply never started; the plan in transaction ${r.tx_id} cannot be applied, so drop it with ${abort}`
+      : open?.state === "open"
+        ? `. The apply never started, so the plan in transaction ${r.tx_id} is kept: comment tofugraph apply to try again, or drop it with ${abort}`
+        : `. The apply never started, so the plan in transaction ${r.tx_id} is still open: drop it with ${abort}`;
+  }
+
   // ---- timeouts -----------------------------------------------------------------
 
+  /**
+   * Sets the alarm for the earliest deadline. Everything the alarm handles
+   * has its time in a table, so the alarm can always be set to the earliest
+   * of them. It is set right away, not after an await, so that it is
+   * stored together with the change that made it due.
+   */
   private armAlarm(): void {
     const next = this.sql.exec<{ t: number | null }>(
       "SELECT MIN(t) AS t FROM (SELECT MIN(deadline) AS t FROM runs WHERE deadline IS NOT NULL UNION ALL SELECT MIN(publish_at) AS t FROM pulls WHERE publish_at IS NOT NULL)",
     ).one().t;
     if (next === null) return;
-    this.ctx.waitUntil(
-      (async () => {
-        const cur = await this.ctx.storage.getAlarm();
-        if (cur === null || cur > next) await this.ctx.storage.setAlarm(Math.max(next, Date.now() + 1000));
-      })(),
-    );
+    const now = Date.now();
+    const at = Math.max(next, now + 1000);
+    // An earlier alarm that this object set is still to come; it sets the next one when it runs.
+    if (this.armed !== null && this.armed > now && this.armed <= at) return;
+    this.armed = at;
+    this.ctx.storage.setAlarm(at).catch((e: unknown) => console.error("setting the alarm", e));
   }
 
   async alarm(): Promise<void> {
+    this.armed = null;
     await this.serialize(async () => {
       const now = Date.now();
       const due = this.sql.exec<RunRow>("SELECT * FROM runs WHERE deadline IS NOT NULL AND deadline <= ?", now).toArray();
@@ -1387,7 +1586,13 @@ export class Orchestrator {
    */
   private async publish(pull: PullRow): Promise<void> {
     try {
-      await this.publishNow(pull);
+      if (await this.publishNow(pull)) {
+        // What a held transaction holds could not be found out: look again later, as long as it takes.
+        const tries = Math.min(6, this.sql.exec<{ n: number }>("SELECT publish_tries AS n FROM pulls WHERE repo = ? AND number = ?", pull.repo, pull.number).one().n + 1);
+        this.sql.exec("UPDATE pulls SET publish_at = ?, publish_tries = ? WHERE repo = ? AND number = ?", Date.now() + MIN * 2 ** (tries - 1), tries, pull.repo, pull.number);
+        this.armAlarm();
+        return;
+      }
       this.sql.exec("UPDATE pulls SET publish_at = NULL, publish_tries = 0 WHERE repo = ? AND number = ?", pull.repo, pull.number);
     } catch (e) {
       console.error("updating pull request", pull.repo, pull.number, e);
@@ -1399,31 +1604,31 @@ export class Orchestrator {
     }
   }
 
-  private async publishNow(pull: PullRow): Promise<void> {
+  /**
+   * Publishes the comment, then the statuses, which are published even when
+   * the comment cannot be. Returns whether what a held transaction holds
+   * could not be found out.
+   */
+  private async publishNow(pull: PullRow): Promise<boolean> {
     const cfg = this.config(pull);
-    if (!cfg && !pull.config_error && !pull.note && !(JSON.parse(pull.held ?? "[]") as HeldTx[]).length) return;
-    const held = await this.refreshHeld(pull);
+    const { held, unknown } = await this.refreshHeld(pull);
+    const sent = JSON.parse(pull.statuses) as Record<string, string>;
+    // A comment or statuses already posted are kept up to date, for example once the last held transaction is resolved.
+    const posted = Object.keys(sent).some((k) => k.startsWith(pull.head_sha + ":"));
+    const comment = !!(cfg || pull.config_error || pull.note || held.length || pull.comment_id);
+    const withStatuses = !!(cfg || pull.config_error || held.length || posted);
+    if (!comment && !withStatuses) return unknown;
     const input: CommentInput = { sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects: this.views(pull), note: pull.note, configError: pull.config_error, held };
-    const body = renderComment(input);
     const gh = await this.gh(pull.installation_id);
-    const hash = await sha256Hex(body);
-    if (hash !== pull.comment_hash) {
-      if (pull.comment_id) {
-        try {
-          await gh.request("PATCH", `/repos/${pull.repo}/issues/comments/${pull.comment_id}`, { body });
-        } catch (e) {
-          if (!(e instanceof GitHubError && e.status === 404)) throw e;
-          pull.comment_id = null;
-        }
+    let failed: unknown = null;
+    if (comment) {
+      try {
+        await this.postComment(gh, pull, renderComment(input));
+      } catch (e) {
+        failed = e;
       }
-      if (!pull.comment_id) {
-        const c = await gh.json<{ id: number }>("POST", `/repos/${pull.repo}/issues/${pull.number}/comments`, { body });
-        pull.comment_id = c.id;
-      }
-      pull.comment_hash = hash;
     }
-    if (cfg || pull.config_error || held.length) {
-      const sent = JSON.parse(pull.statuses) as Record<string, string>;
+    if (withStatuses) {
       for (const [context, st] of Object.entries(statuses(input))) {
         const key = `${pull.head_sha}:${context}`;
         const val = `${st.state}:${st.description}`;
@@ -1436,6 +1641,27 @@ export class Orchestrator {
       pull.statuses = JSON.stringify(sent);
     }
     this.savePull(pull);
+    if (failed) throw failed;
+    return unknown;
+  }
+
+  /** Creates or updates the pull request's comment. */
+  private async postComment(gh: GitHub, pull: PullRow, body: string): Promise<void> {
+    const hash = await sha256Hex(body);
+    if (hash === pull.comment_hash) return;
+    if (pull.comment_id) {
+      try {
+        await gh.request("PATCH", `/repos/${pull.repo}/issues/comments/${pull.comment_id}`, { body });
+      } catch (e) {
+        if (!(e instanceof GitHubError && e.status === 404)) throw e;
+        pull.comment_id = null;
+      }
+    }
+    if (!pull.comment_id) {
+      const c = await gh.json<{ id: number }>("POST", `/repos/${pull.repo}/issues/${pull.number}/comments`, { body });
+      pull.comment_id = c.id;
+    }
+    pull.comment_hash = hash;
   }
 
   // ---- listing ----------------------------------------------------------------------

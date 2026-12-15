@@ -283,10 +283,12 @@ describe("a transaction that an apply may have changed", () => {
     const again = await call("POST", T(id, "/applying"), keys.applier!, {});
     expect(again.status).toBe(409);
     expect(again.json.applied).toBe("apply");
-    // An apply that wrote no state is not committed: what it changed would be lost.
+    // An apply that wrote no state is not committed: what it changed would be lost. A lock on the state does not hide that.
+    expect((await call("LOCK", "/acme/s/lock", keys.applier!, { ID: "held" })).status).toBe(200);
     const c = await call("POST", T(id, "/commit"), keys.applier!, {});
-    expect(c.status).toBe(409);
+    expect(c.status, c.text).toBe(409);
     expect(c.json.applied).toBe("apply");
+    expect((await call("UNLOCK", "/acme/s/lock", keys.applier!, { ID: "held" })).status).toBe(200);
     const t = (await call("GET", T(id), keys.viewer!)).json;
     expect(t).toMatchObject({ status: "open", applied: "apply", intent: ["terraform_data.b"] });
     // Once someone made sure it changed nothing, an applier discards it; there is no state to read.
@@ -320,6 +322,20 @@ describe("a transaction that an apply may have changed", () => {
     expect(second.status, second.text).toBe(200);
     expect(second.json).toMatchObject({ status: "committed", revision: first.json.revision });
     expect((await call("GET", T(id, "/state"), keys.applier!)).text).toContain('"b6"');
+  });
+
+  it("refuses to start an apply once the state was replaced by one with another lineage", async () => {
+    const id = await open(["terraform_data.z"]);
+    const head = (await call("GET", S(), keys.viewer!)).json;
+    const replaced = await call("POST", "/acme/s", keys.applier!, { ...stateFile(head.serial + 1, { a: "a4", b: "b6" }), lineage: "L-other" });
+    expect(replaced.status, replaced.text).toBe(200);
+    const start = await call("POST", T(id, "/applying"), keys.applier!, {});
+    expect(start.status, start.text).toBe(409);
+    expect(start.json.error).toContain("the state was replaced after transaction");
+    expect((await call("GET", T(id), keys.viewer!)).json.apply_started_at).toBeNull();
+    expect((await call("POST", T(id, "/abort"), keys.planner!, {})).status).toBe(200);
+    // Back to the lineage the other tests use.
+    expect((await call("POST", "/acme/s", keys.applier!, stateFile(head.serial + 2, { a: "a4", b: "b6" }))).status).toBe(200);
   });
 
   it("refuses a transaction that began before its state was deleted and written again", async () => {
@@ -377,6 +393,7 @@ describe("expiry", () => {
     // It can still be committed.
     const c = await call("POST", T(applied, "/commit"), keys.applier!, {});
     expect(c.status, c.text).toBe(200);
+    expect(c.json.attention).toBeNull();
     expect((await call("GET", S(), keys.viewer!)).json.revision).toBe(2);
   });
 });
