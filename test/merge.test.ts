@@ -23,13 +23,14 @@ beforeAll(async () => {
 afterAll(() => h.stop());
 
 /** Opens pull request n at a commit that sets a, waits for its plan, then merges it. */
-async function planAndMerge(n: number, a: string, mergedBy: string, reviews: { user: string; state: string }[] = []) {
+async function planAndMerge(n: number, a: string, mergedBy: string, reviews: { user: string; state: string }[] = [], beforeMerge?: () => Promise<void>) {
   const sha = `m${n}`;
   h.commit(sha, a, "b1", ON_MERGE);
   gh.pulls.set(n, { number: n, sha, ref: `pr${n}`, files: ["infra/app/main.tf"], mergeable: true, reviews });
   await gh.webhook(h.url, "pull_request", gh.pullEvent("opened", n));
   const [plan] = await h.finished(n, "plan");
   expect(plan!.status, plan!.error ?? "").toBe("succeeded");
+  await beforeMerge?.();
   Object.assign(gh.pulls.get(n)!, { state: "closed", merged: true, mergedBy });
   await gh.webhook(h.url, "pull_request", gh.pullEvent("closed", n));
 }
@@ -82,22 +83,99 @@ describe.skipIf(!BIN)("applying on merge", () => {
     expect(await h.runsOf(5)).toEqual([]);
     expect((await h.api("PUT", "/api/v1/tenants/acme/orchestration", h.adminKey, { apply: "on_merge", apply_modes: ["before_merge"] })).status).toBe(400);
   });
+
+  it("does not take the default branch after the merge for the pull request's own settings", async () => {
+    expect((await h.api("PUT", "/api/v1/tenants/acme/orchestration", h.adminKey, { require: ["approved"], apply_teams: ["acme/deployers"] })).status).toBe(200);
+    gh.configs.delete("main");
+    h.commit("m7", "a7", "b1", ON_MERGE);
+    gh.pulls.set(7, { number: 7, sha: "m7", ref: "pr7", files: ["infra/app/main.tf"], mergeable: true, reviews: [{ user: "carol", state: "APPROVED" }] });
+    const open = gh.pullEvent("opened", 7);
+    await gh.webhook(h.url, "pull_request", open);
+    const [plan] = await h.finished(7, "plan");
+    expect(plan!.status, plan!.error ?? "").toBe("succeeded");
+    // It is merged, which brings its apply: on_merge to the default branch; an event from before the merge arrives late.
+    Object.assign(gh.pulls.get(7)!, { state: "closed", merged: true, mergedBy: "dave" });
+    gh.configs.set("main", ON_MERGE);
+    await gh.webhook(h.url, "pull_request", { ...open, action: "synchronize" });
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("closed", 7));
+    await released(7);
+    expect((await h.runsOf(7)).filter((r) => r.command === "apply")).toEqual([]);
+    expect(await h.state()).toMatchObject({ "terraform_data.a": "a4" });
+    gh.configs.delete("main");
+  });
+
+  it("checks the tenant's settings as they are when it applies", async () => {
+    // The tenant stops allowing on_merge after the plan.
+    gh.configs.set("main", ON_MERGE);
+    await planAndMerge(8, "a8", "dave", [{ user: "carol", state: "APPROVED" }], async () => {
+      const narrowed = await h.api("PUT", "/api/v1/tenants/acme/orchestration", h.adminKey, { require: ["approved"], apply_teams: ["acme/deployers"], apply_modes: ["before_merge"] });
+      expect(narrowed.status).toBe(200);
+    });
+    await until("note on #8", async () => gh.comment(8).includes("Nothing was applied on merge: the tenant no longer allows the apply mode on_merge; allowed: before_merge."));
+    await released(8);
+    expect((await h.runsOf(8)).filter((r) => r.command === "apply")).toEqual([]);
+    gh.configs.delete("main");
+
+    // The tenant adds a requirement after the plan.
+    expect((await h.api("PUT", "/api/v1/tenants/acme/orchestration", h.adminKey, { require: ["approved"] })).status).toBe(200);
+    h.commit("m9", "a9", "b1");
+    gh.pulls.set(9, { number: 9, sha: "m9", ref: "pr9", files: ["infra/app/main.tf"], mergeable: false, reviews: [{ user: "carol", state: "APPROVED" }] });
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("opened", 9));
+    const [plan] = await h.finished(9, "plan");
+    expect(plan!.status, plan!.error ?? "").toBe("succeeded");
+    expect((await h.api("PUT", "/api/v1/tenants/acme/orchestration", h.adminKey, { require: ["approved", "mergeable"] })).status).toBe(200);
+    await gh.webhook(h.url, "issue_comment", gh.commentEvent(9, "carol", "tofugraph apply"));
+    await until("apply refused on #9", async () => gh.comment(9).includes("`tofugraph apply` refused: The pull request has merge conflicts."));
+    expect((await h.runsOf(9)).filter((r) => r.command === "apply")).toEqual([]);
+    gh.pulls.get(9)!.state = "closed";
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("closed", 9));
+    await released(9);
+  });
+
+  it("runs nothing while the default branch's .tofugraph.yml is invalid", async () => {
+    gh.configs.set("main", TOFUGRAPH_YML + "bogus: 1\n");
+    h.commit("m10", "a10", "b1");
+    gh.pulls.set(10, { number: 10, sha: "m10", ref: "pr10", files: ["infra/app/main.tf"], mergeable: true, reviews: [] });
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("opened", 10));
+    await until("config error on #10", async () => gh.comment(10).includes("the default branch's .tofugraph.yml is invalid, so nothing runs until it is fixed"));
+    expect(await h.runsOf(10)).toEqual([]);
+    gh.configs.delete("main");
+    gh.pulls.get(10)!.state = "closed";
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("closed", 10));
+  });
 });
 
 describe.skipIf(!BIN)("states of more than one repository", () => {
-  it("needs repo_states once another repository has pull requests", async () => {
+  it("needs repo_states once another repository has pull requests, also for a pull request planned before", async () => {
     await h.api("PUT", "/api/v1/tenants/acme/orchestration", h.adminKey, {});
     gh.configs.delete("main");
-    // Another repository of the installation opens a pull request.
-    const other = { full_name: "acme/other", id: 101, default_branch: "main" };
-    gh.pulls.set(50, { number: 50, sha: "o1", ref: "o", files: ["main.tf"], mergeable: true, reviews: [] });
-    expect((await gh.webhook(h.url, "pull_request", gh.pullEvent("opened", 50), other)).status).toBe(202);
-
-    // acme/infra may no longer name a state without an entry of its own.
+    // While acme/infra is the only repository, its pull request plans.
     h.commit("m6", "a6", "b1");
     gh.pulls.set(6, { number: 6, sha: "m6", ref: "pr6", files: ["infra/app/main.tf"], mergeable: true, reviews: [] });
     await gh.webhook(h.url, "pull_request", gh.pullEvent("opened", 6));
-    await until("config error on #6", async () => gh.comment(6).includes("this tenant has pull requests from more than one repository, so its repo_states setting must name the states acme/infra may use"));
+    const [first] = await h.finished(6, "plan");
+    expect(first!.status, first!.error ?? "").toBe("succeeded");
+
+    // Another repository of the installation opens a pull request on the same state: it is refused.
+    gh.repos.set("acme/other", { full_name: "acme/other", id: 101, default_branch: "main" });
+    h.commit("o1", "x", "b1");
+    gh.pulls.set(50, { number: 50, sha: "o1", ref: "o", files: ["infra/app/main.tf"], mergeable: true, reviews: [], repo: "acme/other" });
+    expect((await gh.webhook(h.url, "pull_request", gh.pullEvent("opened", 50))).status).toBe(202);
+    await until("config error on #50", async () => gh.comment(50).includes("this tenant has pull requests from more than one repository, so its repo_states setting must name the states acme/other may use"));
+    expect(await h.runsOf(50, "acme/other")).toEqual([]);
+
+    // The pull request of acme/infra that was planned before can no longer apply.
+    await gh.webhook(h.url, "issue_comment", gh.commentEvent(6, "carol", "tofugraph apply"));
+    await until("apply refused on #6", async () =>
+      gh.comment(6).includes("`tofugraph apply` refused: project app: this tenant has pull requests from more than one repository, so its repo_states setting must name the states acme/infra may use."),
+    );
+
+    // Once repo_states has entries, a repository without one may name no state.
+    expect((await h.api("PUT", "/api/v1/tenants/acme/orchestration", h.adminKey, { repo_states: { "acme/other": ["network-*"] } })).status).toBe(200);
+    gh.pulls.get(6)!.sha = "m6a";
+    h.commit("m6a", "a6", "b1");
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("synchronize", 6));
+    await until("no entry for #6", async () => gh.comment(6).includes("the tenant's repo_states setting names no states for acme/infra"));
 
     // An entry that leaves the state out is refused too.
     expect((await h.api("PUT", "/api/v1/tenants/acme/orchestration", h.adminKey, { repo_states: { "acme/infra": ["network-*"], "acme/other": ["app"] } })).status).toBe(200);
@@ -105,14 +183,23 @@ describe.skipIf(!BIN)("states of more than one repository", () => {
     h.commit("m6b", "a6", "b1");
     await gh.webhook(h.url, "pull_request", gh.pullEvent("synchronize", 6));
     await until("mapping error on #6", async () => gh.comment(6).includes("state app is not one of the states the tenant's repo_states setting allows for acme/infra"));
-    expect(await h.runsOf(6)).toEqual([]);
+    expect((await h.runsOf(6)).filter((r) => r.sha !== "m6")).toEqual([]);
 
     // With the state mapped, it plans.
     expect((await h.api("PUT", "/api/v1/tenants/acme/orchestration", h.adminKey, { repo_states: { "ACME/*": ["ap?"] } })).status).toBe(200);
     gh.pulls.get(6)!.sha = "m6c";
     h.commit("m6c", "a6", "b1");
     await gh.webhook(h.url, "pull_request", gh.pullEvent("synchronize", 6));
-    const [plan] = await h.finished(6, "plan");
-    expect(plan!.status, plan!.error ?? "").toBe("succeeded");
+    const plan = await until("plan of m6c", async () => (await h.runsOf(6)).find((r) => r.command === "plan" && r.sha === "m6c" && !["waiting", "dispatched", "running"].includes(r.status)));
+    expect(plan.status, plan.error ?? "").toBe("succeeded");
+
+    // Narrowing the mapping afterwards stops its apply.
+    expect((await h.api("PUT", "/api/v1/tenants/acme/orchestration", h.adminKey, { repo_states: { "acme/infra": ["network-*"], "acme/other": ["app"] } })).status).toBe(200);
+    await gh.webhook(h.url, "issue_comment", gh.commentEvent(6, "carol", "tofugraph apply"));
+    await until("apply refused after narrowing", async () =>
+      gh.comment(6).includes("`tofugraph apply` refused: project app: state app is not one of the states the tenant's repo_states setting allows for acme/infra."),
+    );
+    expect((await h.runsOf(6)).filter((r) => r.command === "apply")).toEqual([]);
+    expect(await h.state()).toMatchObject({ "terraform_data.a": "a4" });
   });
 });

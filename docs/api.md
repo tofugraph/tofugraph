@@ -41,9 +41,9 @@ Keys are stored as SHA-256 hashes. A deleted key may keep working for up to
 a minute, because lookups are cached.
 
 A tenant key limited to some states reaches only those states, and only
-their pull request runs. It cannot change the tenant's retention or pull
-request settings, install the GitHub App or read the audit log, because
-those cover every state. An admin key limited to some states sees, creates
+their pull request runs. It cannot read or change the tenant's retention or
+pull request settings, list its agents, install the GitHub App or read the
+audit log, because those cover every state. An admin key limited to some states sees, creates
 and deletes only keys limited to states within its own: each of their globs
 must be one of its globs, or a plain state name that one of them matches.
 It cannot create agent keys.
@@ -142,7 +142,14 @@ request settings, GitHub installations, `tofugraph unlock` and `tofugraph
 apply` comments) and these actions on its states, with the state and
 workspace as the target: `state.delete`, `state.prune`, `state.retention`,
 `state.force_unlock` (a lock released by a key that did not take it) and `tx.abort` (a transaction aborted by a key other
-than its owner, or with what an apply left discarded).
+than its owner, or with what an apply left discarded). A revision deleted by
+the daily retention run is recorded as `state.prune` by `retention`.
+
+A state object records each of these actions in its own outbox, in the same
+transaction as the change, and sends the outbox to the tenant's log before
+it answers. When the tenant cannot be reached, the change still succeeds and
+the state object sends the events again every minute until the tenant has
+them; each is recorded once. Its time is the time of the change.
 
 ## Searching resources
 

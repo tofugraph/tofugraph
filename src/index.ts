@@ -5,7 +5,7 @@ import { sha256Hex, timingSafeEqual } from "./lib/crypto";
 import { error, HttpError, intParam, json } from "./lib/http";
 import { DEFAULT_WORKSPACE, globMatch, validRef, validTenant, type StateRef } from "./lib/names";
 import { allows, type Permission, type Principal } from "./lib/roles";
-import { AUDIT_HEADER, backendPermission, pathSegment, pathSegments, readAuditHeader, stateRoute, validTxId, type BackendOp } from "./lib/access";
+import { backendPermission, pathSegment, pathSegments, stateRoute, validTxId, type BackendOp } from "./lib/access";
 import type { SearchItem } from "./lib/search";
 import { handleGitHub } from "./github";
 import { githubUrls, TokenError, verifyActionsToken } from "./lib/github";
@@ -243,28 +243,7 @@ async function backend(req: Request, url: URL, env: Env, p: Principal, txId: str
   if (txId) headers.set("x-tg-tx", txId);
   const read = op === "get" || op === "getlock";
   const res = await stateStub(env, ref).fetch(new Request(target, { method: m === "HEAD" ? "HEAD" : read ? "GET" : "POST", headers, body: read ? null : req.body }));
-  return recordAudit(env, ref, p, res);
-}
-
-/**
- * Records the action a state object named in its response (see
- * AUDIT_HEADER) in the tenant's audit log, for the key that asked, and
- * removes the header. The action has happened, so a failure to record it is
- * logged and the response still goes out.
- */
-async function recordAudit(env: Env, ref: StateRef, p: Principal, res: Response): Promise<Response> {
-  const v = res.headers.get(AUDIT_HEADER);
-  if (v === null) return res;
-  const out = new Response(res.body, res);
-  out.headers.delete(AUDIT_HEADER);
-  const a = readAuditHeader(v);
-  try {
-    if (!a) throw new Error(`malformed ${AUDIT_HEADER} header`);
-    await env.TENANT.getByName(ref.tenant).recordAudit(actorOf(p), a.action, `${ref.state}/${ref.workspace}`, a.detail);
-  } catch (e) {
-    console.error("recording an audit event", e);
-  }
-  return out;
+  return res;
 }
 
 function stateStub(env: Env, ref: StateRef) {
@@ -298,7 +277,7 @@ async function stateApi(env: Env, ref: StateRef, p: Principal, method: string, p
   } else if (body) {
     b = body.raw;
   }
-  return recordAudit(env, ref, p, await stateStub(env, ref).fetch(new Request(target, { method, headers, body: b })));
+  return stateStub(env, ref).fetch(new Request(target, { method, headers, body: b }));
 }
 
 // ---- REST API ---------------------------------------------------------------
@@ -341,11 +320,16 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
   }
   if (parts[0] === "github" && parts[1] === "setup" && parts.length === 2 && m === "POST") {
     needRoot(p);
-    const body = await readJson<{ org?: string; name?: string; public?: boolean }>(req);
+    const body = await readJson<{ org?: string; name?: string; public?: boolean; replace?: boolean }>(req);
     const name = String(body.name ?? "");
+    const cur = await root.gitHubApp();
+    // A new App does not have the installations of the old one, so replacing it unlinks them all.
+    if (cur && body.replace !== true) {
+      return error(409, `the GitHub App ${cur.slug} is already set up; replacing it unlinks every installation, which must then be installed and linked again: pass replace (tofugraph github setup --replace)`);
+    }
     if (!/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,33}$/.test(name)) return error(400, "name must be 1 to 34 letters, digits, spaces, '.', '-' and '_'");
     if (body.org !== undefined && (typeof body.org !== "string" || !/^[A-Za-z0-9-]{1,39}$/.test(body.org))) return error(400, "org is not a GitHub organization name");
-    const ticket = await root.createTicket("setup", { public_url: url.origin, name, org: body.org ?? null, public: !!body.public, actor });
+    const ticket = await root.createTicket("setup", { public_url: url.origin, name, org: body.org ?? null, public: !!body.public, actor, replace: cur ? cur.app_id : null });
     return json({ url: `${url.origin}/github/setup?ticket=${encodeURIComponent(ticket)}` }, 201);
   }
   if (parts[0] === "admin-keys") {
@@ -396,11 +380,14 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
     }
     if (what === "agents" && parts.length === 3 && m === "GET") {
       need(p, "read", tenant);
+      needAllStates(p, "list the tenant's agents");
       return json({ agents: await t.listAgents() });
     }
     if (what === "orchestration" && parts.length === 3) {
       if (m === "GET") {
         need(p, "read", tenant);
+        // The settings name the states each repository may use, which a key limited to some states does not see.
+        needAllStates(p, "read the tenant's pull request settings");
         return json({ config: await t.orchestrationConfig() });
       }
       if (m === "PUT") {
@@ -421,6 +408,9 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
       if (parts[3] === "install" && parts.length === 4 && m === "POST") {
         needAllStates(p, "install the GitHub App for the tenant");
         if (!app) return error(409, "no GitHub App is set up; run tofugraph github setup with the root key");
+        if (!app.client_id || !app.client_secret) {
+          return error(409, `the GitHub App ${app.slug} was created without the sign-in that confirms who links an installation; replace it with tofugraph github setup --replace, using the root key`);
+        }
         const body = await readJson<{ account?: string }>(req);
         if (typeof body.account !== "string" || !/^[A-Za-z0-9-]{1,39}$/.test(body.account)) return error(400, "account must be the GitHub user or organization to install the App on");
         const ticket = await root.createTicket("install", { tenant, actor, account: body.account });
@@ -455,6 +445,7 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
     if (what === "retention" && parts.length === 3) {
       if (m === "GET") {
         need(p, "read", tenant);
+        needAllStates(p, "read the tenant's retention policy");
         return json({ policy: await t.retention() });
       }
       if (m === "PUT") {

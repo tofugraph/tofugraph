@@ -27,6 +27,12 @@ Both run the same code, and a run is claimed by exactly one of them.
    tofugraph github setup --name tofugraph-acme [--org acme] [--public]
    ```
 
+   A server has one App. Running setup again with `--replace` replaces it:
+   the new App has none of the old one's installations, so each must be
+   installed and linked again. An App made before Tofugraph kept its OAuth
+   client cannot confirm who links an installation, and must be replaced
+   before new installations can be linked.
+
    The App's private key, webhook secret and OAuth client secret are
    stored in the deployment's Durable Objects, encrypted when
    `TOFUGRAPH_ENCRYPTION_KEY` is set. Use
@@ -39,11 +45,13 @@ Both run the same code, and a run is claimed by exactly one of them.
    tofugraph github install --tenant acme --account acme
    ```
 
-   After the installation, GitHub asks you to sign in with the App. The
-   installation is linked only if it is on the named account and you
-   administer that account: it is your own, or you are an owner of the
-   organization. Each installation belongs to one tenant. `tofugraph github
-   status` shows them.
+   After the installation, GitHub asks you to sign in with the App, and
+   Tofugraph shows the account and the tenant and asks you to confirm the
+   link. The installation is linked only if it is on the named account and
+   you administer that account: it is your own, or you are an owner of the
+   organization. The sign-in and the confirmation must happen in the
+   browser that opened the link, within 10 minutes. Each installation
+   belongs to one tenant. `tofugraph github status` shows them.
 
 3. **Add the workflow** to each repository's default branch, or set up an
    [agent](#self-hosted-agents) instead:
@@ -107,7 +115,14 @@ projects:
   a pull request cannot change how its own runs execute, or when and under
   what conditions they apply. The file at the pull request's head may only
   add requirements. A change to these settings takes effect once it is
-  merged into the default branch. Projects are read from the head.
+  merged into the default branch. Projects are read from the head. While
+  the file on the default branch is invalid, nothing is planned or applied.
+- What a pull request was planned with is checked again against the
+  tenant's settings when it applies, by comment or on merge: the apply mode
+  must still be allowed, the tenant's current `require` is added to the
+  repository's, and its projects must still be on states that `states` and
+  `repo_states` allow. Each run is checked against `repos`, `states` and
+  `repo_states` again when it is dispatched and when a runner claims it.
 - A repository without `.tofugraph.yml` is ignored.
 
 ## Commands
@@ -324,11 +339,13 @@ replace a tenant's settings, as JSON:
 `repo_states` maps repository globs to the state globs their projects may
 use, such as `{"acme/network": ["network-*"], "acme/app-*": ["app-*"]}`.
 A repository matched by an entry may use only the states its entries allow.
-A repository with no entry may use any state the tenant allows only while
-it is the only repository with pull requests in the tenant. Once a second
-one has opened a pull request, each repository needs an entry, so that
-write access to one repository does not give access to the states of the
-others.
+Once `repo_states` has any entry, a repository that no entry matches may
+use no state. With no entries, a repository may use any state the tenant
+allows only while it is the only repository with pull requests in the
+tenant. Once a second one has opened a pull request, each repository needs
+an entry, so that write access to one repository does not give access to
+the states of the others; a pull request that was planned before can then
+no longer apply.
 
 ## GitHub Enterprise Server
 

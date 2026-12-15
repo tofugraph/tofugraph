@@ -379,4 +379,17 @@ describe("expiry", () => {
     expect(c.status, c.text).toBe(200);
     expect((await call("GET", S(), keys.viewer!)).json.revision).toBe(2);
   });
+
+  it("records what the alarm prunes in the tenant's audit log", async () => {
+    for (const serial of [3, 4]) expect((await call("POST", "/acme/s", keys.applier!, stateFile(serial, { a: `a${serial}`, b: "b1" }))).status).toBe(200);
+    expect((await call("PUT", "/api/v1/tenants/acme/retention", keys.admin!, { keep_versions: 1 })).status).toBe(200);
+    // A transaction that expires sets the alarm, which also applies the retention policy.
+    expect((await call("POST", S("/transactions"), keys.planner!, {})).status).toBe(201);
+    const event = await until(
+      "the prune in the audit log",
+      async () => ((await call("GET", "/api/v1/tenants/acme/audit", keys.admin!)).json.events as { actor: string; action: string; target: string; detail: string }[]).find((e) => e.action === "state.prune"),
+      20_000,
+    );
+    expect(event).toMatchObject({ actor: "retention", target: "s/default", detail: '{"keep_versions":1}; deleted 3 revisions' });
+  });
 });

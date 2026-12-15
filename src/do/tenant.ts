@@ -57,7 +57,11 @@ CREATE TABLE IF NOT EXISTS audit (seq INTEGER PRIMARY KEY AUTOINCREMENT, time IN
 `;
 
 /** Columns added after the tables were first created. */
-const ADDED_COLUMNS: [table: string, column: string, type: string][] = [["keys", "repos", "TEXT"]];
+const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
+  ["keys", "repos", "TEXT"],
+  // The id a state object gave an event it sends from its outbox, so that a retry does not record it twice.
+  ["audit", "ref", "TEXT"],
+];
 
 /** Agent keys list at most this many repository globs, in at most this many bytes, so the agent fits in its WebSocket's 16 KiB attachment. */
 const MAX_AGENT_REPOS = 50;
@@ -83,6 +87,7 @@ export class TenantDO extends DurableObject<Env> {
         }
       }
       migrateOrchestration(this.sql);
+      this.sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS audit_by_ref ON audit (ref)");
     });
     // Agents ping to keep their connection open; the answer needs no wake-up.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -238,6 +243,17 @@ export class TenantDO extends DurableObject<Env> {
     this.audit(actor, action, target, detail);
   }
 
+  /**
+   * Records the events of a state object's outbox. Each has the id the
+   * state object gave it; one that was recorded before is skipped, so the
+   * state object can send again whatever it is not sure arrived.
+   */
+  async recordAudits(events: { ref: string; time: number; actor: string; action: string; target: string; detail: string }[]): Promise<void> {
+    for (const e of events) {
+      this.sql.exec("INSERT OR IGNORE INTO audit (time, actor, action, target, detail, ref) VALUES (?, ?, ?, ?, ?, ?)", e.time, e.actor, e.action, e.target, e.detail, e.ref);
+    }
+  }
+
   private audit(actor: string, action: string, target: string, detail: string): void {
     this.sql.exec("INSERT INTO audit (time, actor, action, target, detail) VALUES (?, ?, ?, ?, ?)", Date.now(), actor, action, target, detail);
   }
@@ -245,7 +261,7 @@ export class TenantDO extends DurableObject<Env> {
   async listAudit(limit: number, before?: number): Promise<{ events: (AuditEvent & { seq: number })[] }> {
     const rows = this.sql
       .exec<{ seq: number; time: number; actor: string; action: string; target: string; detail: string }>(
-        `SELECT * FROM audit ${before ? "WHERE seq < ?" : ""} ORDER BY seq DESC LIMIT ?`,
+        `SELECT seq, time, actor, action, target, detail FROM audit ${before ? "WHERE seq < ?" : ""} ORDER BY seq DESC LIMIT ?`,
         ...(before ? [before, limit] : [limit]),
       )
       .toArray();

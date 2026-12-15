@@ -36,7 +36,8 @@ a state needs the admin role.
 The key that took a lock can release it with the planner role, also with
 `tofu force-unlock`. Releasing a lock that another key took needs the
 applier role and is recorded in the tenant's audit log, as is deleting a
-state.
+state. A lock taken before the server recorded who took it counts as
+another key's.
 
 ## Requests
 
