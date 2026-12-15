@@ -6,6 +6,10 @@ Responses are JSON. Errors look like `{"error": "..."}`, and conflicts add a
 `conflicts` list of `{address, tx_id, reason, label}`, where `label` is the
 other transaction's label when it has one.
 
+Path segments are names and ids of letters, digits, `.`, `-` and `_`. A
+path with any other segment, including an encoded `/`, `?` or `#`, or with
+malformed percent-encoding, gets 400.
+
 ## Keys and roles
 
 There are these kinds of key:

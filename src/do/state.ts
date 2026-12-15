@@ -27,6 +27,8 @@ import {
 import { gunzip, gzip, md5Base64, randomId, Sealer, sha256Hex } from "../lib/crypto";
 import { error, HttpError, intParam, json } from "../lib/http";
 import { refString, type StateRef } from "../lib/names";
+import { allows, isRole, type Role } from "../lib/roles";
+import { backendMethods, backendPermission, statePermission, type BackendOp } from "../lib/access";
 import { effectivePolicy, revisionsToDelete, validatePolicy, type RetentionPolicy } from "../lib/retention";
 import { compileFilter, maskSensitive, type SearchItem } from "../lib/search";
 
@@ -167,14 +169,24 @@ export class StateDO extends DurableObject<Env> {
 
   // ---- request routing -------------------------------------------------
 
+  /**
+   * Requests come from the Worker, which sets x-tg-ref, x-tg-actor and the
+   * caller's role in x-tg-role. The role is checked here again against the
+   * operation that runs, whatever path the Worker checked.
+   */
   override async fetch(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const ref = JSON.parse(req.headers.get("x-tg-ref") ?? "null") as StateRef;
     const actor = req.headers.get("x-tg-actor") ?? "unknown";
+    const role = req.headers.get("x-tg-role");
     try {
+      if (!isRole(role)) return error(403, "the caller's role is missing");
       const [, area, ...rest] = url.pathname.split("/");
-      if (area === "backend") return await this.backend(req, url, ref, actor, rest.join("/"));
-      if (area === "api") return await this.api(req, url, ref, actor, rest);
+      if (area === "backend" && rest.length === 1) return await this.backend(req, url, ref, actor, role, rest[0]!);
+      if (area === "api") {
+        if (!allows(role, statePermission(req.method, rest, url.searchParams))) return error(403, `role ${role} does not allow this`);
+        return await this.api(req, url, ref, actor, rest);
+      }
       return error(404, "not found");
     } catch (e) {
       if (e instanceof LockedError) return lockResponse(423, e.info);
@@ -187,8 +199,12 @@ export class StateDO extends DurableObject<Env> {
 
   // ---- HTTP backend ----------------------------------------------------
 
-  private async backend(req: Request, url: URL, ref: StateRef, actor: string, op: string): Promise<Response> {
+  private async backend(req: Request, url: URL, ref: StateRef, actor: string, role: Role, op: string): Promise<Response> {
     const txId = req.headers.get("x-tg-tx");
+    const perm = backendPermission(op, !!txId);
+    if (!perm) return error(txId ? 405 : 404, txId ? "method not allowed in a transaction" : "not found");
+    if (!backendMethods(op as BackendOp).includes(req.method)) return error(405, "method not allowed");
+    if (!allows(role, perm)) return error(403, `role ${role} does not allow this`);
     if (txId) return this.txBackend(req, ref, op, txId);
     switch (op) {
       case "get":

@@ -1,0 +1,284 @@
+// Requests that try to reach an operation other than the one their path
+// names: encoded path segments, repeated query parameters, client-supplied
+// internal headers, and calls made straight to a state object.
+
+import type { Miniflare } from "miniflare";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { ROOT_KEY, startServer } from "./server";
+
+let mf: Miniflare;
+let url: string;
+const keys: Record<string, string> = {};
+const ROLES = ["viewer", "planner", "applier", "admin"] as const;
+const SECRET = "hunter2";
+const OUT_SECRET = "out-secret";
+
+interface Res {
+  status: number;
+  text: string;
+  json: any;
+}
+
+async function call(method: string, path: string, key: string, body?: unknown, headers: Record<string, string> = {}): Promise<Res> {
+  const r = await fetch(url + path, {
+    method,
+    headers: { authorization: `Bearer ${key}`, ...headers },
+    body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
+  });
+  const text = await r.text();
+  let json: any = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    /* not JSON */
+  }
+  return { status: r.status, text, json };
+}
+
+function stateFile(lineage: string, serial: number, value: string) {
+  return {
+    version: 4,
+    terraform_version: "1.13.11",
+    serial,
+    lineage,
+    outputs: { pw: { value: OUT_SECRET, type: "string", sensitive: true } },
+    resources: [
+      {
+        mode: "managed",
+        type: "terraform_data",
+        name: "a",
+        provider: 'provider["terraform.io/builtin/terraform"]',
+        instances: [{ schema_version: 0, attributes: { v: value, secret: SECRET }, sensitive_attributes: [[{ type: "get_attr", value: "secret" }]] }],
+      },
+    ],
+  };
+}
+
+const S = (state: string, rest = "") => `/api/v1/states/acme/${state}/default${rest}`;
+let txId = "";
+
+/** Everything the attacks below could change, read with the admin key. */
+async function snapshot() {
+  const meta = await call("GET", S("s"), keys.admin!);
+  const revs = await call("GET", S("s", "/revisions"), keys.admin!);
+  const res = await call("GET", S("s", "/resources"), keys.admin!);
+  const tx = await call("GET", S("s", `/transactions/${txId}`), keys.admin!);
+  const plan = await call("GET", S("s", `/transactions/${txId}/plan`), keys.admin!);
+  const locked = await call("GET", S("locked", "/lock"), keys.admin!);
+  return {
+    meta: meta.json,
+    revisions: revs.json.revisions.map((r: { number: number }) => r.number),
+    values: res.json.resources.map((r: { attrs: { v: string } }) => r.attrs.v),
+    tx: { status: tx.json.status, intent: tx.json.intent },
+    plan: plan.text,
+    lock: locked.json?.id,
+  };
+}
+
+beforeAll(async () => {
+  ({ mf, url } = await startServer());
+  expect((await call("POST", "/api/v1/tenants", ROOT_KEY, { name: "acme" })).status).toBe(201);
+  for (const role of ROLES) keys[role] = (await call("POST", "/api/v1/tenants/acme/keys", ROOT_KEY, { name: role, role })).json.secret;
+  for (const serial of [1, 2, 3]) expect((await call("POST", "/acme/s", keys.applier!, stateFile("L", serial, `v${serial}`))).status).toBe(200);
+  expect((await call("POST", "/acme/locked", keys.applier!, stateFile("L2", 1, "x"))).status).toBe(200);
+  expect((await call("LOCK", "/acme/locked/lock", keys.applier!, { ID: "lock-1", Who: "applier" })).status).toBe(200);
+  txId = (await call("POST", S("s", "/transactions"), keys.planner!, {})).json.id;
+  expect((await call("PUT", S("s", `/transactions/${txId}/plan`), keys.planner!, "PLAN-BYTES")).status).toBe(200);
+});
+
+afterAll(async () => {
+  await mf?.dispose();
+});
+
+describe("encoded path segments", () => {
+  const evil = JSON.stringify(stateFile("L", 9, "evil"));
+  const attacks = (tx: string): [string, string, unknown?][] => [
+    ["GET", S("s", "/x%2F..%2F..%2Fbackend%2Fdelete")],
+    ["POST", S("s", "/x%2F..%2F..%2Fbackend%2Fdelete"), {}],
+    ["GET", S("locked", "/x%2F..%2F..%2Fbackend%2Funlock")],
+    ["POST", S("locked", "/transactions/x%2F..%2F..%2F..%2Fbackend%2Funlock"), {}],
+    ["GET", S("s", "/resources%3Fshow_sensitive%3Dtrue")],
+    ["GET", S("s", "/outputs%3Fshow_sensitive%3Dtrue")],
+    ["GET", S("s", `/transactions/${tx}%2Fplan`)],
+    ["PUT", S("s", `/transactions/${tx}%2Fplan`), "REPLACED"],
+    ["POST", S("s", "/transactions/x%2F..%2F..%2F..%2Fbackend%2Fput"), evil],
+    ["POST", S("s", "/transactions/x%5C..%5C..%5C..%5Cbackend%5Cput"), evil],
+    ["POST", S("s", `/transactions/${tx}%2Fcommit`), {}],
+    ["POST", S("s", `/transactions/${tx}%2Fabort`), {}],
+    ["POST", S("s", "/transactions/x%2F..%2F..%2Fprune"), { keep_versions: 1 }],
+    ["PUT", S("s", "/transactions/x%2F..%2F..%2Fretention"), { max_days: 1 }],
+    ["PUT", S("s", `/transactions/${tx}%2Fintent`), { addresses: ["terraform_data.a"] }],
+    ["GET", S("s", "/transactions/%2e%2e%2f%2e%2e%2fbackend%2fdelete")],
+    ["GET", S("s", "/resources%23x")],
+    ["GET", S("s", "/resources%00")],
+    ["GET", "/api/v1/states/acme/%E0%A4%A/default"],
+    ["GET", "/api/v1/states/acme/s//default"],
+    ["GET", "/api/v1/tenants/acme%2Fkeys"],
+    ["GET", "/api/v1/tenants/acme/audit%3Flimit%3D1"],
+    ["POST", "/api/v1/tenants/acme/keys%2F..%2Fkeys", { name: "x", role: "admin" }],
+    ["POST", "/api/v1/tenants/acme%ZZ/runs/x/claim", {}],
+  ];
+
+  for (const role of ROLES) {
+    it(`gets 400 for every attack with a ${role} key`, async () => {
+      for (const [method, path, body] of attacks(txId)) {
+        const r = await call(method, path, keys[role]!, body);
+        expect(r.status, `${role} ${method} ${path}: ${r.text.slice(0, 200)}`).toBe(400);
+        expect(r.text).not.toContain(SECRET);
+        expect(r.text).not.toContain(OUT_SECRET);
+        expect(r.text).not.toContain("PLAN-BYTES");
+      }
+    });
+  }
+
+  it("gets 400 when any slash of any route is encoded, for every role", async () => {
+    const routes: [string, string][] = [
+      ["GET", "whoami"],
+      ["GET", "tenants"],
+      ["POST", "tenants"],
+      ["GET", "admin-keys"],
+      ["DELETE", "admin-keys/ID"],
+      ["GET", "github"],
+      ["POST", "github/setup"],
+      ["GET", "agent/runs"],
+      ["GET", "tenants/acme/keys"],
+      ["DELETE", "tenants/acme/keys/ID"],
+      ["PUT", "tenants/acme/retention"],
+      ["GET", "tenants/acme/states"],
+      ["GET", "tenants/acme/audit"],
+      ["GET", "tenants/acme/resources"],
+      ["GET", "tenants/acme/resources/summary"],
+      ["PUT", "tenants/acme/orchestration"],
+      ["GET", "tenants/acme/github"],
+      ["POST", "tenants/acme/github/install"],
+      ["GET", "tenants/acme/github/workflow"],
+      ["GET", "tenants/acme/agents"],
+      ["GET", "tenants/acme/runs/ID"],
+      ["POST", "tenants/acme/runs/ID/claim"],
+      ["POST", "tenants/acme/runs/ID/heartbeat"],
+      ["POST", "tenants/acme/runs/ID/report"],
+      ["GET", "states/acme/s/default/revisions/1"],
+      ["GET", "states/acme/s/default/outputs"],
+      ["GET", "states/acme/s/default/lock"],
+      ["PUT", "states/acme/s/default/retention"],
+      ["POST", "states/acme/s/default/prune"],
+      ["POST", "states/acme/s/default/transactions"],
+      ["PUT", "states/acme/s/default/transactions/TX/intent"],
+      ["POST", "states/acme/s/default/transactions/TX/commit"],
+      ["POST", "states/acme/s/default/transactions/TX/abort"],
+      ["GET", "states/acme/s/default/transactions/TX/state"],
+      ["GET", "states/acme/s/default/transactions/TX/plan"],
+      ["PUT", "states/acme/s/default/transactions/TX/plan"],
+    ];
+    for (const role of ROLES) {
+      for (const [method, route] of routes) {
+        const segs = route.replace("TX", txId).split("/");
+        for (let i = 1; i < segs.length; i++) {
+          for (const slash of ["%2F", "%2f", "%252F"]) {
+            const path = `/api/v1/${segs.slice(0, i).join("/")}${slash}${segs.slice(i).join("/")}`;
+            const r = await call(method, path, keys[role]!, method === "GET" ? undefined : {});
+            expect(r.status, `${role} ${method} ${path}: ${r.text.slice(0, 200)}`).toBe(400);
+          }
+        }
+      }
+    }
+  });
+
+  it("left the state, its history, the lock, the transaction and its plan as they were", async () => {
+    expect(await snapshot()).toEqual({
+      meta: expect.objectContaining({ deleted: false, revision: 3, instances: 1, retention: null }),
+      revisions: [3, 2, 1],
+      values: ["v3"],
+      tx: { status: "open", intent: null },
+      plan: "PLAN-BYTES",
+      lock: "lock-1",
+    });
+  });
+
+  it("still serves the plain routes", async () => {
+    expect((await call("GET", S("s") + "/", keys.viewer!)).status).toBe(200);
+    expect((await call("GET", S("s", "/revisions/2"), keys.viewer!)).status).toBe(200);
+    expect((await call("GET", S("s", `/transactions/${txId}/plan`), keys.planner!)).text).toBe("PLAN-BYTES");
+    expect((await call("GET", S("s", `/transactions/${txId}/plan`), keys.viewer!)).status).toBe(403);
+    expect((await call("GET", "/api/v1/tenants/acme/keys/", keys.admin!)).status).toBe(200);
+  });
+});
+
+describe("repeated query parameters", () => {
+  it("cannot unmask sensitive values for a viewer", async () => {
+    for (const path of [S("s", "/resources"), S("s", "/outputs"), "/api/v1/tenants/acme/resources"]) {
+      const hidden = await call("GET", `${path}?show_sensitive=false&show_sensitive=true`, keys.viewer!);
+      expect(hidden.status, path).toBe(200);
+      expect(hidden.text, path).not.toContain(SECRET);
+      expect(hidden.text, path).not.toContain(OUT_SECRET);
+      expect((await call("GET", `${path}?show_sensitive=true&show_sensitive=false`, keys.viewer!)).status, path).toBe(403);
+    }
+    const shown = await call("GET", `${S("s", "/outputs")}?show_sensitive=true&show_sensitive=false`, keys.applier!);
+    expect(shown.status).toBe(200);
+  });
+});
+
+describe("internal headers sent by a client", () => {
+  it("are ignored", async () => {
+    // A write with x-tg-tx goes to the live state, not into the transaction.
+    const before = (await call("GET", S("s"), keys.admin!)).json.revision;
+    const w = await call("POST", "/acme/s", keys.applier!, stateFile("L", 4, "v4"), { "x-tg-tx": txId });
+    expect(w.status).toBe(200);
+    expect((await call("GET", S("s"), keys.admin!)).json.revision).toBe(before + 1);
+    expect((await call("GET", S("s", `/transactions/${txId}`), keys.admin!)).json.log.map((l: { message: string }) => l.message).join("\n")).not.toContain("state written");
+
+    // A role or another state's name in the headers changes nothing.
+    const asAdmin = { "x-tg-role": "admin", "x-tg-ref": JSON.stringify({ tenant: "acme", state: "locked", workspace: "default" }), "x-tg-actor": "someone else" };
+    expect((await call("DELETE", "/acme/s", keys.viewer!, undefined, asAdmin)).status).toBe(403);
+    const masked = await call("GET", S("s", "/outputs"), keys.viewer!, undefined, asAdmin);
+    expect(masked.text).not.toContain(OUT_SECRET);
+    expect((await call("POST", "/acme/s", keys.applier!, stateFile("L", 5, "v5"), asAdmin)).status).toBe(200);
+    const meta = (await call("GET", S("s"), keys.admin!)).json;
+    expect(meta.state).toBe("s");
+    const revs = (await call("GET", S("s", "/revisions?limit=1"), keys.admin!)).json.revisions;
+    expect(revs[0].actor).toBe(`applier (${(await call("GET", "/api/v1/whoami", keys.applier!)).json.id})`);
+    expect((await call("GET", S("locked"), keys.admin!)).json.revision).toBe(1);
+  });
+});
+
+describe("a state object", () => {
+  async function direct(path: string, init: RequestInit & { role?: string | null; tx?: string } = {}): Promise<number> {
+    const ns = await mf.getDurableObjectNamespace("STATE");
+    const stub = ns.get(ns.idFromName("acme/s/default"));
+    const headers: Record<string, string> = { "x-tg-ref": JSON.stringify({ tenant: "acme", state: "s", workspace: "default" }), "x-tg-actor": "test" };
+    if (init.role !== null) headers["x-tg-role"] = init.role ?? "viewer";
+    if (init.tx) headers["x-tg-tx"] = init.tx;
+    const r = await stub.fetch(`https://state${path}`, { method: init.method ?? "GET", headers, body: init.body as string | undefined });
+    await r.arrayBuffer();
+    return r.status;
+  }
+
+  it("refuses a request without a role", async () => {
+    expect(await direct("/api/meta", { role: null })).toBe(403);
+    expect(await direct("/backend/get", { role: "superuser" })).toBe(403);
+  });
+
+  it("checks the role against the operation it runs", async () => {
+    const evil = JSON.stringify(stateFile("L", 99, "evil"));
+    expect(await direct("/api/meta")).toBe(200);
+    expect(await direct("/backend/get")).toBe(200);
+    expect(await direct("/backend/delete", { method: "POST" })).toBe(403);
+    expect(await direct("/backend/delete", { method: "GET" })).toBe(405);
+    expect(await direct("/backend/unlock", { method: "POST", body: "" })).toBe(403);
+    expect(await direct("/backend/put", { method: "POST", body: evil })).toBe(403);
+    expect(await direct("/backend/put", { method: "POST", body: evil, role: "planner" })).toBe(403);
+    expect(await direct("/backend/delete", { method: "POST", role: "applier" })).toBe(403);
+    expect(await direct("/api/resources?show_sensitive=true")).toBe(403);
+    expect(await direct("/api/outputs?show_sensitive=true", { role: "planner" })).toBe(403);
+    expect(await direct(`/api/transactions/${txId}/plan`)).toBe(403);
+    expect(await direct(`/api/transactions/${txId}/commit`, { method: "POST", role: "planner", body: "{}" })).toBe(403);
+    expect(await direct("/api/prune", { method: "POST", role: "applier", body: "{}" })).toBe(403);
+    expect(await direct("/api/retention", { method: "PUT", role: "applier", body: "{}" })).toBe(403);
+    expect(await direct("/backend/delete", { method: "POST", role: "admin", tx: txId })).toBe(405);
+    expect(await direct("/backend/nothing", { method: "POST", role: "admin" })).toBe(404);
+    expect(await direct("/backend/get/extra", { role: "admin" })).toBe(404);
+    // Writing a transaction's state needs only the plan permission.
+    expect(await direct("/backend/put", { method: "POST", body: JSON.stringify(stateFile("L", 6, "in-tx")), role: "planner", tx: txId })).toBe(200);
+    expect((await call("GET", S("s"), keys.admin!)).json.deleted).toBe(false);
+  });
+});
