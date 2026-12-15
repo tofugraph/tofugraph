@@ -91,10 +91,13 @@ projects:
   "**/*.tofu"]`.
 - `name` defaults to `dir`. `autoplan: false` plans only on request.
 - `runner` picks the executor for every project of the repository; the
-  default is the tenant's `runner` setting. It is read from the file on the
+  default is the tenant's `runner` setting.
+- `runner`, `apply` and `require` are read from the file on the
   repository's default branch, whatever the pull request's head or base, so
-  a pull request cannot move its own runs to another executor; a change to
-  `runner` takes effect once it is merged into the default branch.
+  a pull request cannot change how its own runs execute, or when and under
+  what conditions they apply. The file at the pull request's head may only
+  add requirements. A change to these settings takes effect once it is
+  merged into the default branch. Projects are read from the head.
 - A repository without `.tofugraph.yml` is ignored.
 
 ## Commands
@@ -133,7 +136,11 @@ Comments on pull requests from forks are ignored.
 - **Apply:** the runner downloads the saved plan, applies it, and commits
   the transaction, which merges the changed instances into the latest state.
 - **Merged:** with `apply: on_merge`, the plans made at the merged commit
-  are applied. Otherwise, and when closed, the plans are discarded.
+  are applied, if the person who merged it is a member of one of the
+  tenant's `apply_teams` (when it has any) and the apply requirements are
+  met, `mergeable` aside. Otherwise the comment says why nothing was
+  applied, and the plans are discarded, as they are when a pull request is
+  closed.
 
 The pull request has one comment that Tofugraph keeps editing, with a row
 per project and each plan's output, and two commit statuses:
@@ -284,13 +291,24 @@ replace a tenant's settings, as JSON:
 | Setting | Default | Repositories may |
 | --- | --- | --- |
 | `require` | `["approved", "mergeable"]` | add requirements |
-| `apply` | `"before_merge"` | choose either mode |
+| `apply` | `"before_merge"` | choose a mode in `apply_modes` |
+| `apply_modes` | `["before_merge", "on_merge"]` | nothing |
 | `runner` | `"actions"` | choose `actions` or `agent`, if `runners` allows it |
 | `runners` | `["actions", "agent"]` | nothing |
 | `apply_teams` | `[]` (anyone with write access) | nothing |
 | `repos` | `[]` (every repository of the installations) | nothing; globs such as `acme/*` |
 | `states` | `[]` (every state) | nothing; projects on other states are refused |
+| `repo_states` | `{}` | nothing; see below |
 | `workflow` | `"tofugraph.yml"` | nothing |
+
+`repo_states` maps repository globs to the state globs their projects may
+use, such as `{"acme/network": ["network-*"], "acme/app-*": ["app-*"]}`.
+A repository matched by an entry may use only the states its entries allow.
+A repository with no entry may use any state the tenant allows only while
+it is the only repository with pull requests in the tenant. Once a second
+one has opened a pull request, each repository needs an entry, so that
+write access to one repository does not give access to the states of the
+others.
 
 ## GitHub Enterprise Server
 

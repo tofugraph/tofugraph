@@ -36,22 +36,27 @@ export interface RepoConfig {
 export interface CentralConfig {
   require: Requirement[];
   apply: ApplyMode;
+  apply_modes: ApplyMode[];
   runner: RunnerKind;
   runners: RunnerKind[];
   apply_teams: string[];
   repos: string[];
   states: string[];
+  /** The states each repository may name, by repository glob. */
+  repo_states: Record<string, string[]>;
   workflow: string;
 }
 
 export const DEFAULT_CENTRAL: CentralConfig = {
   require: ["approved", "mergeable"],
   apply: "before_merge",
+  apply_modes: ["before_merge", "on_merge"],
   runner: "actions",
   runners: ["actions", "agent"],
   apply_teams: [],
   repos: [],
   states: [],
+  repo_states: {},
   workflow: "tofugraph.yml",
 };
 
@@ -88,6 +93,19 @@ export function cleanPath(p: string): string | null {
   return out.join("/");
 }
 
+function repoStates(v: unknown): Record<string, string[]> {
+  if (v === undefined || v === null) return {};
+  if (typeof v !== "object" || Array.isArray(v)) throw new ConfigError("repo_states must map repository globs to lists of state globs");
+  const out: Record<string, string[]> = {};
+  for (const [repo, l] of Object.entries(v as Record<string, unknown>)) {
+    if (!repo) throw new ConfigError("repo_states: a repository glob is empty");
+    const states = strList(l, `repo_states.${repo}`);
+    if (!states.length) throw new ConfigError(`repo_states.${repo} must name at least one state glob`);
+    out[repo] = states;
+  }
+  return out;
+}
+
 /** Validates and normalises central config, filling defaults. */
 export function parseCentral(v: unknown): CentralConfig {
   if (v === null || v === undefined) return { ...DEFAULT_CENTRAL };
@@ -98,16 +116,22 @@ export function parseCentral(v: unknown): CentralConfig {
   if (!runners.length) throw new ConfigError("runners must name at least one runner");
   const runner = oneOf(o.runner, RUNNERS, "runner", runners[0]!);
   if (!runners.includes(runner)) throw new ConfigError("runner must be one of runners");
+  const applyModes = o.apply_modes === undefined ? [...DEFAULT_CENTRAL.apply_modes] : strList(o.apply_modes, "apply_modes").map((m) => oneOf(m, APPLY_MODES, "apply_modes", "before_merge"));
+  if (!applyModes.length) throw new ConfigError("apply_modes must name at least one mode");
+  const apply = oneOf(o.apply, APPLY_MODES, "apply", applyModes.includes(DEFAULT_CENTRAL.apply) ? DEFAULT_CENTRAL.apply : applyModes[0]!);
+  if (!applyModes.includes(apply)) throw new ConfigError("apply must be one of apply_modes");
   const workflow = o.workflow === undefined ? DEFAULT_CENTRAL.workflow : o.workflow;
   if (typeof workflow !== "string" || !/^[A-Za-z0-9._-]+\.ya?ml$/.test(workflow)) throw new ConfigError("workflow must be a file name in .github/workflows, such as tofugraph.yml");
   return {
     require: o.require === undefined ? [...DEFAULT_CENTRAL.require] : requirements(o.require, "require"),
-    apply: oneOf(o.apply, APPLY_MODES, "apply", DEFAULT_CENTRAL.apply),
+    apply,
+    apply_modes: [...new Set(applyModes)],
     runner,
     runners: [...new Set(runners)],
     apply_teams: strList(o.apply_teams, "apply_teams"),
     repos: strList(o.repos, "repos"),
     states: strList(o.states, "states"),
+    repo_states: repoStates(o.repo_states),
     workflow,
   };
 }
@@ -127,6 +151,7 @@ export function parseRepoConfig(text: string, central: CentralConfig): RepoConfi
   const runner = oneOf(o.runner, RUNNERS, "runner", central.runner);
   if (!central.runners.includes(runner)) throw new ConfigError(`runner ${runner} is not allowed in this tenant; allowed: ${central.runners.join(", ")}`);
   const apply = oneOf(o.apply, APPLY_MODES, "apply", central.apply);
+  if (!central.apply_modes.includes(apply)) throw new ConfigError(`apply ${apply} is not allowed in this tenant; allowed: ${central.apply_modes.join(", ")}`);
   // A repository may add requirements, never remove the central ones.
   const require = [...new Set([...central.require, ...requirements(o.require, "require")])];
   if (!Array.isArray(o.projects) || !o.projects.length) throw new ConfigError(`${CONFIG_FILE}: projects must be a non-empty list`);
@@ -199,4 +224,10 @@ export function repoAllowed(central: CentralConfig, repo: string): boolean {
 export function stateAllowed(central: CentralConfig, state: string): boolean {
   if (!central.states.length) return true;
   return central.states.some((g) => globRegex(g).test(state));
+}
+
+/** The state globs that the repo_states entries matching a repository (owner/name) allow, or null when none matches. */
+export function repoStateGlobs(central: CentralConfig, repo: string): string[] | null {
+  const hits = Object.entries(central.repo_states).filter(([g]) => globRegex(g.toLowerCase()).test(repo.toLowerCase()));
+  return hits.length ? hits.flatMap(([, states]) => states) : null;
 }

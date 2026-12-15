@@ -19,6 +19,8 @@ export interface FakePull {
   fork?: boolean;
   state?: "open" | "closed";
   merged?: boolean;
+  /** Who merged it, when merged. */
+  mergedBy?: string;
   /** The base branch; main unless set. */
   base?: string;
 }
@@ -46,6 +48,8 @@ export class FakeGitHub {
   tokenRequests: Record<string, unknown>[] = [];
   pulls = new Map<number, FakePull>();
   permissions = new Map<string, string>();
+  /** Members of each team, by "org/slug". */
+  teams = new Map<string, Set<string>>();
   statuses: { sha: string; context: string; state: string; description: string }[] = [];
   comments = new Map<number, { id: number; issue: number; body: string }>();
   dispatches: Dispatch[] = [];
@@ -99,6 +103,7 @@ export class FakeGitHub {
       number: p.number,
       state: p.state ?? "open",
       merged: !!p.merged,
+      merged_by: p.merged && p.mergedBy ? { login: p.mergedBy } : null,
       mergeable: p.mergeable,
       head: { sha: p.sha, ref: p.ref, repo: { full_name: p.fork ? "mallory/infra" : this.repo.full_name } },
       base: { ref: p.base ?? "main", repo: this.repo },
@@ -153,6 +158,11 @@ export class FakeGitHub {
         return this.send(res, 201, { token, expires_at: new Date(Date.now() + 3600_000).toISOString() });
       }
       return this.send(res, 200, { id: this.installation, account: { login: "acme" } });
+    }
+    if ((r = /^\/orgs\/([^/]+)\/teams\/([^/]+)\/memberships\/([^/]+)$/.exec(path))) {
+      if (!this.tokenAuth(req)) return this.send(res, 401, { message: "Bad credentials" });
+      const member = this.teams.get(`${r[1]}/${r[2]}`)?.has(decodeURIComponent(r[3]!));
+      return member ? this.send(res, 200, { state: "active", role: "member" }) : this.send(res, 404, { message: "Not Found" });
     }
     if (path !== `/repos/${this.repo.full_name}` && !path.startsWith(`/repos/${this.repo.full_name}/`)) return this.send(res, 404, { message: "Not Found" });
     const rest = path.slice(`/repos/${this.repo.full_name}`.length);
@@ -231,8 +241,8 @@ export class FakeGitHub {
   }
 
   /** Sends a webhook to the server, signed like GitHub does. */
-  async webhook(serverUrl: string, event: string, payload: Record<string, unknown>): Promise<Response> {
-    const body = JSON.stringify({ ...payload, repository: this.repo, installation: { id: this.installation } });
+  async webhook(serverUrl: string, event: string, payload: Record<string, unknown>, repository: { full_name: string; id: number; default_branch: string } = this.repo): Promise<Response> {
+    const body = JSON.stringify({ ...payload, repository, installation: { id: this.installation } });
     const sig = "sha256=" + createHmac("sha256", this.webhookSecret).update(body).digest("hex");
     return fetch(`${serverUrl}/github/webhook`, {
       method: "POST",

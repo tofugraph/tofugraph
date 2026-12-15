@@ -18,7 +18,10 @@ import {
   parseRepoConfig,
   projectMatches,
   repoAllowed,
+  repoStateGlobs,
   stateAllowed,
+  globRegex,
+  type ApplyMode,
   type CentralConfig,
   type Project,
   type RepoConfig,
@@ -185,6 +188,7 @@ interface PullPayload {
   number: number;
   state: string;
   merged?: boolean;
+  merged_by?: { login: string } | null;
   head: { sha: string; ref: string; repo: { full_name: string } | null };
   base: { ref: string; repo: { full_name: string; id: number } };
 }
@@ -389,20 +393,44 @@ export class Orchestrator {
   }
 
   /**
-   * The runner of a repository, from .tofugraph.yml on its default branch.
-   * A pull request's author chooses its head and its base, so neither may
-   * move its runs to another executor. Without a valid file there, the
-   * tenant's default.
+   * How a repository's pull requests run and apply: the runner, the apply
+   * mode and the requirements, from .tofugraph.yml on its default branch. A
+   * pull request's author chooses its head and its base, so neither may
+   * change how its own runs execute or when and under what conditions they
+   * apply. Without a valid file there, the tenant's defaults.
    */
-  private async defaultBranchRunner(gh: GitHub, pull: PullRow): Promise<RunnerKind> {
+  private async defaultBranchPolicy(gh: GitHub, pull: PullRow): Promise<{ runner: RunnerKind; apply: ApplyMode; require: RepoConfig["require"] }> {
     const central = this.central();
     try {
       // Without a ref, GitHub reads the repository's default branch.
       const res = await gh.request("GET", `/repos/${pull.repo}/contents/${CONFIG_FILE}`, undefined, "application/vnd.github.raw+json");
-      return parseRepoConfig(await res.text(), central).runner;
+      const c = parseRepoConfig(await res.text(), central);
+      return { runner: c.runner, apply: c.apply, require: c.require };
     } catch (e) {
-      if ((e instanceof GitHubError && e.status === 404) || e instanceof ConfigError) return central.runner;
+      if ((e instanceof GitHubError && e.status === 404) || e instanceof ConfigError) return { runner: central.runner, apply: central.apply, require: central.require };
       throw e;
+    }
+  }
+
+  /**
+   * Refuses projects on states the repository may not name. With repo_states
+   * entries that match the repository, its projects must be on states they
+   * allow. Without, any state the tenant allows, but only while no other
+   * repository has pull requests in this tenant: then each repository needs
+   * its entry, so that write access to one repository is not access to the
+   * states of all.
+   */
+  private checkStates(central: CentralConfig, repo: string, cfg: RepoConfig): void {
+    const allowed = repoStateGlobs(central, repo);
+    const shared = allowed === null && this.sql.exec("SELECT 1 FROM pulls WHERE repo != ? LIMIT 1", repo).toArray().length > 0;
+    for (const p of cfg.projects) {
+      if (!stateAllowed(central, p.state)) throw new ConfigError(`project ${p.name}: state ${p.state} is not allowed in this tenant`);
+      if (allowed && !allowed.some((g) => globRegex(g).test(p.state))) {
+        throw new ConfigError(`project ${p.name}: state ${p.state} is not one of the states the tenant's repo_states setting allows for ${repo}`);
+      }
+      if (shared) {
+        throw new ConfigError(`project ${p.name}: this tenant has pull requests from more than one repository, so its repo_states setting must name the states ${repo} may use`);
+      }
     }
   }
 
@@ -431,10 +459,14 @@ export class Orchestrator {
       throw e;
     }
     try {
-      const cfg = parseRepoConfig(text, this.central());
       const central = this.central();
-      for (const p of cfg.projects) if (!stateAllowed(central, p.state)) throw new ConfigError(`project ${p.name}: state ${p.state} is not allowed in this tenant`);
-      cfg.runner = await this.defaultBranchRunner(gh, pull);
+      const cfg = parseRepoConfig(text, central);
+      this.checkStates(central, pull.repo, cfg);
+      // The head may add requirements, but the runner, the apply mode and the rest of the requirements come from the default branch.
+      const policy = await this.defaultBranchPolicy(gh, pull);
+      cfg.runner = policy.runner;
+      cfg.apply = policy.apply;
+      cfg.require = [...new Set([...policy.require, ...cfg.require])];
       pull.config = JSON.stringify(cfg);
       pull.config_error = null;
       return cfg;
@@ -495,9 +527,21 @@ export class Orchestrator {
       const ready = this.views(pull).filter((v) => v.plan?.status === "succeeded" && v.plan.summary?.instances && !v.apply);
       this.savePull(pull);
       if (ready.length) {
-        await this.startApplies(pull, ready.map((v) => v.name), "merge");
-        await this.publish(pull);
-        return;
+        // A merge applies only what a comment could have: the person who merged must be allowed to apply, and the requirements met.
+        const gh = await this.gh(installation);
+        const merger = pr.merged_by?.login ?? null;
+        const teams = this.central().apply_teams;
+        let why: string[];
+        if (!merger) why = ["GitHub did not say who merged it."];
+        else if (teams.length && !(await this.inTeams(gh, teams, merger))) why = [`@${merger} merged it and is not a member of ${teams.join(" or ")}.`];
+        else why = await this.requirements(gh, pull, cfg, true);
+        if (!why.length) {
+          this.audit(`github:${merger}`, "pull.apply", `${pull.repo}#${pull.number}`, `on merge: ${ready.map((v) => v.name).join(", ")}`);
+          await this.startApplies(pull, ready.map((v) => v.name), merger!);
+          await this.publish(pull);
+          return;
+        }
+        pull.note = `Nothing was applied on merge: ${why.join(" ")}`;
       }
     }
     await this.discardPlans(pull, null, pr.merged ? "the pull request was merged" : "the pull request was closed");
