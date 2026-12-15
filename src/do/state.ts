@@ -28,7 +28,7 @@ import { gunzip, gzip, md5Base64, randomId, Sealer, sha256Hex } from "../lib/cry
 import { error, HttpError, intParam, json } from "../lib/http";
 import { refString, type StateRef } from "../lib/names";
 import { allows, isRole, type Role } from "../lib/roles";
-import { backendMethods, backendPermission, stateRoute, validTxId, type BackendOp, type StateOp } from "../lib/access";
+import { AUDIT_HEADER, auditHeader, backendMethods, backendPermission, stateRoute, validTxId, type BackendOp, type StateOp } from "../lib/access";
 import { effectivePolicy, revisionsToDelete, validatePolicy, type RetentionPolicy } from "../lib/retention";
 import { compileFilter, maskSensitive, type SearchItem } from "../lib/search";
 
@@ -140,6 +140,7 @@ const ADDED_COLUMNS: [string, string, string][] = [
   ["transactions", "plan_sha256", "TEXT"],
   ["transactions", "apply_started_at", "INTEGER"],
   ["transactions", "attention", "TEXT"],
+  ["lock", "principal", "TEXT"],
 ];
 
 /** Largest saved plan file a transaction can hold. */
@@ -258,11 +259,11 @@ export class StateDO extends DurableObject<Env> {
       case "put":
         return this.serialize(() => this.putState(req, url, ref, actor));
       case "delete":
-        return this.serialize(() => this.deleteState(url, actor));
+        return audited(await this.serialize(() => this.deleteState(url, actor)), "state.delete", "");
       case "lock":
-        return this.lock(req, actor);
+        return this.lock(req, c);
       case "unlock":
-        return this.unlock(req);
+        return this.unlock(req, c);
       case "getlock": {
         const l = this.currentLock();
         return l ? lockResponse(200, l.info) : error(404, "state is not locked");
@@ -343,8 +344,12 @@ export class StateDO extends DurableObject<Env> {
     return new Response(null, { status: 200 });
   }
 
-  private currentLock(): { lock_id: string; info: string; actor: string; created_at: number } | null {
-    return this.sql.exec<{ lock_id: string; info: string; actor: string; created_at: number }>("SELECT lock_id, info, actor, created_at FROM lock WHERE id = 1").toArray()[0] ?? null;
+  private currentLock(): { lock_id: string; info: string; actor: string; principal: string | null; created_at: number } | null {
+    return (
+      this.sql
+        .exec<{ lock_id: string; info: string; actor: string; principal: string | null; created_at: number }>("SELECT lock_id, info, actor, principal, created_at FROM lock WHERE id = 1")
+        .toArray()[0] ?? null
+    );
   }
 
   private async readLockBody(req: Request, allowEmpty: boolean): Promise<{ id: string; info: string } | null> {
@@ -361,22 +366,33 @@ export class StateDO extends DurableObject<Env> {
     return { id, info: body };
   }
 
-  private async lock(req: Request, actor: string): Promise<Response> {
+  private async lock(req: Request, c: Caller): Promise<Response> {
     const b = await this.readLockBody(req, false);
     const l = this.currentLock();
     if (l) return l.lock_id === b!.id ? lockResponse(200, l.info) : lockResponse(423, l.info);
-    this.sql.exec("INSERT INTO lock (id, lock_id, info, actor, created_at) VALUES (1, ?, ?, ?, ?)", b!.id, b!.info, actor, Date.now());
+    this.sql.exec("INSERT INTO lock (id, lock_id, info, actor, principal, created_at) VALUES (1, ?, ?, ?, ?, ?)", b!.id, b!.info, c.actor, c.principal, Date.now());
     return lockResponse(200, b!.info);
   }
 
-  /** Releases the lock named in the body. An empty body releases any lock (terraform force-unlock). */
-  private async unlock(req: Request): Promise<Response> {
+  /**
+   * Releases the lock named in the body; an empty body (terraform
+   * force-unlock) names any lock. The key that took a lock may release it.
+   * Releasing a lock that another key took needs the apply permission and is
+   * recorded in the tenant's audit log.
+   */
+  private async unlock(req: Request, c: Caller): Promise<Response> {
     const b = await this.readLockBody(req, true);
     const l = this.currentLock();
     if (!l) return new Response(null, { status: 200 });
     if (b && b.id !== l.lock_id) return lockResponse(409, l.info);
+    // A lock taken before holders were recorded has none; its lock info is enough to release it, as before.
+    const own = (l.principal !== null && l.principal !== "" && l.principal === c.principal) || (l.principal === null && b !== null);
+    if (!own && !allows(c.role, "apply")) {
+      return error(403, `the lock is held by ${l.actor}; releasing another key's lock needs the applier role`);
+    }
     this.sql.exec("DELETE FROM lock WHERE id = 1");
-    return new Response(null, { status: 200 });
+    const res = new Response(null, { status: 200 });
+    return own ? res : audited(res, "state.force_unlock", `lock ${l.lock_id} held by ${l.actor} since ${new Date(l.created_at).toISOString()}`);
   }
 
   // ---- writing revisions -----------------------------------------------
@@ -1024,11 +1040,14 @@ export class StateDO extends DurableObject<Env> {
       }
       case "retention.get":
         return json({ policy: this.meta()?.retention ?? null });
-      case "retention.set":
-        return json(await this.serialize(async () => this.setRetention((await req.json()) as RetentionPolicy | null)));
+      case "retention.set": {
+        const r = await this.serialize(async () => this.setRetention((await req.json()) as RetentionPolicy | null));
+        return audited(json(r), "state.retention", JSON.stringify(r.policy));
+      }
       case "prune": {
         const policy = (await req.json()) as RetentionPolicy;
-        return json(await this.serialize(() => this.prune(policy)));
+        const r = await this.serialize(() => this.prune(policy));
+        return audited(json(r), "state.prune", `${JSON.stringify(policy)}; deleted ${r.deleted.length} revisions`);
       }
       case "tx.list":
         return json(this.listTransactions(q));
@@ -1059,7 +1078,14 @@ export class StateDO extends DurableObject<Env> {
         const body = (await req.json().catch(() => ({}))) as { reason?: unknown; discard_state?: unknown } | null;
         const why = typeof body?.reason === "string" ? body.reason.replace(/[^\x20-\x7e]/g, " ").trim().slice(0, 500) : "";
         const reason = `aborted by ${c.actor}${why ? `: ${why}` : ""}`;
-        return json(txView(await this.serialize(async () => this.abortTx(id, reason, c, body?.discard_state === true))));
+        return await this.serialize(async () => {
+          const before = this.getTx(id);
+          const applied = before.status === "open" ? this.appliedPart(before) : null;
+          const res = json(txView(this.abortTx(id, reason, c, body?.discard_state === true)));
+          // Aborting one's own transaction is routine; aborting another key's, or discarding what an apply left, is audited.
+          if (!applied && before.owner && before.owner === c.principal) return res;
+          return audited(res, "tx.abort", `${id}${applied ? " (discarded what an apply left)" : ""}${why ? `: ${why}` : ""}`);
+        });
       }
       case "tx.freeze": {
         const body = (await req.json().catch(() => ({}))) as { plan_sha256?: unknown } | null;
@@ -1340,6 +1366,12 @@ class LockedError extends HttpError {
     this.info = info;
   }
   info: string;
+}
+
+/** Marks a successful response as an action for the tenant's audit log (see auditHeader). */
+function audited(res: Response, action: string, detail: string): Response {
+  if (res.ok) res.headers.set(AUDIT_HEADER, auditHeader(action, detail));
+  return res;
 }
 
 function lockResponse(status: number, info: string): Response {

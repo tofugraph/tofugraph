@@ -213,12 +213,15 @@ export interface Event {
 
 const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
 
-export function runView(r: RunRow): RunView & Record<string, unknown> {
+export function runView(r: RunRow) {
+  const p = JSON.parse(r.project_json) as Project;
   return {
     id: r.id,
     repo: r.repo,
     number: r.number,
     project: r.project,
+    state: p.state,
+    workspace: p.workspace,
     command: r.command,
     executor: r.executor,
     agent: r.agent,
@@ -1359,7 +1362,8 @@ export class Orchestrator {
 
   // ---- listing ----------------------------------------------------------------------
 
-  listRuns(q: { repo?: string | null; number?: number; limit: number }): RunRow[] {
+  /** Runs, newest first. With states, only the runs of states matching one of those globs. */
+  listRuns(q: { repo?: string | null; number?: number; limit: number; states?: readonly string[] | null }): RunRow[] {
     const where: string[] = [];
     const args: SqlStorageValue[] = [];
     if (q.repo) {
@@ -1370,6 +1374,16 @@ export class Orchestrator {
       where.push("number = ?");
       args.push(q.number);
     }
-    return this.sql.exec<RunRow>(`SELECT * FROM runs ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY created_at DESC LIMIT ?`, ...args, q.limit).toArray();
+    const sql = `SELECT * FROM runs ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY created_at DESC`;
+    const states = q.states;
+    if (!states) return this.sql.exec<RunRow>(`${sql} LIMIT ?`, ...args, q.limit).toArray();
+    const out: RunRow[] = [];
+    for (const r of this.sql.exec<RunRow>(sql, ...args)) {
+      const p = JSON.parse(r.project_json) as Project;
+      if (!states.some((g) => globMatch(g, p.state))) continue;
+      out.push(r);
+      if (out.length >= q.limit) break;
+    }
+    return out;
   }
 }

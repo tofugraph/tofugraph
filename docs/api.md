@@ -39,6 +39,14 @@ Roles build on each other:
 Keys are stored as SHA-256 hashes. A deleted key may keep working for up to
 a minute, because lookups are cached.
 
+A tenant key limited to some states reaches only those states, and only
+their pull request runs. It cannot change the tenant's retention or pull
+request settings, install the GitHub App or read the audit log, because
+those cover every state. An admin key limited to some states sees, creates
+and deletes only keys limited to states within its own: each of their globs
+must be one of its globs, or a plain state name that one of them matches.
+It cannot create agent keys.
+
 ## Endpoints
 
 | Method and path | Role | Does |
@@ -50,7 +58,7 @@ a minute, because lookups are cached.
 | `GET, POST /tenants/{t}/keys` `{name, role, states}`, `DELETE /tenants/{t}/keys/{id}` | admin | manage tenant keys; the secret is returned once. Role `agent` with `repos` (1 to 50 OWNER/REPO globs, matched case-insensitively) makes an agent key |
 | `GET, PUT /tenants/{t}/retention` | viewer, admin | the tenant's retention policy |
 | `GET /tenants/{t}/states[?deleted=true]` | viewer | the tenant's states and workspaces |
-| `GET /tenants/{t}/audit[?limit=&before=]` | admin | audit log, newest first |
+| `GET /tenants/{t}/audit[?limit=&before=]` | admin | audit log, newest first; see below |
 | `GET /tenants/{t}/resources` | viewer | search every state; see below |
 | `GET /tenants/{t}/resources/summary[?state=GLOB]` | viewer | instance counts by type, module, provider and state |
 | `GET /states/{t}/{s}/{w}` | viewer | metadata of one state |
@@ -78,7 +86,7 @@ a minute, because lookups are cached.
 | `GET /tenants/{t}/github` | admin | the GitHub App and the tenant's installations |
 | `POST /tenants/{t}/github/install` `{account}` | admin | a link that installs the App on a GitHub account for the tenant |
 | `GET /tenants/{t}/github/workflow` | admin | the workflow file for repositories |
-| `GET /tenants/{t}/runs[?repo=&pr=&limit=]`, `GET /tenants/{t}/runs/{id}` | viewer | pull request runs, newest first |
+| `GET /tenants/{t}/runs[?repo=&pr=&limit=]`, `GET /tenants/{t}/runs/{id}` | viewer | pull request runs, newest first, with the `state` and `workspace` each runs on |
 | `GET /runner.js` | none | the runner that pull request jobs run with `node`, with its dependencies bundled; the `x-tofugraph-sha256` header gives its SHA-256 |
 | `POST /tenants/{t}/runs/{id}/claim` | GitHub OIDC token or agent key | claim a run; returns a run token, and for an agent a read-only GitHub token and tarball URL for the run's commit |
 | `GET /agent/runs` | agent key | the runs waiting for this agent |
@@ -110,6 +118,15 @@ started, may stand for resources that now exist. `abort` refuses it with
 discarded state stays readable for 30 days. Such a transaction never
 expires either: once its time is up it is kept open, with its reservations,
 and its `attention` field says why.
+
+### Audit log
+
+The tenant's audit log records changes to the tenant (keys, retention, pull
+request settings, GitHub installations, `tofugraph unlock` and `tofugraph
+apply` comments) and these actions on its states, with the state and
+workspace as the target: `state.delete`, `state.prune`, `state.retention`,
+`state.force_unlock` (a lock released by a key that did not take it) and `tx.abort` (a transaction aborted by a key other
+than its owner, or with what an apply left discarded).
 
 ## Searching resources
 

@@ -340,7 +340,7 @@ export class TenantDO extends DurableObject<Env> {
     return this.wrap(() => this.orch.report(id, r));
   }
 
-  async listRuns(q: { repo?: string | null; number?: number; limit: number }) {
+  async listRuns(q: { repo?: string | null; number?: number; limit: number; states?: string[] | null }) {
     return this.orch.listRuns(q).map(runView);
   }
 

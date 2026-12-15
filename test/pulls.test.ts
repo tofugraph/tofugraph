@@ -249,6 +249,15 @@ describe.skipIf(!BIN)("pull requests", () => {
     expect((await backend(`${token}#${theirs}`)).status).toBe(403);
     expect((await api("GET", `${S}/transactions/${theirs}`, adminKey)).status).toBe(200);
     expect((await api("POST", `${S}/transactions/${theirs}/abort`, adminKey, {})).status).toBe(200);
+    // A key limited to other states sees none of this state's runs.
+    const newKey = async (name: string, states: string[]) => (await api<{ secret: string }>("POST", "/api/v1/tenants/acme/keys", adminKey, { name, role: "viewer", states })).body.secret;
+    const elsewhere = await newKey("elsewhere", ["other*"]);
+    const here = await newKey("here", ["ap?"]);
+    expect((await api<{ runs: unknown[] }>("GET", "/api/v1/tenants/acme/runs", elsewhere)).body.runs).toEqual([]);
+    expect((await api("GET", `/api/v1/tenants/acme/runs/${id}`, elsewhere)).status).toBe(404);
+    const seen = await api<{ runs: { id: string; state: string; workspace: string }[] }>("GET", "/api/v1/tenants/acme/runs?limit=1", here);
+    expect(seen.body.runs).toEqual([expect.objectContaining({ id, state: "app", workspace: "default" })]);
+    expect((await api("GET", `/api/v1/tenants/acme/runs/${id}`, here)).status).toBe(200);
     expect((await api("POST", `/api/v1/tenants/acme/runs/${id}/report`, token, { ok: false, error: "stopped by the test" })).status).toBe(200);
     // The token ends with the run.
     expect((await api("GET", "/api/v1/whoami", token)).status).toBe(401);

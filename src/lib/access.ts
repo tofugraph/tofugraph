@@ -29,6 +29,28 @@ export function pathSegments(path: string): string[] {
   return raw.map(pathSegment);
 }
 
+/**
+ * A state object names an action that belongs in the tenant's audit log in
+ * this response header: deleting or pruning the state, changing its
+ * retention, releasing another key's lock, and aborting another key's
+ * transaction. The Worker records the action for the key that asked and
+ * removes the header. The orchestrator's own calls are not recorded.
+ */
+export const AUDIT_HEADER = "x-tg-audit";
+
+export function auditHeader(action: string, detail: string): string {
+  return encodeURIComponent(JSON.stringify({ action, detail: detail.slice(0, 1000) }));
+}
+
+export function readAuditHeader(v: string): { action: string; detail: string } | null {
+  try {
+    const a = JSON.parse(decodeURIComponent(v)) as { action?: unknown; detail?: unknown };
+    return typeof a.action === "string" && typeof a.detail === "string" ? { action: a.action, detail: a.detail } : null;
+  } catch {
+    return null;
+  }
+}
+
 /** A transaction id, as sent after the # of a KEY#TXID password. */
 const TX_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
