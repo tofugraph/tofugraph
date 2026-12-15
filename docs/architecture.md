@@ -66,12 +66,23 @@ It also runs the tenant's [pull requests](pull-requests.md): `pulls` (head
 commit, parsed `.tofugraph.yml`, the comment and statuses last written),
 `runs` (one row per plan or apply, with its executor, its transaction, a
 hash of its run token and its deadline), `orch_config` (the tenant's
-settings), `deliveries` (webhook ids of the last day, so a redelivery is
-ignored) and `agents` (each agent key's repositories and when it was last seen). Self-hosted
-agents hold hibernatable WebSockets to the TenantDO, which pushes queued
-runs to them; an idle connection costs no Durable Object duration.
-GitHub events for one tenant are handled one at a time. The object's alarm
-fires at the earliest run deadline and fails runs that stopped reporting.
+settings), `events` (webhook deliveries not handled yet), `deliveries` (ids
+of the deliveries handled in the last three days, so a redelivery is
+ignored) and `agents` (each agent key's repositories and when it was last
+seen). Self-hosted agents hold hibernatable WebSockets to the TenantDO,
+which pushes queued runs to them; an idle connection costs no Durable
+Object duration.
+
+A webhook delivery is stored before the server answers GitHub, then
+handled. GitHub events for one tenant are handled one at a time. A delivery
+that fails, for example because GitHub's API is down, is tried again after
+1, 2, 4 and up to 30 minutes, 8 times in all (the Worker variable
+`TOFUGRAPH_EVENT_RETRY_SECONDS` sets the first wait). Later deliveries about
+the same pull request wait for it, so they are handled in the order they
+came. A delivery that still fails, or that GitHub refused with 400, 404, 410
+or 422, is dropped and logged; GitHub's Redeliver button sends it again.
+The object's alarm fires at the earliest run deadline or retry, fails runs
+that stopped reporting and retries deliveries.
 
 ## RootDO
 

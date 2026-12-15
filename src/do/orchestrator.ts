@@ -44,6 +44,8 @@ CREATE INDEX IF NOT EXISTS runs_by_pull ON runs (repo, number, created_at);
 CREATE INDEX IF NOT EXISTS runs_by_token ON runs (token_hash);
 CREATE INDEX IF NOT EXISTS runs_by_deadline ON runs (deadline);
 CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS events (delivery TEXT PRIMARY KEY, key TEXT NOT NULL, name TEXT NOT NULL, payload TEXT NOT NULL,
+  attempts INTEGER NOT NULL, next_at INTEGER NOT NULL, received_at INTEGER NOT NULL, error TEXT);
 CREATE INDEX IF NOT EXISTS runs_by_status ON runs (status, executor);
 CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, name TEXT NOT NULL, repos TEXT NOT NULL, last_seen INTEGER NOT NULL);
 `;
@@ -97,6 +99,15 @@ export const MAX_RUN = 6 * 60 * MIN;
 /** How long the token of an apply that timed out keeps working for its own transaction, in case the job is still running. */
 const LATE_APPLY = 24 * 60 * MIN;
 const OUTPUT_MAX = 64 * 1024;
+/** How often a webhook delivery is tried before it is dropped; GitHub's Redeliver can bring it back. */
+const EVENT_ATTEMPTS = 8;
+/** The first wait before a failed delivery is tried again; it doubles each time, up to EVENT_RETRY_MAX. */
+const EVENT_RETRY = MIN;
+const EVENT_RETRY_MAX = 30 * MIN;
+/** How long a handled delivery id is remembered, so that a redelivery of it is ignored. GitHub redelivers up to 3 days back. */
+const DELIVERY_MEMORY = 3 * 24 * 60 * MIN;
+/** Largest payload kept for retries; larger ones are handled once. */
+const EVENT_PAYLOAD_MAX = 1024 * 1024;
 const MAX_CHANGED_FILES_PAGES = 30;
 const ACTIVE: RunStatus[] = ["waiting", "dispatched", "running"];
 
@@ -215,6 +226,43 @@ export interface Event {
   payload: Record<string, unknown>;
 }
 
+type EventRow = {
+  delivery: string;
+  key: string;
+  name: string;
+  payload: string;
+  attempts: number;
+  next_at: number;
+  received_at: number;
+  error: string | null;
+};
+
+/**
+ * What a delivery is about, so that deliveries about one pull request are handled in order; null for the ones
+ * that are ignored, which are not stored.
+ */
+export function eventKey(e: Event): string | null {
+  const p = e.payload;
+  const repo = (p.repository as { full_name?: string } | undefined)?.full_name;
+  if (!(p.installation as { id?: number } | undefined)?.id || !repo) return null;
+  if (e.name === "pull_request" && ["opened", "reopened", "synchronize", "closed"].includes(p.action as string)) {
+    return `${repo}#${(p.pull_request as { number: number }).number}`;
+  }
+  if (e.name === "issue_comment" && p.action === "created") {
+    const issue = p.issue as { number: number; pull_request?: unknown };
+    const comment = p.comment as { body: string; user: { type: string } };
+    if (!issue.pull_request || comment.user.type === "Bot" || !parseCommand(comment.body)) return null;
+    return `${repo}#${issue.number}`;
+  }
+  if (e.name === "workflow_run" && p.action === "completed") return `${repo} run ${(p.workflow_run as { id: number }).id}`;
+  return null;
+}
+
+/** A failure that a retry cannot fix: GitHub refused the request itself. */
+function permanentFailure(err: unknown): boolean {
+  return err instanceof GitHubError && [400, 404, 410, 422].includes(err.status);
+}
+
 const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
 
 export function runView(r: RunRow) {
@@ -306,19 +354,74 @@ export class Orchestrator {
 
   // ---- events ----------------------------------------------------------------
 
-  /** Accepts a webhook delivery. The work continues after this returns, one delivery at a time. */
+  /**
+   * Accepts a webhook delivery. It is stored before this returns and handled afterwards, one at a time; a delivery
+   * that fails is tried again from the alarm, and only a handled one counts as delivered.
+   */
   async event(delivery: string, e: Event): Promise<void> {
+    const key = eventKey(e);
+    if (key === null) return;
     const now = Date.now();
-    if (delivery) {
-      if (this.sql.exec("SELECT 1 FROM deliveries WHERE id = ?", delivery).toArray().length) return;
-      this.sql.exec("INSERT INTO deliveries (id, at) VALUES (?, ?)", delivery, now);
-      this.sql.exec("DELETE FROM deliveries WHERE at < ?", now - 24 * 60 * MIN);
+    const id = delivery || `local-${randomId(9)}`;
+    if (this.sql.exec("SELECT 1 FROM deliveries WHERE id = ? UNION ALL SELECT 1 FROM events WHERE delivery = ?", id, id).toArray().length) return;
+    const payload = JSON.stringify(e.payload);
+    if (payload.length > EVENT_PAYLOAD_MAX) {
+      console.error("github event", e.name, id, `payload of ${payload.length} bytes is handled once, without retries`);
+      this.ctx.waitUntil(this.serialize(() => this.handle(e, false)).catch((err) => console.error("github event", e.name, id, err)));
+      return;
     }
-    const work = this.serialize(() => this.handle(e)).catch((err) => console.error("github event", e.name, err));
-    this.ctx.waitUntil(work);
+    this.sql.exec(
+      "INSERT INTO events (delivery, key, name, payload, attempts, next_at, received_at, error) VALUES (?, ?, ?, ?, 0, ?, ?, NULL)",
+      id, key, e.name, payload, now, now,
+    );
+    // The alarm picks the delivery up if this object is evicted before it is handled.
+    this.armAlarm();
+    this.ctx.waitUntil(this.serialize(() => this.drainEvents()).catch((err) => console.error("github events", err)));
   }
 
-  private async handle(e: Event): Promise<void> {
+  /**
+   * Handles the stored deliveries that are due, oldest first. A delivery waits while an earlier one about the same
+   * pull request waits for a retry, so that a pull request's events are handled in the order GitHub sent them.
+   * Call only from inside serialize.
+   */
+  private async drainEvents(): Promise<void> {
+    const rows = this.sql.exec<EventRow>("SELECT * FROM events ORDER BY received_at, rowid").toArray();
+    const waiting = new Set<string>();
+    for (const ev of rows) {
+      if (waiting.has(ev.key)) continue;
+      if (ev.next_at > Date.now()) {
+        waiting.add(ev.key);
+        continue;
+      }
+      try {
+        await this.handle({ name: ev.name, payload: JSON.parse(ev.payload) as Record<string, unknown> }, ev.attempts > 0);
+        this.sql.exec("DELETE FROM events WHERE delivery = ?", ev.delivery);
+        this.sql.exec("INSERT INTO deliveries (id, at) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET at = excluded.at", ev.delivery, Date.now());
+      } catch (err) {
+        const attempts = ev.attempts + 1;
+        const msg = (err instanceof Error ? err.message : String(err)).slice(0, 500);
+        if (attempts >= EVENT_ATTEMPTS || permanentFailure(err)) {
+          console.error("github event", ev.name, ev.delivery, `dropped after ${attempts} attempts:`, msg);
+          this.sql.exec("DELETE FROM events WHERE delivery = ?", ev.delivery);
+          continue;
+        }
+        console.error("github event", ev.name, ev.delivery, `attempt ${attempts} failed, will retry:`, msg);
+        this.sql.exec("UPDATE events SET attempts = ?, next_at = ?, error = ? WHERE delivery = ?", attempts, Date.now() + this.eventRetryDelay(attempts), msg, ev.delivery);
+        waiting.add(ev.key);
+      }
+    }
+    this.sql.exec("DELETE FROM deliveries WHERE at < ?", Date.now() - DELIVERY_MEMORY);
+    this.armAlarm();
+  }
+
+  private eventRetryDelay(attempts: number): number {
+    const s = Number(this.env.TOFUGRAPH_EVENT_RETRY_SECONDS);
+    const first = Number.isFinite(s) && s > 0 ? s * 1000 : EVENT_RETRY;
+    return Math.min(first * 2 ** (attempts - 1), Math.max(EVENT_RETRY_MAX, first));
+  }
+
+  /** Handles one delivery. retry says an earlier attempt failed part way, so a pull request's plans are made afresh. */
+  private async handle(e: Event, retry: boolean): Promise<void> {
     const p = e.payload;
     const installation = (p.installation as { id?: number } | undefined)?.id;
     const repo = p.repository as Repo | undefined;
@@ -327,7 +430,7 @@ export class Orchestrator {
     if (e.name === "pull_request") {
       const pr = p.pull_request as PullPayload;
       const action = p.action as string;
-      if (["opened", "reopened", "synchronize"].includes(action)) await this.refresh(installation, repo, pr, "autoplan", action === "reopened");
+      if (["opened", "reopened", "synchronize"].includes(action)) await this.refresh(installation, repo, pr, "autoplan", action === "reopened" || retry);
       else if (action === "closed") await this.closed(installation, repo, pr);
     } else if (e.name === "issue_comment" && p.action === "created") {
       const issue = p.issue as { number: number; pull_request?: unknown };
@@ -1298,7 +1401,9 @@ export class Orchestrator {
   // ---- timeouts -----------------------------------------------------------------
 
   private armAlarm(): void {
-    const next = this.sql.exec<{ t: number | null }>("SELECT MIN(deadline) AS t FROM runs WHERE deadline IS NOT NULL").one().t;
+    const run = this.sql.exec<{ t: number | null }>("SELECT MIN(deadline) AS t FROM runs WHERE deadline IS NOT NULL").one().t;
+    const event = this.sql.exec<{ t: number | null }>("SELECT MIN(next_at) AS t FROM events").one().t;
+    const next = run === null ? event : event === null ? run : Math.min(run, event);
     if (next === null) return;
     this.ctx.waitUntil(
       (async () => {
@@ -1349,6 +1454,7 @@ export class Orchestrator {
           console.error("failing run", r.id, e);
         }
       }
+      await this.drainEvents();
     });
     this.armAlarm();
   }

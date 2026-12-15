@@ -65,6 +65,8 @@ export class FakeGitHub {
   private nextComment = 1000;
   private nextRun = 5000;
   requests: string[] = [];
+  /** While set, every API request gets 503, as during a GitHub outage. */
+  outage = false;
 
   async start(): Promise<void> {
     this.server = createServer((req, res) => {
@@ -123,6 +125,7 @@ export class FakeGitHub {
     const path = u.pathname;
     const m = req.method ?? "GET";
     this.requests.push(`${m} ${path}`);
+    if (this.outage) return this.send(res, 503, { message: "Service Unavailable" });
     if (path === "/.well-known/jwks") {
       const jwk = this.oidcKey.publicKey.export({ format: "jwk" });
       return this.send(res, 200, { keys: [{ ...jwk, kid: "k1", alg: "RS256", use: "sig" }] });
@@ -267,12 +270,18 @@ export class FakeGitHub {
   }
 
   /** Sends a webhook to the server, signed like GitHub does. */
-  async webhook(serverUrl: string, event: string, payload: Record<string, unknown>, repository: { full_name: string; id: number; default_branch: string } = this.repo): Promise<Response> {
+  async webhook(
+    serverUrl: string,
+    event: string,
+    payload: Record<string, unknown>,
+    repository: { full_name: string; id: number; default_branch: string } = this.repo,
+    delivery = randomBytes(8).toString("hex"),
+  ): Promise<Response> {
     const body = JSON.stringify({ ...payload, repository, installation: { id: this.installation } });
     const sig = "sha256=" + createHmac("sha256", this.webhookSecret).update(body).digest("hex");
     return fetch(`${serverUrl}/github/webhook`, {
       method: "POST",
-      headers: { "x-github-event": event, "x-github-delivery": randomBytes(8).toString("hex"), "x-hub-signature-256": sig, "content-type": "application/json" },
+      headers: { "x-github-event": event, "x-github-delivery": delivery, "x-hub-signature-256": sig, "content-type": "application/json" },
       body,
     });
   }
