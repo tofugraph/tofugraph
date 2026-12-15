@@ -3,12 +3,15 @@
 // repositories its agent key covers, and polls once a minute in case a
 // message was lost. For each run it claims, it downloads the commit with
 // the read-only GitHub token that comes with the claim and starts
-// "tofugraph runner" on it in a fresh directory.
+// "tofugraph runner" on it in a fresh directory, optionally as another user.
 
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, createWriteStream, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { UsageError } from "./client";
 import { runApiPath, type ClaimedRun } from "./runner";
 
@@ -21,6 +24,13 @@ export interface Offer {
   command: string;
 }
 
+/** The user runs are started as, with --run-as. */
+export interface RunAs {
+  name: string;
+  uid: number;
+  gid: number;
+}
+
 export interface AgentOptions {
   url: string;
   key: string;
@@ -29,15 +39,32 @@ export interface AgentOptions {
   /** Where runs are checked out; a fresh directory under it per run. */
   workDir?: string;
   env?: NodeJS.ProcessEnv;
+  /** Start the runner as this user. The agent must run as root. */
+  runAs?: RunAs;
   /** The command that starts "tofugraph runner"; the default re-runs this program. */
   runnerCommand?: string[];
   pollMs?: number;
+  /** Set false to only poll. */
+  websocket?: boolean;
 }
 
 const PING_MS = 30_000;
 const POLL_MS = 60_000;
-/** Variables the agent's runs never see. The runs execute pull request code. */
-const PRIVATE_ENV = ["TOFUGRAPH_API_KEY", "TOFUGRAPH_AGENT_KEY"];
+/** Variables the runs never see. The runs execute pull request code. */
+const PRIVATE_ENV = ["TOFUGRAPH_API_KEY", "TOFUGRAPH_AGENT_KEY", "TOFUGRAPH_AGENT_KEY_FILE"];
+/** A WebSocket close code the server uses when the agent key was deleted. */
+const KEY_DELETED = 4001;
+
+/** Looks up a user for --run-as. */
+export function lookupUser(name: string): RunAs {
+  const id = (flag: string) => {
+    const r = spawnSync("id", [flag, name], { encoding: "utf8" });
+    const n = Number(r.stdout.trim());
+    if (r.status !== 0 || r.stdout.trim() === "" || !Number.isInteger(n)) throw new UsageError(`--run-as: no such user ${name}`);
+    return n;
+  };
+  return { name, uid: id("-u"), gid: id("-g") };
+}
 
 export class Agent {
   private readonly base: string;
@@ -48,26 +75,38 @@ export class Agent {
   private stopping = false;
   private retryMs = 1000;
   private announced = false;
+  private finish!: (e?: Error) => void;
+  /** Settles when the agent has stopped: resolves after stop(), rejects when the server refuses its key. */
+  readonly done: Promise<void>;
 
   constructor(private readonly o: AgentOptions) {
     if (!/^tgk_.+_[A-Za-z0-9_-]{43}$/.test(o.key)) throw new UsageError("the agent needs an agent key (tgk_…); create one with: tofugraph keys create --agent");
     if (!Number.isInteger(o.concurrency) || o.concurrency < 1) throw new UsageError("--concurrency must be at least 1");
+    if (o.runAs && process.getuid?.() !== 0) throw new UsageError("--run-as needs the agent to run as root");
     this.base = o.url.replace(/\/+$/, "");
+    this.done = new Promise<void>((resolve, reject) => {
+      this.finish = (e) => (e ? reject(e) : resolve());
+    });
+    // Callers that only await stop() must not see an unhandled rejection.
+    this.done.catch(() => undefined);
   }
 
-  /** Runs until stop() is called. */
+  /** Starts taking runs. Throws when the server refuses the key. */
   async start(): Promise<void> {
     await this.poll(true);
-    this.connect();
+    if (this.o.websocket !== false) this.connect();
     this.timers.push(setInterval(() => void this.poll(false), this.o.pollMs ?? POLL_MS));
   }
 
   /** Stops taking runs, then waits for the runs in progress to finish. */
-  async stop(): Promise<void> {
-    this.stopping = true;
-    for (const t of this.timers) clearInterval(t);
-    this.ws?.close(1000, "agent stopping");
+  async stop(error?: Error): Promise<void> {
+    if (!this.stopping) {
+      this.stopping = true;
+      for (const t of this.timers) clearInterval(t);
+      this.ws?.close(1000, "agent stopping");
+    }
     await Promise.allSettled([...this.active.values()]);
+    this.finish(error);
   }
 
   get running(): number {
@@ -78,13 +117,24 @@ export class Agent {
     return { authorization: `Bearer ${this.o.key}` };
   }
 
+  /** The key was deleted or is not an agent key: finish the runs in progress and stop. */
+  private refused(why: string): void {
+    if (this.stopping) return;
+    this.o.log(`tofugraph agent: ${why}; stopping`);
+    void this.stop(new Error(why));
+  }
+
   private async poll(first: boolean): Promise<void> {
     if (this.stopping) return;
     try {
       const res = await fetch(`${this.base}/api/v1/agent/runs`, { headers: this.headers() });
       const body = (await res.json().catch(() => ({}))) as { error?: string; tenant?: string; agent?: string; runs?: Offer[] };
+      if (res.status === 401) {
+        if (first) throw new UsageError(`the server refused the agent key: ${body.error ?? ""}`);
+        return this.refused("the server no longer accepts the agent key");
+      }
       if (!res.ok) {
-        if (first) throw new UsageError(`the server refused the agent key: ${res.status} ${body.error ?? ""}`);
+        if (first) throw new Error(`polling for runs: ${res.status} ${body.error ?? ""}`);
         this.o.log(`tofugraph agent: polling for runs: ${res.status} ${body.error ?? ""}`);
         return;
       }
@@ -105,6 +155,7 @@ export class Agent {
       this.o.log("tofugraph agent: WebSocket is not available in this Node.js; polling only");
       return;
     }
+    // Node's WebSocket takes headers in its second argument.
     const ws = new WebSocket(`${this.base.replace(/^http/, "ws")}/api/v1/agent/connect`, { headers: this.headers() } as unknown as string[]);
     this.ws = ws;
     let ping: NodeJS.Timeout | undefined;
@@ -125,7 +176,7 @@ export class Agent {
       clearInterval(ping);
       if (this.ws === ws) this.ws = null;
       if (this.stopping) return;
-      if (ev.code === 4001) this.o.log(`tofugraph agent: ${ev.reason}`);
+      if (ev.code === KEY_DELETED) return this.refused(ev.reason || "the agent key was deleted");
       // Reconnect with backoff; the poll covers the gap.
       setTimeout(() => this.connect(), this.retryMs).unref();
       this.retryMs = Math.min(this.retryMs * 2, 60_000);
@@ -154,59 +205,93 @@ export class Agent {
 
   /** Claims a run, checks out its commit and runs it. A run another agent took is skipped. */
   private async take(offer: Offer): Promise<void> {
-    const [tenant, id] = offer.run.split("/") as [string, string];
-    const res = await fetch(`${this.base}${runApiPath(tenant, id)}/claim`, { method: "POST", headers: { ...this.headers(), "content-type": "application/json" }, body: "{}" });
-    if (res.status === 409 || res.status === 404) return; // Taken, cancelled or gone.
-    if (!res.ok) throw new Error(`claiming: ${res.status} ${((await res.json().catch(() => ({}))) as { error?: string }).error ?? ""}`);
-    const claimed = (await res.json()) as ClaimedRun;
-    const label = `${offer.repo}#${offer.number} ${offer.project} ${offer.command}`;
-    this.o.log(`tofugraph agent: ${label}: claimed run ${offer.run}`);
-
+    // What can fail before the run starts is done before the claim, so a
+    // broken agent does not take runs it cannot run.
     const root = this.o.workDir ?? tmpdir();
     mkdirSync(root, { recursive: true });
     const dir = mkdtempSync(join(root, "tofugraph-run-"));
     try {
-      const src = join(dir, "src");
+      const [tenant, id] = offer.run.split("/") as [string, string];
+      const res = await fetch(`${this.base}${runApiPath(tenant, id)}/claim`, { method: "POST", headers: { ...this.headers(), "content-type": "application/json" }, body: "{}" });
+      if (res.status === 409 || res.status === 404) return; // Taken, cancelled or gone.
+      if (res.status === 401) return this.refused("the server no longer accepts the agent key");
+      if (!res.ok) throw new Error(`claiming: ${res.status} ${((await res.json().catch(() => ({}))) as { error?: string }).error ?? ""}`);
+      const claimed = (await res.json()) as ClaimedRun;
+      const label = `${offer.repo}#${offer.number} ${offer.project} ${offer.command}`;
+      this.o.log(`tofugraph agent: ${label}: claimed run ${offer.run}`);
+      // From here on every failure is reported, so the run fails at once instead of timing out.
+      let failure: string | null;
       try {
-        await download(claimed, dir, src);
+        failure = await this.runClaimed(claimed, dir, label);
       } catch (e) {
-        await this.reportFailure(claimed, `downloading ${claimed.run.repo} at ${claimed.run.sha}: ${(e as Error).message}`);
-        throw e;
+        failure = (e as Error).message;
       }
-      // The runner reads the claim from a file only it can read, then deletes it.
-      const { checkout: _checkout, ...forRunner } = claimed;
-      const claimFile = join(dir, "claim.json");
-      writeFileSync(claimFile, JSON.stringify(forRunner), { mode: 0o600 });
-      const code = await this.spawnRunner(claimFile, src, label);
-      this.o.log(`tofugraph agent: ${label}: ${code === 0 ? "done" : `failed (exit ${code})`}`);
+      if (failure) {
+        this.o.log(`tofugraph agent: ${label}: ${failure}`);
+        await this.reportFailure(claimed, failure);
+      } else {
+        this.o.log(`tofugraph agent: ${label}: done`);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   }
 
-  private spawnRunner(claimFile: string, cwd: string, label: string): Promise<number> {
+  /** Runs a claimed run. Returns null on success, or why it failed. */
+  private async runClaimed(claimed: ClaimedRun, dir: string, label: string): Promise<string | null> {
+    const src = join(dir, "src");
+    const home = join(dir, "home");
+    try {
+      await download(claimed, dir, src);
+    } catch (e) {
+      return `downloading ${claimed.run.repo} at ${claimed.run.sha}: ${(e as Error).message}`;
+    }
+    mkdirSync(home);
+    if (this.o.runAs) {
+      // The run's user may pass through the run directory, and owns only its checkout and home.
+      chmodSync(dir, 0o711);
+      const r = spawnSync("chown", ["-R", `${this.o.runAs.uid}:${this.o.runAs.gid}`, src, home], { encoding: "utf8" });
+      if (r.status !== 0) return `chown to ${this.o.runAs.name}: ${r.stderr || r.error?.message}`;
+    }
+    const { checkout: _checkout, ...forRunner } = claimed;
+    const result = await this.spawnRunner(JSON.stringify(forRunner), src, home, label);
+    // A runner that reported a failure exits non-zero too; the server ignores a second report.
+    return result === 0 ? null : typeof result === "string" ? result : `the runner exited with code ${result}`;
+  }
+
+  /** Starts the runner on a claim. Resolves to its exit code, or to why it did not finish. */
+  private spawnRunner(claim: string, cwd: string, home: string, label: string): Promise<number | string> {
     const env: NodeJS.ProcessEnv = { ...(this.o.env ?? process.env), TOFUGRAPH_URL: this.base };
     for (const k of PRIVATE_ENV) delete env[k];
+    if (this.o.runAs) Object.assign(env, { HOME: home, USER: this.o.runAs.name, LOGNAME: this.o.runAs.name });
     const [cmd, ...args] = this.o.runnerCommand ?? [process.execPath, process.argv[1]!];
     return new Promise((done) => {
-      const child = spawn(cmd!, [...args, "runner", "--claimed", claimFile], { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
-      const prefix = (chunk: Buffer, rest: { s: string }) => {
+      // Its own process group: a Ctrl-C or a service stop meant for the agent does not reach the run.
+      const child = spawn(cmd!, [...args, "runner", "--claimed", "-"], {
+        cwd,
+        env,
+        detached: true,
+        stdio: ["pipe", "pipe", "pipe"],
+        ...(this.o.runAs ? { uid: this.o.runAs.uid, gid: this.o.runAs.gid } : {}),
+      });
+      // The claim, with its run token, goes over stdin, never to a file or the command line.
+      child.stdin.on("error", () => undefined);
+      child.stdin.end(claim);
+      const lines = (chunk: Buffer, rest: { s: string }) => {
         rest.s += chunk.toString("utf8");
-        const lines = rest.s.split("\n");
-        rest.s = lines.pop()!;
-        for (const l of lines) this.o.log(`[${label}] ${l}`);
+        const all = rest.s.split("\n");
+        rest.s = all.pop()!;
+        for (const l of all) this.o.log(`[${label}] ${l}`);
       };
       const out = { s: "" };
       const errs = { s: "" };
-      child.stdout.on("data", (c: Buffer) => prefix(c, out));
-      child.stderr.on("data", (c: Buffer) => prefix(c, errs));
-      child.on("error", (e) => {
-        this.o.log(`[${label}] ${e.message}`);
-        done(-1);
-      });
-      child.on("close", (code) => {
+      child.stdout.on("data", (c: Buffer) => lines(c, out));
+      child.stderr.on("data", (c: Buffer) => lines(c, errs));
+      let failed: string | null = null;
+      child.on("error", (e) => (failed = `the runner could not start: ${e.message}`));
+      child.on("close", (code, signal) => {
         for (const r of [out, errs]) if (r.s) this.o.log(`[${label}] ${r.s}`);
-        done(code ?? -1);
+        done(failed ?? (signal ? `the runner was killed by ${signal}` : (code ?? -1)));
       });
     });
   }
@@ -215,21 +300,26 @@ export class Agent {
     await fetch(`${this.base}${runApiPath(c.run.tenant, c.run.id)}/report`, {
       method: "POST",
       headers: { authorization: `Bearer ${c.token}`, "content-type": "application/json" },
-      body: JSON.stringify({ ok: false, error }),
+      body: JSON.stringify({ ok: false, error: `tofugraph agent: ${error}` }),
     }).catch(() => undefined);
   }
 }
 
-/** Downloads the run's commit as a tarball and unpacks it into src. */
+/** Downloads the run's commit as a tarball, streaming it to disk, and unpacks it into src. */
 async function download(c: ClaimedRun, dir: string, src: string): Promise<void> {
   if (!c.checkout) throw new Error("the server sent no checkout for this run");
   const res = await fetch(c.checkout.tarball_url, { headers: { authorization: `token ${c.checkout.token}`, accept: "application/vnd.github+json" } });
-  if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 200)}`);
+  if (!res.ok || !res.body) throw new Error(`${res.status} ${(await res.text()).slice(0, 200)}`);
   const tarball = join(dir, "src.tar.gz");
-  writeFileSync(tarball, new Uint8Array(await res.arrayBuffer()), { mode: 0o600 });
+  await pipeline(Readable.fromWeb(res.body as WebReadableStream<Uint8Array>), createWriteStream(tarball, { mode: 0o600 }));
   mkdirSync(src);
   // GitHub's tarballs hold one top-level directory, OWNER-REPO-SHA.
-  const r = spawnSync("tar", ["-xzf", tarball, "-C", src, "--strip-components=1"], { encoding: "utf8" });
-  if (r.status !== 0) throw new Error(`unpacking: ${r.error?.message ?? r.stderr}`);
+  await new Promise<void>((resolve, reject) => {
+    const tar = spawn("tar", ["-xzf", tarball, "-C", src, "--strip-components=1"], { stdio: ["ignore", "ignore", "pipe"] });
+    let stderr = "";
+    tar.stderr.on("data", (d: Buffer) => (stderr += d));
+    tar.on("error", reject);
+    tar.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`unpacking: ${stderr.trim() || `tar exited with ${code}`}`))));
+  });
   rmSync(tarball);
 }

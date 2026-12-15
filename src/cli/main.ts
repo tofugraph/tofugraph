@@ -1,12 +1,12 @@
 // The tofugraph command.
 
-import { readFileSync, rmSync } from "node:fs";
+import { readFileSync, rmSync, statSync } from "node:fs";
 import { Command, Option } from "commander";
 import { refString } from "../lib/names";
 import { ApiError, type Connection, UsageError, apiStatePath, connect, statePath, tenantOf } from "./client";
 import { deploy } from "./deploy";
 import { Runner, type Tx, readPlanFile, tfCommand } from "./run";
-import { Agent } from "./agent";
+import { Agent, lookupUser } from "./agent";
 import { executeRun, runRunner, type ClaimedRun } from "./runner";
 
 declare const __VERSION__: string;
@@ -514,9 +514,12 @@ program
     const url = process.env.TOFUGRAPH_URL;
     if (!url) throw new UsageError("set TOFUGRAPH_URL to the server's URL");
     if (o.claimed) {
-      const claimed = JSON.parse(readFileSync(o.claimed, "utf8")) as ClaimedRun;
-      rmSync(o.claimed);
-      return executeRun(claimed, { url, log: err });
+      // tofugraph agent passes the claim on stdin and runs this in its own process group. Signals
+      // that stop the agent must not stop a plan or apply halfway; the agent waits for it instead.
+      const claimed = JSON.parse(readFileSync(o.claimed === "-" ? 0 : o.claimed, "utf8")) as ClaimedRun;
+      if (o.claimed !== "-") rmSync(o.claimed);
+      for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(sig, () => err(`tofugraph runner: ignoring ${sig}; the run continues`));
+      return executeRun(claimed, { url, log: err, verifyCheckout: false });
     }
     const run = o.run ?? process.env.TOFUGRAPH_RUN;
     if (!run) throw new UsageError("set TOFUGRAPH_RUN or pass --run");
@@ -526,26 +529,34 @@ program
 program
   .command("agent")
   .description("run pull request plans and applies on this machine, for repositories with runner: agent")
-  .option("--key <key>", "the agent key (default: TOFUGRAPH_AGENT_KEY)")
+  .option("--key-file <file>", "a file holding the agent key (default: TOFUGRAPH_AGENT_KEY_FILE)")
   .option("--concurrency <n>", "how many runs at once", int("--concurrency"), 2)
   .option("--work-dir <dir>", "where runs are checked out (default: the system's temporary directory)")
-  .action(async (o: { key?: string; concurrency: number; workDir?: string }) => {
+  .option("--run-as <user>", "start each run as this user, so pull request code cannot read the agent key; the agent must run as root")
+  .action(async (o: { keyFile?: string; concurrency: number; workDir?: string; runAs?: string }) => {
     const url = process.env.TOFUGRAPH_URL;
     if (!url) throw new UsageError("set TOFUGRAPH_URL to the server's URL");
-    const key = o.key ?? process.env.TOFUGRAPH_AGENT_KEY;
-    if (!key) throw new UsageError("pass --key or set TOFUGRAPH_AGENT_KEY to an agent key");
-    const agent = new Agent({ url, key, concurrency: o.concurrency, workDir: o.workDir, log: err });
+    // The key is read from a file, never from the command line or the environment, where
+    // other processes could read it.
+    const file = o.keyFile ?? process.env.TOFUGRAPH_AGENT_KEY_FILE;
+    if (!file) throw new UsageError("pass --key-file or set TOFUGRAPH_AGENT_KEY_FILE to a file holding an agent key");
+    if (process.platform !== "win32" && statSync(file).mode & 0o077) err(`tofugraph agent: warning: ${file} can be read by other users; chmod 600 it`);
+    const key = readFileSync(file, "utf8").trim();
+    const agent = new Agent({ url, key, concurrency: o.concurrency, workDir: o.workDir, runAs: o.runAs ? lookupUser(o.runAs) : undefined, log: err });
     await agent.start();
-    await new Promise<void>((done) => {
-      let signals = 0;
-      const stop = () => {
-        if (++signals > 1) process.exit(130);
-        err(`tofugraph agent: stopping after ${agent.running} run(s) in progress; press Ctrl-C again to quit now`);
-        void agent.stop().then(done);
-      };
-      process.on("SIGINT", stop);
-      process.on("SIGTERM", stop);
-    });
+    let signals = 0;
+    const stop = (sig: string) => {
+      if (++signals > 1) {
+        err("tofugraph agent: quitting; runs in progress continue on their own and report when they finish");
+        process.exit(130);
+      }
+      err(`tofugraph agent: ${sig}: waiting for ${agent.running} run(s) in progress; send it again to quit now`);
+      void agent.stop();
+    };
+    process.on("SIGINT", () => stop("SIGINT"));
+    process.on("SIGTERM", () => stop("SIGTERM"));
+    // Resolves after a signal and the runs in progress; rejects when the server refuses the key.
+    await agent.done;
   });
 
 program

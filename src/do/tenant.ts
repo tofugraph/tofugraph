@@ -59,6 +59,9 @@ CREATE TABLE IF NOT EXISTS audit (seq INTEGER PRIMARY KEY AUTOINCREMENT, time IN
 /** Columns added after the tables were first created. */
 const ADDED_COLUMNS: [table: string, column: string, type: string][] = [["keys", "repos", "TEXT"]];
 
+/** Agent keys list at most this many repository globs, so the agent fits in its WebSocket's attachment. */
+const MAX_AGENT_REPOS = 50;
+
 /** Tenant keys look like tgk_<tenant>_<43 characters>. */
 export function tenantKeySecret(tenant: string): string {
   return `tgk_${tenant}_${randomSecret()}`;
@@ -137,7 +140,9 @@ export class TenantDO extends DurableObject<Env> {
     if (!agent && !isRole(role)) return { error: "role must be viewer, planner, applier, admin or agent" };
     const globs = (v: unknown) => Array.isArray(v) && v.length > 0 && v.every((s) => typeof s === "string" && s !== "" && s.length <= 200);
     if (states !== null && (agent || !globs(states))) return { error: agent ? "agent keys take repos, not states" : "states must be a list of state name globs" };
-    if (repos !== null && (!agent || !globs(repos))) return { error: agent ? "repos must be a list of OWNER/REPO globs" : "only agent keys take repos" };
+    if (repos !== null && (!agent || !globs(repos) || repos.length > MAX_AGENT_REPOS)) {
+      return { error: agent ? `repos must be a list of 1 to ${MAX_AGENT_REPOS} OWNER/REPO globs` : "only agent keys take repos" };
+    }
     if (agent) repos ??= ["*"];
     const secret = tenantKeySecret(t.name);
     const id = randomId(9);

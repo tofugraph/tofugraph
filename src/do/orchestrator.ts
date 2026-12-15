@@ -22,6 +22,7 @@ import {
   type CentralConfig,
   type Project,
   type RepoConfig,
+  type RunnerKind,
 } from "../lib/orch/config";
 import { renderComment, statuses, tail, type CommentInput, type PlanSummary, type ProjectView, type RunStatus, type RunView } from "../lib/orch/render";
 import type { GitHubApp } from "./root";
@@ -40,7 +41,8 @@ CREATE INDEX IF NOT EXISTS runs_by_pull ON runs (repo, number, created_at);
 CREATE INDEX IF NOT EXISTS runs_by_token ON runs (token_hash);
 CREATE INDEX IF NOT EXISTS runs_by_deadline ON runs (deadline);
 CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, name TEXT NOT NULL, last_seen INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS runs_by_status ON runs (status, executor);
+CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, name TEXT NOT NULL, repos TEXT NOT NULL, last_seen INTEGER NOT NULL);
 `;
 
 /** Columns added after the tables were first created. */
@@ -60,11 +62,16 @@ export interface AgentInfo {
   repos: string[];
 }
 
-export const agentServes = (a: AgentInfo, repo: string) => a.repos.some((g) => globMatch(g, repo));
+/** Whether an agent key covers a repository. GitHub names are case-insensitive, and so is this. */
+export const agentServes = (a: Pick<AgentInfo, "repos">, repo: string) => a.repos.some((g) => globMatch(g.toLowerCase(), repo.toLowerCase()));
 const LAST_SEEN_EVERY = 5 * 60_000;
+/** An agent that polled this recently counts as available. */
+const AGENT_ALIVE = 2 * LAST_SEEN_EVERY;
 
 const MIN = 60_000;
 export const CLAIM_TIMEOUT = 15 * MIN;
+/** The longest a run waits for an agent with a free slot, while one is available. */
+export const MAX_QUEUED = 6 * 60 * MIN;
 export const HEARTBEAT_TIMEOUT = 10 * MIN;
 export const MAX_RUN = 6 * 60 * MIN;
 const OUTPUT_MAX = 64 * 1024;
@@ -154,6 +161,14 @@ interface PullPayload {
 interface Repo {
   full_name: string;
   id: number;
+}
+
+interface WorkflowRun {
+  id: number;
+  path?: string;
+  display_title?: string;
+  conclusion: string;
+  html_url: string;
 }
 
 export interface Event {
@@ -280,7 +295,7 @@ export class Orchestrator {
       if (!parsed) return;
       await this.comment(installation, repo, issue.number, comment.user.login, parsed);
     } else if (e.name === "workflow_run" && p.action === "completed") {
-      await this.workflowRunCompleted(p.workflow_run as { id: number; display_title?: string; conclusion: string; html_url: string });
+      await this.workflowRunCompleted(repo, p.workflow_run as WorkflowRun);
     }
   }
 
@@ -333,6 +348,22 @@ export class Orchestrator {
     return { pull, moved: true };
   }
 
+  /**
+   * The runner of a repository, from .tofugraph.yml on the pull request's
+   * base branch, so that a pull request cannot move its own runs to another
+   * executor. Without a valid file there, the tenant's default.
+   */
+  private async baseRunner(gh: GitHub, pull: PullRow): Promise<RunnerKind> {
+    const central = this.central();
+    try {
+      const res = await gh.request("GET", `/repos/${pull.repo}/contents/${CONFIG_FILE}?ref=${encodeURIComponent(pull.base_ref)}`, undefined, "application/vnd.github.raw+json");
+      return parseRepoConfig(await res.text(), central).runner;
+    } catch (e) {
+      if ((e instanceof GitHubError && e.status === 404) || e instanceof ConfigError) return central.runner;
+      throw e;
+    }
+  }
+
   /** Reads .tofugraph.yml at the head commit. Returns null when the repository has none. */
   private async loadConfig(gh: GitHub, pull: PullRow): Promise<RepoConfig | null> {
     let text: string;
@@ -351,6 +382,7 @@ export class Orchestrator {
       const cfg = parseRepoConfig(text, this.central());
       const central = this.central();
       for (const p of cfg.projects) if (!stateAllowed(central, p.state)) throw new ConfigError(`project ${p.name}: state ${p.state} is not allowed in this tenant`);
+      cfg.runner = await this.baseRunner(gh, pull);
       pull.config = JSON.stringify(cfg);
       pull.config_error = null;
       return cfg;
@@ -659,9 +691,15 @@ export class Orchestrator {
 
   /** Hands a run to its executor: starts the workflow, or offers the run to the connected agents. */
   private async dispatch(pull: PullRow, r: RunRow): Promise<void> {
-    const workflow = this.central().workflow;
+    const central = this.central();
+    const workflow = central.workflow;
+    if (!central.runners.includes(r.executor as RunnerKind)) {
+      Object.assign(r, { status: "failed", finished_at: Date.now(), error: `runner ${r.executor} is not allowed in this tenant; allowed: ${central.runners.join(", ")}` });
+      this.putRun(r);
+      return;
+    }
     r.status = "dispatched";
-    r.deadline = Date.now() + CLAIM_TIMEOUT;
+    r.deadline = Date.now() + this.claimTimeout();
     if (r.executor === "agent") {
       this.putRun(r);
       this.offer([r]);
@@ -756,6 +794,10 @@ export class Orchestrator {
     return this.serialize(async () => {
       const r = this.claimable(id, "agent");
       if (!agentServes(agent, r.repo)) throw new HttpError(403, `agent key ${agent.name} does not cover ${r.repo}`);
+      if (!this.central().runners.includes("agent")) {
+        await this.fail(r, "agents are not allowed in this tenant");
+        throw new HttpError(403, "agents are not allowed in this tenant");
+      }
       const pull = this.pull(r.repo, r.number)!;
       // A token that can only read this one repository, for downloading the run's commit.
       const { app, key } = await this.gitHubApp();
@@ -766,10 +808,15 @@ export class Orchestrator {
         { repository_ids: [pull.repo_id], permissions: { contents: "read" } },
       );
       this.seen(agent, true);
-      const claimed = await this.start(r, pull, { agent: agent.name });
+      const claimed = await this.start(r, pull, { agent: agent.id });
       claimed.checkout = { tarball_url: `${urls.api}/repos/${r.repo}/tarball/${r.sha}`, token: t.token };
       return claimed;
     });
+  }
+
+  private claimTimeout(): number {
+    const s = Number(this.env.TOFUGRAPH_CLAIM_TIMEOUT_SECONDS);
+    return Number.isFinite(s) && s > 0 ? s * 1000 : CLAIM_TIMEOUT;
   }
 
   private claimable(id: string, executor: string): RunRow {
@@ -817,7 +864,7 @@ export class Orchestrator {
   queuedFor(agent: AgentInfo) {
     this.seen(agent, false);
     return this.sql
-      .exec<RunRow>("SELECT * FROM runs WHERE executor = 'agent' AND status = 'dispatched' ORDER BY created_at, id")
+      .exec<RunRow>("SELECT * FROM runs WHERE status = 'dispatched' AND executor = 'agent' ORDER BY created_at, id")
       .toArray()
       .filter((r) => agentServes(agent, r.repo))
       .map((r) => this.offerOf(r));
@@ -844,9 +891,22 @@ export class Orchestrator {
     const now = Date.now();
     if (row && !force && now - row.last_seen < LAST_SEEN_EVERY) return;
     this.sql.exec(
-      "INSERT INTO agents (id, name, last_seen) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET name = excluded.name, last_seen = excluded.last_seen",
-      agent.id, agent.name, now,
+      `INSERT INTO agents (id, name, repos, last_seen) VALUES (?, ?, ?, ?)
+       ON CONFLICT (id) DO UPDATE SET name = excluded.name, repos = excluded.repos, last_seen = excluded.last_seen`,
+      agent.id, agent.name, JSON.stringify(agent.repos), now,
     );
+  }
+
+  /** Whether an agent that covers the repository is connected, or polled recently. */
+  private agentAvailable(repo: string): boolean {
+    for (const ws of this.ctx.getWebSockets()) {
+      const a = ws.deserializeAttachment() as AgentInfo | null;
+      if (a && agentServes(a, repo)) return true;
+    }
+    return this.sql
+      .exec<{ repos: string }>("SELECT repos FROM agents WHERE last_seen > ?", Date.now() - AGENT_ALIVE)
+      .toArray()
+      .some((a) => agentServes({ repos: JSON.parse(a.repos) as string[] }, repo));
   }
 
   listAgents() {
@@ -863,7 +923,7 @@ export class Orchestrator {
         name: a.name,
         last_seen: iso(a.last_seen),
         connections: connected.get(a.id) ?? 0,
-        running: this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM runs WHERE agent = ? AND status = 'running'", a.name).one().n,
+        running: this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM runs WHERE status = 'running' AND agent = ?", a.id).one().n,
       }));
   }
 
@@ -923,19 +983,28 @@ export class Orchestrator {
     this.armAlarm();
   }
 
-  private async workflowRunCompleted(w: { id: number; display_title?: string; conclusion: string; html_url: string }): Promise<void> {
+  /**
+   * Fails the Actions runs of a workflow run that ended without success. A
+   * run is matched by its title, which anyone who can run workflows can
+   * set, so only an Actions run of the same repository and workflow file
+   * is taken.
+   */
+  private async workflowRunCompleted(repo: Repo, w: WorkflowRun): Promise<void> {
     if (w.conclusion === "success") return;
+    const workflow = `.github/workflows/${this.central().workflow}`;
+    if (w.path !== workflow && !w.path?.startsWith(workflow + "@")) return;
     const title = w.display_title ?? "";
     const m = /^tofugraph ([^/\s]+)\/([A-Za-z0-9_-]+)$/.exec(title);
     const byTitle = m && m[1] === this.tenant() ? this.getRun(m[2]!) : null;
     const byId = this.sql.exec<RunRow>("SELECT * FROM runs WHERE gh_run_id = ? AND status = 'running'", String(w.id)).toArray();
     for (const r of [...(byTitle ? [byTitle] : []), ...byId]) {
+      if (r.executor !== "actions" || r.repo !== repo.full_name) continue;
       if (r.status !== "dispatched" && r.status !== "running") continue;
       await this.fail(r, `the workflow run ended (${w.conclusion}) before the run reported back`, w.html_url);
     }
   }
 
-  /** Fails a run that will not report. A plan's transaction is aborted; an apply's is kept, since it may have changed resources. */
+  /** Fails a run that will not report. A plan's transaction is aborted; a claimed apply's is kept, since it may have changed resources. */
   private async fail(r: RunRow, why: string, logUrl?: string): Promise<void> {
     r.status = "failed";
     r.error = why;
@@ -944,7 +1013,9 @@ export class Orchestrator {
     r.deadline = null;
     if (logUrl) r.log_url ??= logUrl;
     const p = JSON.parse(r.project_json) as Project;
-    if (r.command === "apply" && r.tx_id) {
+    if (r.command === "apply" && r.tx_id && r.started_at === null) {
+      r.error += ". The apply never started, so the plan is kept: comment tofugraph apply to try again";
+    } else if (r.command === "apply" && r.tx_id) {
       r.error += `. The apply may have changed resources, so transaction ${r.tx_id} on ${p.state}/${p.workspace} is kept open: check the job, then run tofugraph tx commit ${r.tx_id} or tofugraph tx abort ${r.tx_id} with --state ${this.tenant()}/${p.state}/${p.workspace}`;
     }
     this.putRun(r);
@@ -969,13 +1040,24 @@ export class Orchestrator {
 
   async alarm(): Promise<void> {
     await this.serialize(async () => {
-      const due = this.sql.exec<RunRow>("SELECT * FROM runs WHERE deadline IS NOT NULL AND deadline <= ?", Date.now()).toArray();
+      const now = Date.now();
+      const due = this.sql.exec<RunRow>("SELECT * FROM runs WHERE deadline IS NOT NULL AND deadline <= ?", now).toArray();
       for (const r of due) {
+        // A run waits for a free agent slot for as long as an agent that can take it is around.
+        if (r.status === "dispatched" && r.executor === "agent" && r.created_at + MAX_QUEUED > now && this.agentAvailable(r.repo)) {
+          r.deadline = Math.min(now + this.claimTimeout(), r.created_at + MAX_QUEUED);
+          this.putRun(r);
+          continue;
+        }
+        const t = this.claimTimeout();
+        const wait = t >= MIN ? `${Math.round(t / MIN)} minutes` : `${Math.round(t / 1000)} seconds`;
         const why =
           r.status === "dispatched"
             ? r.executor === "agent"
-              ? `no agent claimed the run within 15 minutes; start tofugraph agent with an agent key that covers ${r.repo}`
-              : "the workflow did not start within 15 minutes; check the repository's Actions tab"
+              ? r.created_at + MAX_QUEUED <= now
+                ? "no agent had a free slot for the run within 6 hours"
+                : `no agent claimed the run within ${wait}; start tofugraph agent with an agent key that covers ${r.repo}`
+              : `the workflow did not start within ${wait}; check the repository's Actions tab`
             : (r.started_at ?? 0) + MAX_RUN <= Date.now()
               ? "the run took longer than 6 hours"
               : "the runner stopped sending heartbeats";

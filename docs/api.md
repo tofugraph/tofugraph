@@ -38,7 +38,7 @@ a minute, because lookups are cached.
 | `GET /tenants` | any | tenants the key can reach |
 | `POST /tenants` `{name}` | root | create a tenant |
 | `GET, POST /admin-keys`, `DELETE /admin-keys/{id}` | root | manage admin keys |
-| `GET, POST /tenants/{t}/keys` `{name, role, states}`, `DELETE /tenants/{t}/keys/{id}` | admin | manage tenant keys; the secret is returned once. Role `agent` with `repos` (OWNER/REPO globs) makes an agent key |
+| `GET, POST /tenants/{t}/keys` `{name, role, states}`, `DELETE /tenants/{t}/keys/{id}` | admin | manage tenant keys; the secret is returned once. Role `agent` with `repos` (1 to 50 OWNER/REPO globs, matched case-insensitively) makes an agent key |
 | `GET, PUT /tenants/{t}/retention` | viewer, admin | the tenant's retention policy |
 | `GET /tenants/{t}/states[?deleted=true]` | viewer | the tenant's states and workspaces |
 | `GET /tenants/{t}/audit[?limit=&before=]` | admin | audit log, newest first |

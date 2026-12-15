@@ -76,13 +76,13 @@ export async function runRunner(opts: { url: string; run: string; log: (s: strin
     body: JSON.stringify({ log_url: logUrl }),
   });
   if (!res.ok) throw new Error(`claiming run ${opts.run}: ${res.status} ${((await res.json().catch(() => ({}))) as { error?: string }).error ?? ""}`);
-  await executeRun((await res.json()) as ClaimedRun, { url: base, log: opts.log, env, logUrl });
+  await executeRun((await res.json()) as ClaimedRun, { url: base, log: opts.log, env, logUrl, verifyCheckout: true });
 }
 
 /** Plans or applies a claimed run in the current directory, which holds the run's commit, and reports the result. */
 export async function executeRun(
   claimed: ClaimedRun,
-  opts: { url: string; log: (s: string) => void; env?: NodeJS.ProcessEnv; logUrl?: string | null },
+  opts: { url: string; log: (s: string) => void; env?: NodeJS.ProcessEnv; logUrl?: string | null; verifyCheckout?: boolean },
 ): Promise<void> {
   const env = opts.env ?? process.env;
   const base = opts.url.replace(/\/+$/, "");
@@ -105,8 +105,9 @@ export async function executeRun(
   const work = mkdtempSync(join(tmpdir(), "tofugraph-run-"));
   const cwd = process.cwd();
   try {
-    const head = spawnSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" });
-    if (head.status === 0 && head.stdout.trim() !== run.sha) throw new Error(`the checkout is at ${head.stdout.trim()}, but the run is for ${run.sha}`);
+    // An Actions job checks out the commit with git; an agent unpacks a tarball, which has no .git to ask.
+    const head = opts.verifyCheckout ? spawnSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }) : null;
+    if (head && head.status === 0 && head.stdout.trim() !== run.sha) throw new Error(`the checkout is at ${head.stdout.trim()}, but the run is for ${run.sha}`);
     process.chdir(resolve(cwd, run.project.dir || "."));
     const r = new Runner({ client, state: run.state }, tfCommand(env), opts.log);
     const varArgs = run.project.var_files.map((f) => `-var-file=${f}`);
