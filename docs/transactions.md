@@ -35,6 +35,19 @@ running the unmodified `tofu` or `terraform` binary.
    refused because a plain run holds the lock (423), or by a server error,
    is tried again for up to ten minutes (`TOFUGRAPH_COMMIT_RETRY_SECONDS`).
 
+When the server refuses the state an apply writes, for example because it is
+larger than `TOFUGRAPH_MAX_STATE_BYTES`, OpenTofu and Terraform write it to
+`errored.tfstate` instead, and the transaction would hold an older state
+than the resources that exist. The CLI then does not commit. It sends the
+file to the server, which keeps it with the transaction (up to 64 MiB) and
+marks the transaction for attention, and it leaves the file where it is.
+`tofugraph tx state ID --unsaved` reads the kept state. The transaction
+cannot be committed until a state is written to it again, for example once
+the limit was raised, or it is discarded with `tofugraph tx abort ID
+--discard-state`. If the server cannot keep the file either, the CLI says
+that the file is the only copy, and `tofugraph agent` keeps the run's
+directory instead of deleting it.
+
 The plan file's transaction is recorded next to it in
 `FILE.tofugraph.json`, so plan and apply can run in different jobs. A
 transaction can also hold the plan file itself (`PUT

@@ -88,6 +88,8 @@ export type StateOp =
   | "tx.commit"
   | "tx.abort"
   | "tx.state"
+  | "tx.unsaved.get"
+  | "tx.unsaved.put"
   | "tx.freeze"
   | "tx.applying";
 
@@ -114,6 +116,9 @@ const ROUTES: readonly Route[] = [
   ["GET", ["transactions", "*", "plan"], "tx.plan.get", "plan"],
   ["PUT", ["transactions", "*", "plan"], "tx.plan.put", "plan"],
   ["GET", ["transactions", "*", "state"], "tx.state", "plan"],
+  ["GET", ["transactions", "*", "unsaved-state"], "tx.unsaved.get", "plan"],
+  // Kept by an apply whose state the server refused, so only an apply may store it.
+  ["PUT", ["transactions", "*", "unsaved-state"], "tx.unsaved.put", "apply"],
   ["PUT", ["transactions", "*", "intent"], "tx.intent", "plan"],
   ["POST", ["transactions", "*", "abort"], "tx.abort", "plan"],
   // Only the orchestrator freezes a plan, when its plan run reports.

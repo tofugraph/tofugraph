@@ -151,9 +151,9 @@ export async function executeRun(
     const head = opts.verifyCheckout ? spawnSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }) : null;
     if (head && head.status === 0 && head.stdout.trim() !== run.sha) throw new Error(`the checkout is at ${head.stdout.trim()}, but the run is for ${run.sha}`);
     process.chdir(resolve(cwd, run.project.dir || "."));
-    const r = new Runner({ client, state: run.state }, tfCommand(env), opts.log);
+    const r = new Runner({ client, state: run.state }, tfCommand(env), opts.log, true);
     const varArgs = run.project.var_files.map((f) => `-var-file=${f}`);
-    await r.init(run.tx_id, tee, true);
+    await r.init(run.tx_id, tee);
     const planPath = join(work, "plan.tfplan");
     if (run.command === "plan") {
       const tx = await r.plan(planPath, varArgs, run.tx_id, tee);

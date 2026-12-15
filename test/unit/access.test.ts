@@ -62,6 +62,8 @@ describe("permissions", () => {
     expect(perm("PUT", ["transactions", "T", "intent"])).toBe("plan");
     expect(perm("POST", ["transactions", "T", "abort"])).toBe("plan");
     expect(perm("POST", ["transactions", "T", "commit"])).toBe("apply");
+    expect(perm("GET", ["transactions", "T", "unsaved-state"])).toBe("plan");
+    expect(perm("PUT", ["transactions", "T", "unsaved-state"])).toBe("apply");
     expect(perm("PUT", ["retention"])).toBe("admin");
     expect(perm("POST", ["prune"], q("show_sensitive=true"))).toBe("admin");
   });

@@ -156,34 +156,63 @@ function inlineCode(text: string, max: number): string {
   return t ? `\` ${t} \`` : "(no reason given)";
 }
 
+/** The most held transactions the comment lists; the rest are counted. */
+const MAX_HELD_SHOWN = 10;
+/** The longest note the comment shows. */
+const MAX_NOTE = 8_000;
+
 function heldLines(held: HeldTx[]): string[] {
   if (!held.length) return [];
   const lines = [
     "**Needs attention:** an apply may have changed these transactions, so the resources they changed may exist without being in the state. Check the run, then commit the transaction, or discard it if the apply changed nothing:",
     "",
   ];
-  for (const h of held) {
+  for (const h of held.slice(0, MAX_HELD_SHOWN)) {
     const ref = `${h.tenant}/${h.state}/${h.workspace}`;
     lines.push(
       `- ${h.project} (${h.state}/${h.workspace}), transaction \`${h.tx_id}\`: ${inlineCode(h.why, 400)}. ` +
         `Commit: \`tofugraph tx commit ${h.tx_id} --state ${ref}\`. Discard: \`tofugraph tx abort ${h.tx_id} --state ${ref} --discard-state\`.`,
     );
   }
+  const more = held.length - MAX_HELD_SHOWN;
+  if (more > 0) lines.push(`- and ${more} more ${more === 1 ? "transaction" : "transactions"}; list a state's open transactions with \`tofugraph tx list --status open --state TENANT/STATE/WORKSPACE\`.`);
   lines.push("");
   return lines;
+}
+
+/** Cuts a note at a line break so it stays under max characters. */
+function shortNote(note: string, max: number): string {
+  if (note.length <= max) return note;
+  const cut = note.lastIndexOf("\n", max - 40);
+  return `${note.slice(0, cut > 0 ? cut : max - 40)}\n\n(note cut to fit)`;
+}
+
+/**
+ * Joins the comment, keeping it within GitHub's limit. If it is too long, the body is cut at a line break and
+ * the closing lines, which say what was left out and what to do next, are kept whole.
+ */
+function fit(body: string[], closing: string[] = []): string {
+  const all = [...body, ...closing].join("\n");
+  if (all.length <= COMMENT_MAX) return all;
+  const end = ["", "(cut to fit GitHub's comment limit)", ...closing].join("\n");
+  const text = body.join("\n");
+  const room = COMMENT_MAX - end.length - 1;
+  const cut = text.lastIndexOf("\n", room);
+  return `${text.slice(0, cut > 0 ? cut : room)}\n${end}`;
 }
 
 export function renderComment(c: CommentInput): string {
   const lines = [COMMENT_MARKER, "### Tofugraph", ""];
   lines.push(...heldLines(c.held ?? []));
-  if (c.note) lines.push(c.note, "");
+  if (c.note) lines.push(shortNote(c.note, MAX_NOTE), "");
   if (c.configError) {
-    lines.push(`The configuration could not be read: ${c.configError}`, "");
-    return lines.join("\n");
+    // The error can quote the pull request's own configuration file, so it is shown as code.
+    lines.push(`The configuration could not be read: ${inlineCode(c.configError, 2_000)}`, "");
+    return fit(lines);
   }
   if (!c.projects.length) {
     lines.push(`No project changed at ${c.sha.slice(0, 7)}. Comment \`tofugraph plan -p NAME\` to plan one anyway.`);
-    return lines.join("\n");
+    return fit(lines);
   }
   lines.push(`Commit ${c.sha.slice(0, 7)}`, "", "| Project | State | Plan | Apply |", "| --- | --- | --- | --- |");
   for (const p of c.projects) {
@@ -216,11 +245,10 @@ export function renderComment(c: CommentInput): string {
     room -= block.join("\n").length + 1;
     left--;
   }
-  if (left) lines.push("", `${left} more ${left === 1 ? "output was" : "outputs were"} left out to fit GitHub's comment limit; see the runs' logs.`);
-  lines.push(...footer);
-  const body = lines.join("\n");
+  const closing = left ? ["", `${left} more ${left === 1 ? "output was" : "outputs were"} left out to fit GitHub's comment limit; see the runs' logs.`] : [];
+  closing.push(...footer);
   // Only a very long table can still be too long.
-  return body.length <= COMMENT_MAX ? body : `${body.slice(0, COMMENT_MAX - 100)}\n\n(cut to fit GitHub's comment limit)`;
+  return fit(lines, closing);
 }
 
 export interface CommitStatus {

@@ -1,3 +1,9 @@
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parseStateName, stateFromAddress } from "../../src/cli/client";
 import { pendingMigrations, scriptMetadata } from "../../src/cli/deploy";
@@ -76,8 +82,15 @@ describe("scriptMetadata", () => {
   });
 
   it("turns Workers Logs on unless asked not to", () => {
-    expect(scriptMetadata([], "v1", []).observability).toEqual({ enabled: true, head_sampling_rate: 1 });
+    // Console logs only: invocation logs would record query strings that carry one-time codes.
+    expect(scriptMetadata([], "v1", []).observability).toEqual({
+      enabled: true,
+      head_sampling_rate: 1,
+      redact_query_string: true,
+      logs: { enabled: true, invocation_logs: false, head_sampling_rate: 1 },
+    });
     expect(scriptMetadata([], "v1", [], false).observability.enabled).toBe(false);
+    expect(scriptMetadata([], "v1", [], false).observability.logs.enabled).toBe(false);
   });
 });
 
@@ -144,5 +157,44 @@ describe("sending a run's report", () => {
       throw new ApiError(500, "boom");
     }, () => undefined, [1, 1])).rejects.toThrow(/boom/);
     expect(calls).toBe(3);
+  });
+});
+
+describe("applying a saved plan", () => {
+  it("sends the API key only to the server TOFUGRAPH_URL names, never to the URL beside the plan", async () => {
+    const seen: string[] = [];
+    const server = createServer((req, res) => {
+      seen.push(`${req.method} ${req.url} ${req.headers.authorization ?? ""}`);
+      res.statusCode = 500;
+      res.end();
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const elsewhere = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const dir = mkdtempSync(join(tmpdir(), "tofugraph-sidecar-"));
+    try {
+      writeFileSync(join(dir, "p.tfplan"), "not a plan");
+      writeFileSync(join(dir, "p.tfplan.tofugraph.json"), JSON.stringify({ tx_id: "t1", state: { tenant: "acme", state: "net", workspace: "default" }, url: elsewhere }));
+      // Started without blocking, so that the server can answer if the command does call it.
+      const cli = (env: Record<string, string>) =>
+        new Promise<{ status: number | null; stderr: string }>((done) => {
+          const child = spawn(process.execPath, [resolve("dist/cli.js"), "apply", "p.tfplan"], {
+            cwd: dir,
+            env: { PATH: process.env.PATH ?? "", HOME: dir, TOFUGRAPH_API_KEY: "tg_acme_secret", TF_CMD: "/bin/false", ...env },
+          });
+          let stderr = "";
+          child.stderr.on("data", (d: Buffer) => (stderr += d));
+          child.on("close", (status) => done({ status, stderr }));
+        });
+      const unset = await cli({});
+      expect(unset.status).toBe(1);
+      expect(unset.stderr).toContain(`set TOFUGRAPH_URL to the server p.tfplan was planned on (${elsewhere})`);
+      const other = await cli({ TOFUGRAPH_URL: "https://tg.example.com" });
+      expect(other.status).toBe(1);
+      expect(other.stderr).toContain(`p.tfplan was planned on ${elsewhere}, but TOFUGRAPH_URL is https://tg.example.com`);
+      expect(seen).toEqual([]);
+    } finally {
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

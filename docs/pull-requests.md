@@ -149,8 +149,9 @@ apply requirements:
   after the approval needs a new one.
 - `mergeable`: no merge conflicts.
 - `checks`: every other commit status and check run of the head commit
-  passed, and at least one has reported. Tofugraph's own statuses are left
-  out, so a repository without any other CI cannot meet this requirement.
+  passed, and at least one has reported. Tofugraph's own statuses,
+  `tofugraph/plan` and `tofugraph/apply`, are left out, so a repository
+  without any other CI cannot meet this requirement.
 
 Comments on pull requests from forks are ignored.
 

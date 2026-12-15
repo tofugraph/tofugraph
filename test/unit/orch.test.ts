@@ -53,6 +53,19 @@ projects:
   it("validates central config", () => {
     expect(parseCentral({ require: ["checks"], apply: "on_merge" })).toMatchObject({ require: ["checks"], apply: "on_merge", workflow: "tofugraph.yml" });
     expect(() => parseCentral({ require: ["nothing"] })).toThrow(/unknown requirement/);
+  });
+
+  it("reads saved settings whose globs predate the size limits", () => {
+    const many = Array.from({ length: 150 }, (_, i) => `org/repo-${i}`);
+    const long = "a".repeat(300) + "*";
+    const wild = "*a".repeat(20);
+    const v = { repos: many, states: [long], repo_states: { [wild]: [long] } };
+    expect(() => parseCentral(v)).toThrow(/at most 100 globs/);
+    expect(() => parseCentral({ states: [long] })).toThrow(/longer than/);
+    expect(() => parseCentral({ repo_states: { [wild]: ["s"] } })).toThrow(/wildcards/);
+    expect(parseCentral(v, true)).toMatchObject({ repos: many, states: [long], repo_states: { [wild]: [long] } });
+    // Saved settings still have to make sense.
+    expect(() => parseCentral({ repos: "org/*" }, true)).toThrow(/list of strings/);
     expect(() => parseCentral({ workflow: "../x.yml" })).toThrow(/workflow/);
     expect(() => parseCentral({ colour: 1 })).toThrow(/unknown setting/);
   });
@@ -144,13 +157,37 @@ describe("rendering", () => {
     const huge = Array.from({ length: 2_000 }, (_, i) => ({ ...view(null), name: `p${"x".repeat(40)}${i}` }));
     expect(renderComment({ sha: "abc", apply: "before_merge", projects: huge, note: null, configError: null }).length).toBeLessThanOrEqual(65_536);
   });
+
+  it("stays under the limit on every branch, keeping the closing notes whole", () => {
+    const base = { sha: "abc", apply: "before_merge" as const, projects: [] as ProjectView[], note: null, configError: null };
+    const configError = renderComment({ ...base, configError: "unknown key @org/team [x](https://example.com) " + "k".repeat(100_000) });
+    expect(configError.length).toBeLessThanOrEqual(65_536);
+    expect(configError).toContain("The configuration could not be read: ` unknown key @org/team [x](https://example.com) kkk");
+    const held = Array.from({ length: 500 }, (_, i) => ({ tx_id: `tx${i}`, project: `p${i}`, tenant: "acme", state: "s".repeat(60), workspace: "default", why: "w".repeat(1_000) }));
+    const many = renderComment({ ...base, held, note: "n".repeat(70_000) });
+    expect(many.length).toBeLessThanOrEqual(65_536);
+    expect(many).toContain("- and 490 more transactions;");
+    expect(many).toContain("(note cut to fit)");
+    expect(many).toContain("No project changed at abc.");
+    // A table too long to fit is cut, but the notes after it are kept.
+    const huge = Array.from({ length: 2_000 }, (_, i) => ({ ...view({ output: "y".repeat(5_000), summary: { add: 1, change: 0, destroy: 0, instances: 1 } }), name: `p${"x".repeat(100)}${i}` }));
+    const cut = renderComment({ ...base, projects: huge });
+    expect(cut.length).toBeLessThanOrEqual(65_536);
+    expect(cut).toContain("(cut to fit GitHub's comment limit)");
+    expect(cut).toMatch(/2000 more outputs were left out to fit GitHub's comment limit; see the runs' logs\.\n\nComment `tofugraph apply` to apply these plans, or `tofugraph help` for more\.$/);
+  });
 });
 
 describe("checks requirement", () => {
   const ok = { name: "ci", status: "completed", conclusion: "success" };
   it("needs at least one other check, and every one passed", () => {
     expect(checksProblem([], [])).toMatch(/No checks have reported/);
-    expect(checksProblem([{ context: "tofugraph/plan", state: "success" }], [{ name: "tofugraph plan", status: "completed", conclusion: "success" }])).toMatch(/No checks/);
+    expect(checksProblem([{ context: "tofugraph/plan", state: "success" }, { context: "tofugraph/apply", state: "pending" }], [])).toMatch(/No checks/);
+    // Only Tofugraph's own two statuses are left out: names that merely look like them count.
+    expect(checksProblem([{ context: "tofugraph/plan", state: "success" }, { context: "tofugraph/planner", state: "failure" }], [ok])).toBe("These checks have not passed: tofugraph/planner.");
+    expect(checksProblem([{ context: "tofugraph/apply", state: "pending" }], [ok, { name: "tofugraph-lint", status: "completed", conclusion: "failure" }])).toBe(
+      "These checks have not passed: tofugraph-lint.",
+    );
     expect(checksProblem([], [ok])).toBeNull();
     expect(checksProblem([{ context: "lint", state: "success" }], [])).toBeNull();
     expect(checksProblem([{ context: "lint", state: "pending" }], [ok, { name: "test", status: "in_progress", conclusion: null }])).toBe("These checks have not passed: lint, test.");

@@ -29,7 +29,7 @@ import { error, HttpError, intParam, json } from "../lib/http";
 import { refString, type StateRef } from "../lib/names";
 import { allows, isRole, type Role } from "../lib/roles";
 import { backendMethods, backendPermission, stateRoute, validTxId, type BackendOp, type StateOp } from "../lib/access";
-import { globError } from "../lib/glob";
+import { Glob, globError } from "../lib/glob";
 import { effectivePolicy, floorError, parsePolicy, revisionsToDelete, type RetentionPolicy } from "../lib/retention";
 import { compileFilter, maskSensitive, type SearchItem } from "../lib/search";
 
@@ -137,6 +137,8 @@ CREATE TABLE IF NOT EXISTS transactions (
 CREATE TABLE IF NOT EXISTS reservations (address TEXT PRIMARY KEY, tx_id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tx_state (tx_id TEXT NOT NULL, i INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (tx_id, i));
 CREATE TABLE IF NOT EXISTS tx_plan (tx_id TEXT NOT NULL, i INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (tx_id, i));
+CREATE TABLE IF NOT EXISTS tx_unsaved (tx_id TEXT NOT NULL, i INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (tx_id, i));
+CREATE TABLE IF NOT EXISTS catalog_sync (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL, sent INTEGER NOT NULL, failed INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS plan_uploads (upload TEXT NOT NULL, i INTEGER NOT NULL, data BLOB NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (upload, i));
 CREATE TABLE IF NOT EXISTS audit_outbox (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, target TEXT NOT NULL, time INTEGER NOT NULL,
   actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL);
@@ -156,6 +158,9 @@ const ADDED_COLUMNS: [string, string, string][] = [
 
 /** Largest saved plan file a transaction can hold. */
 export const MAX_PLAN_BYTES = 64 * 1024 * 1024;
+/** Largest state an apply that could not save it can keep with its transaction. */
+export const MAX_UNSAVED_STATE_BYTES = 64 * 1024 * 1024;
+const UNSAVED_ATTENTION = "its apply could not save its state, which is kept with the transaction";
 const LABEL = /^[\x20-\x7e]{1,200}$/;
 const OWNER = /^[A-Za-z0-9:._-]{1,128}$/;
 /** How long the state of a transaction that was discarded after an apply stays readable. */
@@ -456,7 +461,7 @@ export class StateDO extends DurableObject<Env> {
     for (const [name, o] of Object.entries(s.outputs)) {
       const c = canonical(o as Json);
       const value = await this.sealer.sealText(c);
-      if (value.length > MAX_ROW_BYTES) throw new HttpError(413, `output ${name} is larger than ${MAX_ROW_BYTES} bytes, the most a row can hold`, { output: name });
+      if (value.length + utf8Bytes(name) + 64 > MAX_ROW_BYTES) throw new HttpError(413, `output ${name} is larger than ${MAX_ROW_BYTES} bytes, the most a row can hold`, { output: name });
       outputs.set(name, { value, sensitive: !!o.sensitive, fp: await sha256Hex(c) });
     }
     // Seal attributes only for instances that changed since the head.
@@ -464,8 +469,15 @@ export class StateDO extends DurableObject<Env> {
     for (const r of rows.values()) {
       if (known.get(r.key) === r.fp) continue;
       const inst = r.entry.instance;
+      const res = r.entry.resource;
       r.attrs = await this.sealer.sealText(canonical(inst.attributes ?? null));
-      const size = r.attrs.length + canonical(inst.sensitive_attributes ?? []).length + JSON.stringify(inst.dependencies ?? []).length;
+      // Everything the row holds, in the bytes SQLite stores, with room for the numbers and the row's own overhead.
+      const text = [
+        r.key, keyAddress(r.key), resourceAddress(res), res.module ?? "", res.mode, res.type, res.name, res.provider,
+        inst.index_key === undefined || inst.index_key === null ? "" : canonical(inst.index_key), inst.deposed ?? "", inst.status ?? "",
+        canonical(inst.sensitive_attributes ?? []), JSON.stringify(inst.dependencies ?? []), r.fp,
+      ];
+      const size = r.attrs.length + text.reduce((n, t) => n + utf8Bytes(String(t)), 0) + 256;
       if (size > MAX_ROW_BYTES) {
         const address = keyAddress(r.key);
         throw new HttpError(413, `instance ${address} is larger than ${MAX_ROW_BYTES} bytes, the most a row can hold`, { address });
@@ -581,36 +593,48 @@ export class StateDO extends DurableObject<Env> {
 
   /** Tells the tenant about the new summary and makes sure the daily alarm is set. */
   private afterWrite(): void {
+    // Raised with the write, before any await, so that it is stored with it: the catalog update it calls for is not
+    // lost if sending it fails, and the alarm sends it again.
+    this.sql.exec("INSERT INTO catalog_sync (id, seq, sent) VALUES (1, 1, 0) ON CONFLICT (id) DO UPDATE SET seq = seq + 1");
     this.updateCatalog();
     this.ensureAlarm();
   }
 
-  /** Sends the state's summary to the tenant's catalog, in the background. */
-  private updateCatalog(): void {
+  private catalogSync(): { seq: number; sent: number; failed: number } {
+    return this.sql.exec<{ seq: number; sent: number; failed: number }>("SELECT seq, sent, failed FROM catalog_sync WHERE id = 1").toArray()[0] ?? { seq: 0, sent: 0, failed: 0 };
+  }
+
+  /** Sends the state's summary to the tenant's catalog, in the background unless wait is set. A failed send is retried by the alarm. */
+  private updateCatalog(wait = false): Promise<void> | void {
     const m = this.meta();
     if (!m) return;
     const summary = this.summary();
-    this.ctx.waitUntil(
-      (async () => {
-        try {
-          const t = this.env.TENANT.getByName(m.tenant);
-          await t.stateChanged({
-            state: m.state,
-            workspace: m.workspace,
-            revision: m.revision,
-            serial: m.serial,
-            resources: m.resources,
-            instances: m.instances,
-            deleted: m.deleted,
-            terraform_version: m.terraform_version,
-            updated_at: m.updated_at,
-            summary,
-          });
-        } catch (e) {
-          console.error("updating tenant catalog", e);
-        }
-      })(),
-    );
+    const { seq } = this.catalogSync();
+    const send = (async () => {
+      try {
+        const t = this.env.TENANT.getByName(m.tenant);
+        await t.stateChanged({
+          state: m.state,
+          workspace: m.workspace,
+          revision: m.revision,
+          serial: m.serial,
+          resources: m.resources,
+          instances: m.instances,
+          deleted: m.deleted,
+          terraform_version: m.terraform_version,
+          updated_at: m.updated_at,
+          summary,
+          seq,
+        });
+        this.sql.exec("UPDATE catalog_sync SET sent = MAX(sent, ?), failed = 0 WHERE id = 1", seq);
+      } catch (e) {
+        console.error("updating tenant catalog", e);
+        this.sql.exec("UPDATE catalog_sync SET failed = 1 WHERE id = 1");
+        this.ensureAlarm();
+      }
+    })();
+    if (wait) return send;
+    this.ctx.waitUntil(send);
   }
 
   // ---- transactions ----------------------------------------------------
@@ -693,7 +717,7 @@ export class StateDO extends DurableObject<Env> {
    */
   private appliedPart(t: TxRow): "state" | "apply" | null {
     if (t.apply_started_at === null) return null;
-    return this.hasTxState(t.id) ? "state" : "apply";
+    return this.hasTxState(t.id) || this.hasUnsaved(t.id) ? "state" : "apply";
   }
 
   private hasTxState(id: string): boolean {
@@ -827,17 +851,16 @@ export class StateDO extends DurableObject<Env> {
   }
 
   /**
-   * Stores the saved plan file of an open transaction, replacing any earlier one. The body is read a chunk at a
-   * time into an upload of its own, which replaces the transaction's plan once it is complete, so that a large plan
-   * is never held in memory whole.
+   * Reads a request body a chunk at a time into an upload of its own, sealing each chunk, so that a large body is
+   * never held in memory whole. Every chunk carries the time the upload began, so that cleaning up uploads that never
+   * finished does not take the first chunks of one that is still arriving. The caller moves the chunks with
+   * takeUpload and deletes the upload in any case.
    */
-  private async writeTxPlan(id: string, req: Request, c: Caller): Promise<TxRow> {
-    const first = this.openTx(id);
-    this.mayUse(first, c, true);
-    this.notFrozen(first);
+  private async receive(req: Request, max: number, what: string): Promise<{ upload: string; size: number; parts: number; sha256: string }> {
     const declared = Number(req.headers.get("content-length"));
-    if (declared > MAX_PLAN_BYTES) throw new HttpError(413, `plan files are limited to ${MAX_PLAN_BYTES} bytes`);
+    if (declared > max) throw new HttpError(413, `${what} are limited to ${max} bytes`);
     const upload = randomId();
+    const began = Date.now();
     const digest = new crypto.DigestStream("SHA-256");
     const hasher = digest.getWriter();
     let size = 0;
@@ -848,7 +871,7 @@ export class StateDO extends DurableObject<Env> {
       if (!used) return;
       const piece = buf.subarray(0, used);
       await hasher.write(piece);
-      this.sql.exec("INSERT INTO plan_uploads (upload, i, data, created_at) VALUES (?, ?, ?, ?)", upload, parts++, await this.sealer.seal(piece), Date.now());
+      this.sql.exec("INSERT INTO plan_uploads (upload, i, data, created_at) VALUES (?, ?, ?, ?)", upload, parts++, await this.sealer.seal(piece), began);
       buf = new Uint8Array(CHUNK);
       used = 0;
     };
@@ -859,7 +882,7 @@ export class StateDO extends DurableObject<Env> {
         if (r.done) break;
         let v = r.value;
         size += v.length;
-        if (size > MAX_PLAN_BYTES) throw new HttpError(413, `plan files are limited to ${MAX_PLAN_BYTES} bytes`);
+        if (size > max) throw new HttpError(413, `${what} are limited to ${max} bytes`);
         while (v.length) {
           const n = Math.min(v.length, CHUNK - used);
           buf.set(v.subarray(0, n), used);
@@ -870,41 +893,131 @@ export class StateDO extends DurableObject<Env> {
       }
       await flush();
       await hasher.close();
-      if (size === 0) throw new HttpError(400, "the plan file is empty");
-      const sha = [...new Uint8Array(await digest.digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    } catch (e) {
+      this.sql.exec("DELETE FROM plan_uploads WHERE upload = ?", upload);
+      throw e;
+    }
+    const sha256 = [...new Uint8Array(await digest.digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    return { upload, size, parts, sha256 };
+  }
+
+  /** Moves a received upload into a transaction's rows of table, replacing what it held. Call inside transactionSync. */
+  private takeUpload(up: { upload: string; parts: number }, table: "tx_plan" | "tx_unsaved", id: string): void {
+    // Every chunk must still be there, in order: a cleanup must not leave a hole that reads as a shorter file.
+    const got = this.sql.exec<{ n: number; last: number | null }>("SELECT COUNT(*) AS n, MAX(i) AS last FROM plan_uploads WHERE upload = ?", up.upload).one();
+    if (got.n !== up.parts || (up.parts > 0 && got.last !== up.parts - 1)) throw new HttpError(503, "the upload was cleaned up while it arrived; send it again");
+    if (table === "tx_plan") {
+      this.sql.exec("DELETE FROM tx_plan WHERE tx_id = ?", id);
+      this.sql.exec("INSERT INTO tx_plan (tx_id, i, data) SELECT ?, i, data FROM plan_uploads WHERE upload = ?", id, up.upload);
+    } else {
+      this.sql.exec("DELETE FROM tx_unsaved WHERE tx_id = ?", id);
+      this.sql.exec("INSERT INTO tx_unsaved (tx_id, i, data) SELECT ?, i, data FROM plan_uploads WHERE upload = ?", id, up.upload);
+    }
+    this.sql.exec("DELETE FROM plan_uploads WHERE upload = ?", up.upload);
+  }
+
+  /**
+   * Streams a transaction's rows of table, a chunk at a time as they are sent. version tells which file the rows
+   * hold; if it changes while they are read, the stream fails rather than mix two files.
+   */
+  private streamRows(table: "tx_plan" | "tx_unsaved", id: string, version: () => string | null): ReadableStream<Uint8Array> | null {
+    const count = () =>
+      table === "tx_plan"
+        ? this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM tx_plan WHERE tx_id = ?", id).one().n
+        : this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM tx_unsaved WHERE tx_id = ?", id).one().n;
+    const n = count();
+    if (!n) return null;
+    const v = version();
+    let i = 0;
+    return new ReadableStream<Uint8Array>({
+      pull: async (ctl) => {
+        if (i === n) return ctl.close();
+        // The version and the chunk are read together, with no await between them, so they belong to the same file.
+        if (version() !== v || count() !== n) return ctl.error(new Error("the file was replaced or removed while it was read"));
+        const row =
+          table === "tx_plan"
+            ? this.sql.exec<{ data: ArrayBuffer }>("SELECT data FROM tx_plan WHERE tx_id = ? AND i = ?", id, i++).toArray()[0]
+            : this.sql.exec<{ data: ArrayBuffer }>("SELECT data FROM tx_unsaved WHERE tx_id = ? AND i = ?", id, i++).toArray()[0];
+        if (!row) return ctl.error(new Error("the file was replaced or removed while it was read"));
+        ctl.enqueue(await this.sealer.open(new Uint8Array(row.data)));
+      },
+    });
+  }
+
+  /**
+   * Stores the saved plan file of an open transaction, replacing any earlier one. The body is read a chunk at a
+   * time into an upload of its own, which replaces the transaction's plan once it is complete, so that a large plan
+   * is never held in memory whole.
+   */
+  private async writeTxPlan(id: string, req: Request, c: Caller): Promise<TxRow> {
+    const first = this.openTx(id);
+    this.mayUse(first, c, true);
+    this.notFrozen(first);
+    const up = await this.receive(req, MAX_PLAN_BYTES, "plan files");
+    try {
+      if (up.size === 0) throw new HttpError(400, "the plan file is empty");
       let t!: TxRow;
       this.ctx.storage.transactionSync(() => {
         // Read the row again: it may have changed while the body was read.
         t = this.openTx(id);
         this.mayUse(t, c, true);
         this.notFrozen(t);
-        this.sql.exec("DELETE FROM tx_plan WHERE tx_id = ?", id);
-        this.sql.exec("INSERT INTO tx_plan (tx_id, i, data) SELECT ?, i, data FROM plan_uploads WHERE upload = ?", id, upload);
-        this.sql.exec("DELETE FROM plan_uploads WHERE upload = ?", upload);
-        t.plan_sha256 = sha;
-        this.log(t, "info", `plan file saved (${size} bytes, sha256 ${sha})`);
+        this.takeUpload(up, "tx_plan", id);
+        t.plan_sha256 = up.sha256;
+        this.log(t, "info", `plan file saved (${up.size} bytes, sha256 ${up.sha256})`);
         this.putTx(t);
       });
       return t;
     } finally {
-      this.sql.exec("DELETE FROM plan_uploads WHERE upload = ?", upload);
+      this.sql.exec("DELETE FROM plan_uploads WHERE upload = ?", up.upload);
     }
   }
 
   /** The saved plan file of a transaction, read a chunk at a time as it is sent, or null if it has none. */
   private readTxPlan(id: string, c: Caller): ReadableStream<Uint8Array> | null {
     this.mayUse(this.openTx(id), c, false);
-    const n = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM tx_plan WHERE tx_id = ?", id).one().n;
-    if (!n) return null;
-    let i = 0;
-    return new ReadableStream<Uint8Array>({
-      pull: async (ctl) => {
-        if (i === n) return ctl.close();
-        const row = this.sql.exec<{ data: ArrayBuffer }>("SELECT data FROM tx_plan WHERE tx_id = ? AND i = ?", id, i++).toArray()[0];
-        if (!row) return ctl.error(new Error("the plan was replaced or removed while it was read"));
-        ctl.enqueue(await this.sealer.open(new Uint8Array(row.data)));
-      },
-    });
+    return this.streamRows("tx_plan", id, () => this.sql.exec<{ v: string | null }>("SELECT plan_sha256 AS v FROM transactions WHERE id = ?", id).toArray()[0]?.v ?? null);
+  }
+
+  /**
+   * Keeps the state an apply wrote but could not save, for example because it is larger than the server takes, so
+   * that it is not lost with the machine the apply ran on. The transaction stays open, and cannot be committed until
+   * a state is written to it again or it is discarded.
+   */
+  private async writeTxUnsaved(id: string, req: Request, c: Caller): Promise<TxRow> {
+    const first = this.openTx(id);
+    this.mayUse(first, c, true);
+    if (first.apply_started_at === null) throw new HttpError(409, `transaction ${id} is not being applied; only an apply can keep a state it could not save`);
+    const up = await this.receive(req, MAX_UNSAVED_STATE_BYTES, "unsaved states");
+    try {
+      if (up.size === 0) throw new HttpError(400, "the state is empty");
+      let t!: TxRow;
+      this.ctx.storage.transactionSync(() => {
+        t = this.openTx(id);
+        this.mayUse(t, c, true);
+        this.takeUpload(up, "tx_unsaved", id);
+        t.attention = UNSAVED_ATTENTION;
+        this.log(
+          t,
+          "warn",
+          `the apply could not save its state (${up.size} bytes, sha256 ${up.sha256}), so it is kept with the transaction: read it with tofugraph tx state ${id} --unsaved`,
+        );
+        this.putTx(t);
+      });
+      return t;
+    } finally {
+      this.sql.exec("DELETE FROM plan_uploads WHERE upload = ?", up.upload);
+    }
+  }
+
+  /** The state an apply could not save, read a chunk at a time, or null. Kept as long as the transaction's state. */
+  private readTxUnsaved(id: string, c: Caller): ReadableStream<Uint8Array> | null {
+    this.mayUse(this.getTx(id), c, false);
+    return this.streamRows("tx_unsaved", id, () => null);
+  }
+
+  private hasUnsaved(id: string): boolean {
+    return this.sql.exec("SELECT 1 FROM tx_unsaved WHERE tx_id = ? LIMIT 1", id).toArray().length > 0;
   }
 
   /**
@@ -933,6 +1046,12 @@ export class StateDO extends DurableObject<Env> {
       parts.forEach((p, i) => this.sql.exec("INSERT INTO tx_state (tx_id, i, data) VALUES (?, ?, ?)", id, i, p));
       this.extendExpiry(t);
       this.log(t, "info", `state written (serial ${s.serial})`);
+      // A state written after an apply could not save its own replaces it, for example once the limit was raised.
+      if (this.hasUnsaved(id)) {
+        this.sql.exec("DELETE FROM tx_unsaved WHERE tx_id = ?", id);
+        if (t.attention === UNSAVED_ATTENTION) t.attention = null;
+        this.log(t, "info", "this state replaces the one the apply could not save");
+      }
       this.putTx(t);
     });
   }
@@ -980,6 +1099,13 @@ export class StateDO extends DurableObject<Env> {
     const t = this.openTx(id);
     if (this.currentLock()) throw new LockedError(this.currentLock()!.info);
     this.sameGeneration(t, "nothing was committed");
+    if (this.hasUnsaved(id)) {
+      throw new HttpError(
+        409,
+        `the apply of transaction ${id} could not save its state, which is kept with the transaction (tofugraph tx state ${id} --unsaved); committing now would record an older state. Write the full state to the transaction first, or discard it with tofugraph tx abort ${id} --discard-state`,
+        { applied: "state" },
+      );
+    }
     const pendingRaw = await this.readPendingTxState(id);
     if (!pendingRaw) {
       this.ctx.storage.transactionSync(() => {
@@ -1355,6 +1481,12 @@ export class StateDO extends DurableObject<Env> {
         const data = await this.readTxState(id, c);
         return data ? new Response(data, { headers: { "content-type": "application/json" } }) : error(404, "no state");
       }
+      case "tx.unsaved.get": {
+        const body = this.readTxUnsaved(id, c);
+        return body ? new Response(body, { headers: { "content-type": "application/json" } }) : error(404, "this transaction has no state that an apply could not save");
+      }
+      case "tx.unsaved.put":
+        return json(txView(await this.writeTxUnsaved(id, req, c)));
     }
   }
 
@@ -1410,12 +1542,14 @@ export class StateDO extends DurableObject<Env> {
         args.push(v);
       }
     }
+    // Matched here, not with SQL GLOB: SQLite's GLOB refuses patterns over 50 bytes on Cloudflare, and reads
+    // "[...]" as a character class, while addresses such as aws_instance.web[0] hold brackets that must match themselves.
     const addr = q.get("address");
+    let addrGlob: Glob | undefined;
     if (addr) {
       const msg = globError(addr);
       if (msg) throw new HttpError(400, `address: ${msg}`);
-      where.push("address GLOB ?");
-      args.push(addr);
+      addrGlob = new Glob(addr, false);
     }
     const after = q.get("after");
     if (after) {
@@ -1429,6 +1563,7 @@ export class StateDO extends DurableObject<Env> {
     const cursor = this.sql.exec<InstanceSqlRow>(`SELECT * FROM instances WHERE ${where.join(" AND ")} ORDER BY key`, ...args);
     let last: string | undefined;
     for (const r of cursor) {
+      if (addrGlob && !addrGlob.test(r.address)) continue;
       const item = await this.item(ref, r, reveal);
       last = r.key;
       if (filter && !filter(item)) continue;
@@ -1630,13 +1765,15 @@ export class StateDO extends DurableObject<Env> {
 
   private nextAlarmDelay(): number {
     const e = this.sql.exec<{ t: number | null }>("SELECT MIN(expires_at) AS t FROM transactions WHERE status = 'open'").one().t;
-    // Audit events that could not be sent are tried again soon.
-    const daily = this.sql.exec("SELECT 1 FROM audit_outbox LIMIT 1").toArray().length ? AUDIT_RETRY : DAY;
+    // Audit events and catalog updates that could not be sent are tried again soon.
+    const daily = this.sql.exec("SELECT 1 FROM audit_outbox LIMIT 1").toArray().length || this.catalogSync().failed ? AUDIT_RETRY : DAY;
     return e ? Math.max(Math.min(e - Date.now(), daily), 1000) : daily;
   }
 
   override async alarm(): Promise<void> {
     await this.sendAudit();
+    const sync = this.catalogSync();
+    if (sync.sent < sync.seq) await this.updateCatalog(true);
     const now = Date.now();
     for (const t of this.sql.exec<{ id: string }>("SELECT id FROM transactions WHERE status = 'open' AND expires_at <= ?", now).toArray()) {
       await this.serialize(async () => this.expireTx(t.id));
@@ -1696,21 +1833,32 @@ export class StateDO extends DurableObject<Env> {
         "DELETE FROM tx_state WHERE tx_id IN (SELECT id FROM transactions WHERE status = 'aborted' AND aborted_at < ?)",
         now - DISCARDED_STATE_DAYS * DAY,
       );
+      this.sql.exec(
+        "DELETE FROM tx_unsaved WHERE tx_id IN (SELECT id FROM transactions WHERE status = 'aborted' AND aborted_at < ?)",
+        now - DISCARDED_STATE_DAYS * DAY,
+      );
       // Uploads of plan files that never finished.
       this.sql.exec("DELETE FROM plan_uploads WHERE created_at < ?", now - DAY);
       this.sql.exec(
         `DELETE FROM transactions WHERE status != 'open' AND COALESCE(committed_at, aborted_at, created_at) < ?
-           AND NOT EXISTS (SELECT 1 FROM tx_state WHERE tx_state.tx_id = transactions.id)`,
+           AND NOT EXISTS (SELECT 1 FROM tx_state WHERE tx_state.tx_id = transactions.id)
+           AND NOT EXISTS (SELECT 1 FROM tx_unsaved WHERE tx_unsaved.tx_id = transactions.id)`,
         now - 400 * DAY,
       );
       // Rows of transactions that are gone.
       this.sql.exec("DELETE FROM tx_state WHERE tx_id NOT IN (SELECT id FROM transactions)");
+      this.sql.exec("DELETE FROM tx_unsaved WHERE tx_id NOT IN (SELECT id FROM transactions)");
       this.sql.exec("DELETE FROM tx_plan WHERE tx_id NOT IN (SELECT id FROM transactions WHERE status = 'open')");
     });
   }
 }
 
 // ---- helpers -------------------------------------------------------------
+
+/** The length of s in UTF-8, as SQLite stores it. */
+function utf8Bytes(s: string): number {
+  return new TextEncoder().encode(s).length;
+}
 
 /** A request's JSON body, or empty if there is none; 400 if it is not JSON. */
 async function jsonBody(req: Request, empty?: unknown): Promise<unknown> {

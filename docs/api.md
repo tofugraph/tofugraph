@@ -85,11 +85,13 @@ It cannot create agent keys.
 | `PUT /states/{t}/{s}/{w}/transactions/{id}/intent` `{addresses}` | owner or applier | reserve planned changes |
 | `PUT, GET /states/{t}/{s}/{w}/transactions/{id}/plan` | owner or applier | save or download the transaction's plan file (raw bytes, up to 64 MiB, stored and sent in 1 MiB chunks) |
 | `GET /states/{t}/{s}/{w}/transactions/{id}/state` | owner or applier | the state the transaction holds: what was written to it, else its base revision, or once committed the revision it committed; 410 once that is gone |
+| `PUT /states/{t}/{s}/{w}/transactions/{id}/unsaved-state` (raw bytes, up to 64 MiB) | applier | keep the state an apply wrote but the server refused, for example for its size; the transaction stays open and cannot be committed until a state is written to it again |
+| `GET /states/{t}/{s}/{w}/transactions/{id}/unsaved-state` | owner or applier | that kept state; 404 if there is none |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/applying` | applier | check that the plan can still be committed, and mark the apply as started; see below |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/commit` | applier | commit; committing a committed transaction again returns it unchanged |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/abort` `{reason, discard_state}` | owner or applier | abort; see below |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/freeze` `{plan_sha256, intent_sha256}` | admin | freeze the plan and intent; the orchestrator calls this when a plan run reports |
-| `GET, PUT /tenants/{t}/orchestration` | viewer, admin | the tenant's pull request settings |
+| `GET, PUT /tenants/{t}/orchestration` | viewer, admin | the tenant's pull request settings. If the saved settings can no longer be read, GET answers 409 with `error` and the `stored` text, and pull request runs stop until an admin sets them again |
 | `GET /tenants/{t}/github` | admin | the GitHub App and the tenant's installations |
 | `POST /tenants/{t}/github/install` `{account}` | admin | a link that installs the App on a GitHub account for the tenant |
 | `GET /tenants/{t}/github/workflow` | admin | the workflow file for repositories |
@@ -163,7 +165,9 @@ The resource endpoints return `{resources: [...], next}`. Pass `next` back as
 `after` (one state) or `cursor` (tenant) for the next page. Parameters:
 
 - `type`, `module`, `mode`, `provider`: exact matches.
-- `address`: a glob on the instance address (one state only).
+- `address`: a glob on the instance address (one state only). Only `*` and
+  `?` are wildcards; brackets match themselves, so `aws_instance.web[*]`
+  matches every instance of `aws_instance.web`.
 - `state`, `workspace`: a glob on state names and an exact workspace (tenant only).
   Globs here are at most 256 characters with at most 16 wildcards (`*` or
   `?`); the globs of a key's `states` or `repos` at most 200 characters.

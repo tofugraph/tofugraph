@@ -3,6 +3,7 @@
 // job needs nothing from a package registry.
 
 import { UsageError } from "./client";
+import { KEEP_DIR_EXIT, UnsavedStateError } from "./run";
 import { runRunner } from "./runner";
 
 const err = (s: string): void => void process.stderr.write(s + "\n");
@@ -15,5 +16,5 @@ try {
   await runRunner({ url, run, log: err });
 } catch (e) {
   err(`tofugraph runner: ${e instanceof Error ? e.message : String(e)}`);
-  process.exit(1);
+  process.exit(e instanceof UnsavedStateError ? KEEP_DIR_EXIT : 1);
 }

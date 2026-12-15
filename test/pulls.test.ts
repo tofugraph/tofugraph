@@ -326,8 +326,10 @@ describe.skipIf(!BIN)("pull requests", () => {
     expect(seen.body.runs).toEqual([expect.objectContaining({ id, state: "app", workspace: "default" })]);
     expect((await api("GET", `/api/v1/tenants/acme/runs/${id}`, here)).status).toBe(200);
     expect((await api("POST", `/api/v1/tenants/acme/runs/${id}/report`, token, { ok: false, error: "stopped by the test" })).status).toBe(200);
-    // The token ends with the run.
-    expect((await api("GET", "/api/v1/whoami", token)).status).toBe(401);
+    // The token ends with the run: for a while it may only repeat its report, in case the runner lost the answer.
+    expect((await api("GET", "/api/v1/whoami", token)).status).toBe(403);
+    expect((await api("GET", `${S}/transactions/${claimed.tx_id}`, token)).status).toBe(403);
+    expect((await api<{ status: string }>("POST", `/api/v1/tenants/acme/runs/${id}/report`, token, { ok: true })).body.status).toBe("failed");
   });
 
   it("fails a run whose workflow ends without reporting", async () => {

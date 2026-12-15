@@ -7,12 +7,12 @@ import type { Env } from "../env";
 import { randomId, randomSecret, sha256Hex } from "../lib/crypto";
 import type { RetentionPolicy } from "../lib/retention";
 import { parsePolicy } from "../lib/retention";
-import { globError } from "../lib/glob";
+import { globError, globMatch } from "../lib/glob";
 import { isRole, type Principal, type Role } from "../lib/roles";
 import type { ActionsClaims } from "../lib/github";
 import { HttpError } from "../lib/http";
 import type { CentralConfig } from "../lib/orch/config";
-import { migrateOrchestration, ORCH_SCHEMA, Orchestrator, runView, type AgentInfo, type ClaimedRun, type Event, type RunReport } from "./orchestrator";
+import { migrateOrchestration, ORCH_SCHEMA, Orchestrator, type AgentInfo, type ClaimedRun, type Event, type RunReport } from "./orchestrator";
 
 /** The managed instances of a state, counted by type, module and provider. */
 export interface InstanceSummary {
@@ -20,6 +20,26 @@ export interface InstanceSummary {
   by_type: Record<string, number>;
   by_module: Record<string, number>;
   by_provider: Record<string, number>;
+}
+
+/** The summed summaries of a tenant's states, and the states that are not in them. */
+export interface SummaryTotals extends InstanceSummary {
+  by_state: Record<string, number>;
+  /** States whose summary the catalog does not hold, to be asked directly. */
+  missing: { state: string; workspace: string }[];
+  /** States that are not counted at all, up to MAX_UNCOUNTED; uncounted_more counts the others. */
+  uncounted: { state: string; workspace: string }[];
+  uncounted_more: number;
+}
+
+/** At most this many states that were not counted are named. */
+export const MAX_UNCOUNTED = 100;
+
+/** Adds one state's summary to totals. */
+export function addSummary(total: InstanceSummary & { by_state: Record<string, number> }, s: { state: string; workspace: string }, sum: InstanceSummary): void {
+  total.instances += sum.instances;
+  total.by_state[`${s.state}/${s.workspace}`] = sum.instances;
+  for (const k of ["by_type", "by_module", "by_provider"] as const) for (const [n, c] of Object.entries(sum[k])) total[k][n] = (total[k][n] ?? 0) + c;
 }
 
 export interface StateSummary {
@@ -33,6 +53,8 @@ export interface StateSummary {
   terraform_version: string;
   updated_at: number;
   summary?: InstanceSummary;
+  /** The state object's update counter; absent from state objects of earlier versions. */
+  seq?: number;
 }
 
 export interface KeyInfo {
@@ -70,6 +92,8 @@ CREATE TABLE IF NOT EXISTS audit (seq INTEGER PRIMARY KEY AUTOINCREMENT, time IN
 const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["keys", "repos", "TEXT"],
   ["catalog", "summary", "TEXT"],
+  // A counter the state object raises with each write and delete, so that updates that arrive out of order are told apart.
+  ["catalog", "seq", "INTEGER"],
   // The id a state object gave an event it sends from its outbox, so that a retry does not record it twice.
   ["audit", "ref", "TEXT"],
 ];
@@ -98,10 +122,16 @@ export class TenantDO extends DurableObject<Env> {
     super(ctx, env);
     this.sql = ctx.storage.sql;
     this.fresh = this.sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'info'").toArray().length === 0;
-    if (!this.fresh) ctx.blockConcurrencyWhile(async () => this.migrate());
+    this.orch = new Orchestrator(this.sql, ctx, env, () => this.info()?.name ?? "", (a, b, c, d) => this.audit(a, b, c, d));
+    if (!this.fresh) {
+      ctx.blockConcurrencyWhile(async () => {
+        this.migrate();
+        // Run output stored before the deployment had an encryption key is sealed now.
+        await this.orch.sealTextOutputs();
+      });
+    }
     // Agents ping to keep their connection open; the answer needs no wake-up.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
-    this.orch = new Orchestrator(this.sql, ctx, env, () => this.info()?.name ?? "", (a, b, c, d) => this.audit(a, b, c, d));
   }
 
   private migrate(): void {
@@ -256,36 +286,52 @@ export class TenantDO extends DurableObject<Env> {
 
   async stateChanged(s: StateSummary): Promise<void> {
     this.ready();
-    // Updates are sent in the background and can arrive out of order; an older one never replaces a newer one.
+    // Updates are sent in the background, retried, and can arrive out of order; an older one never replaces a newer
+    // one. Each carries the state object's counter, which a delete raises too, though it keeps the revision number.
+    // Rows from before the counter are compared by revision.
     this.sql.exec(
-      `INSERT INTO catalog (state, workspace, revision, serial, resources, instances, deleted, terraform_version, updated_at, summary)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO catalog (state, workspace, revision, serial, resources, instances, deleted, terraform_version, updated_at, summary, seq)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (state, workspace) DO UPDATE SET revision = excluded.revision, serial = excluded.serial, resources = excluded.resources,
          instances = excluded.instances, deleted = excluded.deleted, terraform_version = excluded.terraform_version, updated_at = excluded.updated_at,
-         summary = COALESCE(excluded.summary, catalog.summary)
-       WHERE excluded.revision > catalog.revision OR (excluded.revision = catalog.revision AND excluded.updated_at >= catalog.updated_at)`,
+         summary = excluded.summary, seq = excluded.seq
+       WHERE CASE WHEN excluded.seq IS NOT NULL AND catalog.seq IS NOT NULL THEN excluded.seq > catalog.seq
+                  ELSE excluded.revision > catalog.revision OR (excluded.revision = catalog.revision AND excluded.updated_at >= catalog.updated_at) END`,
       s.state, s.workspace, s.revision, s.serial, s.resources, s.instances, s.deleted ? 1 : 0, s.terraform_version, s.updated_at,
-      s.summary ? JSON.stringify(s.summary) : null,
+      s.summary ? JSON.stringify(s.summary) : null, s.seq ?? null,
     );
   }
 
-  /** Each state that is not deleted, with its instance summary if the catalog holds one. */
-  async stateSummaries(): Promise<{ state: string; workspace: string; summary: InstanceSummary | null }[]> {
+  /**
+   * Adds up the instance summaries of the states that are not deleted and that every glob list matches: the
+   * caller's key's states (null for all) and an optional state name glob. The sums are made here, so that what
+   * crosses to the Worker stays small however many states there are. States whose summary the catalog does not
+   * hold are returned, up to maxMissing, for the Worker to ask directly; the rest are only counted, and up to
+   * MAX_UNCOUNTED of them are named.
+   */
+  async summarize(scope: string[] | null, stateGlob: string | null, maxMissing: number): Promise<SummaryTotals> {
     this.ready();
-    return this.sql
-      .exec<{ state: string; workspace: string; summary: string | null }>("SELECT state, workspace, summary FROM catalog WHERE deleted = 0 ORDER BY state, workspace")
-      .toArray()
-      .map((r) => ({ state: r.state, workspace: r.workspace, summary: r.summary ? (JSON.parse(r.summary) as InstanceSummary) : null }));
+    const total: SummaryTotals = { instances: 0, by_type: {}, by_module: {}, by_provider: {}, by_state: {}, missing: [], uncounted: [], uncounted_more: 0 };
+    const rows = this.sql.exec<{ state: string; workspace: string; summary: string | null }>("SELECT state, workspace, summary FROM catalog WHERE deleted = 0 ORDER BY state, workspace");
+    for (const r of rows) {
+      if (scope && !scope.some((g) => globMatch(g, r.state))) continue;
+      if (stateGlob && !globMatch(stateGlob, r.state)) continue;
+      if (r.summary) addSummary(total, r, JSON.parse(r.summary) as InstanceSummary);
+      else if (total.missing.length < maxMissing) total.missing.push({ state: r.state, workspace: r.workspace });
+      else if (total.uncounted.length < MAX_UNCOUNTED) total.uncounted.push({ state: r.state, workspace: r.workspace });
+      else total.uncounted_more++;
+    }
+    return total;
   }
 
-  async listStates(includeDeleted = false): Promise<(Omit<StateSummary, "updated_at"> & { updated_at: string })[]> {
+  async listStates(includeDeleted = false): Promise<(Omit<StateSummary, "updated_at" | "summary" | "seq"> & { updated_at: string })[]> {
     this.ready();
     return this.sql
-      .exec<{ state: string; workspace: string; revision: number; serial: number; resources: number; instances: number; deleted: number; terraform_version: string; updated_at: number; summary: string | null }>(
-        `SELECT * FROM catalog ${includeDeleted ? "" : "WHERE deleted = 0"} ORDER BY state, workspace`,
+      .exec<{ state: string; workspace: string; revision: number; serial: number; resources: number; instances: number; deleted: number; terraform_version: string; updated_at: number }>(
+        `SELECT state, workspace, revision, serial, resources, instances, deleted, terraform_version, updated_at FROM catalog ${includeDeleted ? "" : "WHERE deleted = 0"} ORDER BY state, workspace`,
       )
       .toArray()
-      .map(({ summary: _, ...r }) => ({ ...r, deleted: !!r.deleted, updated_at: new Date(r.updated_at).toISOString() }));
+      .map((r) => ({ ...r, deleted: !!r.deleted, updated_at: new Date(r.updated_at).toISOString() }));
   }
 
   // ---- audit -----------------------------------------------------------
@@ -324,9 +370,9 @@ export class TenantDO extends DurableObject<Env> {
 
   // ---- pull request orchestration --------------------------------------
 
-  async orchestrationConfig(): Promise<CentralConfig> {
+  async orchestrationConfig(): Promise<{ config: CentralConfig } | { error: string; stored: string }> {
     this.ready();
-    return this.orch.central();
+    return this.orch.storedCentral();
   }
 
   async setOrchestrationConfig(v: unknown, actor: string): Promise<CentralConfig | { error: string }> {
@@ -431,13 +477,13 @@ export class TenantDO extends DurableObject<Env> {
 
   async listRuns(q: { repo?: string | null; number?: number; limit: number; states?: string[] | null }) {
     this.ready();
-    return Promise.all(this.orch.listRuns(q).map((r) => this.orch.openView(runView(r))));
+    return Promise.all(this.orch.listRuns(q).map((r) => this.orch.openRunView(r)));
   }
 
   async getRun(id: string) {
     this.ready();
     const r = this.orch.getRun(id);
-    return r ? this.orch.openView(runView(r)) : null;
+    return r ? this.orch.openRunView(r) : null;
   }
 
   override async alarm(): Promise<void> {

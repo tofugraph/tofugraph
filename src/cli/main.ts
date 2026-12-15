@@ -5,7 +5,7 @@ import { Command, Option } from "commander";
 import { refString } from "../lib/names";
 import { ApiError, type Connection, UsageError, apiStatePath, connect, statePath, tenantOf } from "./client";
 import { deploy } from "./deploy";
-import { Runner, type Tx, readPlanFile, tfCommand } from "./run";
+import { KEEP_DIR_EXIT, Runner, type Tx, UnsavedStateError, readPlanFile, tfCommand } from "./run";
 import { Agent, lookupUser } from "./agent";
 import { executeRun, runRunner, type ClaimedRun } from "./runner";
 
@@ -48,6 +48,8 @@ function int(name: string) {
 const program = new Command("tofugraph")
   .description("A state server for OpenTofu and Terraform, on Cloudflare Workers.")
   .version(VERSION, "-v, --version")
+  // A command's options end at its subcommand's name, so `resources summary --tenant X` reaches summary, not resources.
+  .enablePositionalOptions()
   .showHelpAfterError()
   .addHelpText(
     "after",
@@ -102,11 +104,13 @@ program
     if (rest.length && !rest[0]!.startsWith("-")) {
       const planPath = rest[0]!;
       const pf = readPlanFile(planPath);
-      // The plan's transaction lives on the server it was planned against.
+      // The plan's transaction lives on the server it was planned against. The API key goes only to the server that
+      // TOFUGRAPH_URL names, never to a URL read from a file next to the plan.
       const set = (process.env.TOFUGRAPH_URL ?? "").replace(/\/+$/, "");
-      const planned = pf.url.replace(/\/+$/, "");
-      if (set && set !== planned) throw new UsageError(`${planPath} was planned on ${planned}, but TOFUGRAPH_URL is ${set}`);
-      const c = connect(refString(pf.state), true, { ...process.env, TOFUGRAPH_URL: planned });
+      const planned = String(pf.url ?? "").replace(/\/+$/, "");
+      if (!set) throw new UsageError(`set TOFUGRAPH_URL to the server ${planPath} was planned on (${planned || "unknown"})`);
+      if (set !== planned) throw new UsageError(`${planPath} was planned on ${planned || "an unknown server"}, but TOFUGRAPH_URL is ${set}`);
+      const c = connect(refString(pf.state), true, { ...process.env, TOFUGRAPH_URL: set });
       await new Runner(c, tfCommand(), err).apply(planPath, pf.tx_id, rest.slice(1));
       return;
     }
@@ -179,6 +183,14 @@ resources
       : await c.client.json<Record<string, unknown>>("GET", `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/resources/summary${o.states ? `?state=${encodeURIComponent(o.states)}` : ""}`);
     if (o.json) return printJson(s);
     out(`${s.instances} managed instances`);
+    // States the server could not count are left out of the sums; say so rather than show a partial total as whole.
+    const incomplete = (s.incomplete as { state: string; workspace: string; error: string }[] | undefined) ?? [];
+    const more = Number(s.incomplete_more ?? 0);
+    if (incomplete.length || more) {
+      err(`tofugraph: ${incomplete.length + more} states are not counted in these numbers:`);
+      for (const i of incomplete) err(`  ${i.state}/${i.workspace}: ${i.error}`);
+      if (more) err(`  and ${more} more`);
+    }
     for (const k of ["by_state", "by_type", "by_module", "by_provider"]) {
       const m = s[k] as Record<string, number> | undefined;
       if (!m || !Object.keys(m).length) continue;
@@ -378,9 +390,12 @@ tx.command("state")
   .description("write the state a transaction holds to stdout")
   .argument("<id>")
   .addOption(stateOption())
-  .action(async (id: string, o: { state?: string }) => {
+  .option("--unsaved", "the state its apply wrote but the server did not take, which is kept with the transaction")
+  .action(async (id: string, o: { state?: string; unsaved?: boolean }) => {
     const c = conn(o, true);
-    process.stdout.write(await c.client.text("GET", txPath(c, id, "/state")));
+    const res = await c.client.request("GET", txPath(c, id, o.unsaved ? "/unsaved-state" : "/state"));
+    if (!res.body) return;
+    for await (const chunk of res.body) process.stdout.write(chunk);
   });
 
 // ---- tenants and keys ----------------------------------------------------------
@@ -688,5 +703,5 @@ try {
 } catch (e) {
   err(`tofugraph: ${e instanceof Error ? e.message : String(e)}`);
   if (process.env.TOFUGRAPH_DEBUG && e instanceof Error && !(e instanceof UsageError) && !(e instanceof ApiError)) err(e.stack ?? "");
-  process.exit(1);
+  process.exit(e instanceof UnsavedStateError ? KEEP_DIR_EXIT : 1);
 }

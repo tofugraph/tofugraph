@@ -71,7 +71,8 @@ chunks. When the Worker has a `TOFUGRAPH_ENCRYPTION_KEY` secret (created by
 `tofugraph deploy` unless `--no-encryption` is given), revisions, resource
 attributes, outputs, saved plans and the output of pull request runs are
 encrypted with AES-256-GCM before they are stored. Keep a copy of the key:
-without it the stored states cannot be read.
+without it the stored states cannot be read. Run output stored before the
+key was set is encrypted when its tenant next starts.
 
 An instance or output larger than 7.5 MiB does not fit in a row; a write
 that holds one is refused with 413 and names it (`address` or `output` in

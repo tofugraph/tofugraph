@@ -12,7 +12,7 @@ import { handleGitHub } from "./github";
 import { githubUrls, TokenError, verifyActionsToken } from "./lib/github";
 import { workflowFile } from "./lib/orch/workflow";
 import type { AgentInfo } from "./do/orchestrator";
-import type { InstanceSummary, KeyInfo } from "./do/tenant";
+import { addSummary, type InstanceSummary, type KeyInfo } from "./do/tenant";
 
 export { StateDO } from "./do/state";
 export { TenantDO } from "./do/tenant";
@@ -125,8 +125,12 @@ function need(p: Principal, perm: Permission, tenant: string, state?: string, wo
  * and nothing else.
  */
 function needOwnRun(p: Principal, parts: readonly string[]): void {
-  if (p.tx === undefined) return;
   const [a, t, b, c, d, e] = parts;
+  if (p.reportOnly) {
+    if (a === "tenants" && t === p.tenant && b === "runs" && `run:${c}` === p.id && d === "report" && parts.length === 5) return;
+    throw new HttpError(403, "this run has reported; its token can only repeat that report");
+  }
+  if (p.tx === undefined) return;
   if (a === "tenants" && t === p.tenant && b === "runs" && `run:${c}` === p.id && (d === "heartbeat" || d === "report") && parts.length === 5) return;
   if (a === "states" && t === p.tenant && d === "transactions" && e === p.tx) return;
   throw new HttpError(403, "a run token can only report on its own run and use its own transaction");
@@ -230,6 +234,7 @@ async function backend(req: Request, url: URL, env: Env, p: Principal, txId: str
   }
   const perm = backendPermission(op, !!txId);
   if (!perm) return error(405, "method not allowed", {});
+  if (p.reportOnly) throw new HttpError(403, "this run has reported; its token can only repeat that report");
   need(p, perm, ref.tenant, ref.state, ref.workspace);
   if (p.tx !== undefined && txId !== p.tx) throw new HttpError(403, "a run token can only use its own transaction");
   if (perm !== "read") await tenantExists(env, p, ref.tenant);
@@ -400,7 +405,8 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
         need(p, "read", tenant);
         // The settings name the states each repository may use, which a key limited to some states does not see.
         needAllStates(p, "read the tenant's pull request settings");
-        return json({ config: await t.orchestrationConfig() });
+        const r = await t.orchestrationConfig();
+        return "error" in r ? json(r, 409) : json(r);
       }
       if (m === "PUT") {
         need(p, "admin", tenant);
@@ -431,7 +437,8 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
       if (parts[3] === "workflow" && parts.length === 4 && m === "GET") {
         if (!app) return error(409, "no GitHub App is set up; run tofugraph github setup with the root key");
         const cfg = await t.orchestrationConfig();
-        return json({ path: `.github/workflows/${cfg.workflow}`, content: workflowFile(app.public_url, VERSION, __RUNNER_SHA256__) });
+        if ("error" in cfg) return error(409, cfg.error);
+        return json({ path: `.github/workflows/${cfg.config.workflow}`, content: workflowFile(app.public_url, VERSION, __RUNNER_SHA256__) });
       }
     }
     if (what === "runs") {
@@ -499,8 +506,8 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
     need(p, route.perm, ref.tenant, ref.state, ref.workspace);
     if (route.perm !== "read") await tenantExists(env, p, ref.tenant);
     if (m === "GET") return stateApi(env, ref, p, m, rest, q);
-    // Plan files are raw bytes; every other body is JSON.
-    if (route.op === "tx.plan.put") return stateApi(env, ref, p, m, rest, q, { raw: req.body });
+    // Plan files and unsaved states are raw bytes; every other body is JSON.
+    if (route.op === "tx.plan.put" || route.op === "tx.unsaved.put") return stateApi(env, ref, p, m, rest, q, { raw: req.body });
     // Setting a retention override needs a body: null removes it, so an empty one must not stand for {}.
     return stateApi(env, ref, p, m, rest, q, { json: route.op === "retention.set" ? await readJson(req) : await readJsonOrEmpty(req) });
   }
@@ -600,20 +607,9 @@ const MAX_SUMMARY_CALLS = 30;
  */
 async function tenantSummary(env: Env, p: Principal, tenant: string, q: URLSearchParams) {
   const stateGlob = stateGlobParam(q);
-  const states = (await env.TENANT.getByName(tenant).stateSummaries()).filter((s) => canReach(p, tenant, s.state) && (!stateGlob || globMatch(stateGlob, s.state)));
-  const total = { instances: 0, by_type: {} as Record<string, number>, by_module: {} as Record<string, number>, by_provider: {} as Record<string, number>, by_state: {} as Record<string, number> };
-  const incomplete: { state: string; workspace: string; error: string }[] = [];
-  const add = (s: { state: string; workspace: string }, sum: InstanceSummary) => {
-    total.instances += sum.instances;
-    total.by_state[`${s.state}/${s.workspace}`] = sum.instances;
-    for (const k of ["by_type", "by_module", "by_provider"] as const) for (const [n, c] of Object.entries(sum[k])) total[k][n] = (total[k][n] ?? 0) + c;
-  };
-  const missing: { state: string; workspace: string }[] = [];
-  for (const s of states) {
-    if (s.summary) add(s, s.summary);
-    else if (missing.length < MAX_SUMMARY_CALLS) missing.push(s);
-    else incomplete.push({ state: s.state, workspace: s.workspace, error: "not counted yet; ask again" });
-  }
+  // The tenant object filters and adds up the summaries, so the answer stays small however many states there are.
+  const { missing, uncounted, uncounted_more, ...total } = await env.TENANT.getByName(tenant).summarize(p.states ?? null, stateGlob ?? null, MAX_SUMMARY_CALLS);
+  const incomplete: { state: string; workspace: string; error: string }[] = uncounted.map((s) => ({ ...s, error: "not counted yet; ask again" }));
   for (let i = 0; i < missing.length; i += FANOUT) {
     const batch = missing.slice(i, i + FANOUT);
     const rs = await Promise.all(
@@ -628,11 +624,12 @@ async function tenantSummary(env: Env, p: Principal, tenant: string, q: URLSearc
       }),
     );
     for (const r of rs) {
-      if (r.sum) add(r.s, r.sum);
+      if (r.sum) addSummary(total, r.s, r.sum);
       else incomplete.push({ state: r.s.state, workspace: r.s.workspace, error: r.error ?? "unknown error" });
     }
   }
-  return incomplete.length ? { ...total, incomplete } : total;
+  if (!incomplete.length && !uncounted_more) return total;
+  return { ...total, incomplete, ...(uncounted_more ? { incomplete_more: uncounted_more } : {}) };
 }
 
 

@@ -62,6 +62,30 @@ describe("tenant search paging", () => {
     expect(seen.sort()).toEqual([...expected].sort());
   });
 
+  it("matches long address globs, with brackets as plain characters", async () => {
+    const auth = { authorization: `Bearer ${ROOT_KEY}` };
+    const long = "a_resource_name_that_is_long_enough_to_pass_fifty_bytes";
+    const state = {
+      ...stateFile([long]),
+      resources: [
+        ...stateFile([long]).resources,
+        { mode: "managed", type: "terraform_data", name: "web", provider: 'provider["terraform.io/builtin/terraform"]', instances: [0, 1].map((i) => ({ index_key: i, schema_version: 0, attributes: { input: String(i) } })) },
+      ],
+    };
+    expect((await fetch(`${url}/acme/globs`, { method: "POST", headers: auth, body: JSON.stringify(state) })).status).toBe(200);
+    const search = async (glob: string) => {
+      const r = await fetch(`${url}/api/v1/states/acme/globs/default/resources?address=${encodeURIComponent(glob)}`, { headers: auth });
+      expect(r.status, await r.clone().text()).toBe(200);
+      return ((await r.json()) as { resources: { address: string }[] }).resources.map((x) => x.address).sort();
+    };
+    expect(Buffer.byteLength(`terraform_data.${long}*`)).toBeGreaterThan(50);
+    expect(await search(`terraform_data.${long}*`)).toEqual([`terraform_data.${long}`]);
+    expect(await search("terraform_data.web[0]")).toEqual(["terraform_data.web[0]"]);
+    expect(await search("terraform_data.web[*]")).toEqual(["terraform_data.web[0]", "terraform_data.web[1]"]);
+    expect(await search("terraform_data.web[01]")).toEqual([]);
+    expect(await search("*.web?0?")).toEqual(["terraform_data.web[0]"]);
+  });
+
   it("refuses globs over the limits", async () => {
     const auth = { authorization: `Bearer ${ROOT_KEY}` };
     const many = "*a".repeat(17);

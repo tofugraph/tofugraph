@@ -97,14 +97,27 @@ export class Harness {
   /** More environment for the GitHub Actions jobs' runner. */
   readonly runnerEnv: Record<string, string> = {};
 
-  /** Starts the built Worker and the fake GitHub, and installs the App for tenant acme. */
-  async start(vars: Record<string, string> = {}): Promise<void> {
+  private vars: Record<string, string> = {};
+  private persist: string | undefined;
+
+  /** Starts the built Worker and the fake GitHub, and installs the App for tenant acme. persist keeps storage in that directory. */
+  async start(vars: Record<string, string> = {}, persist?: string): Promise<void> {
     await this.gh.start();
     this.gh.onDispatch = (d) => void this.actionsJob(d);
     const gh = this.gh.url;
-    ({ mf: this.mf, url: this.url } = await startServer({ TOFUGRAPH_GITHUB_URL: gh, TOFUGRAPH_GITHUB_API_URL: gh, TOFUGRAPH_GITHUB_OIDC_ISSUER: gh, ...vars }));
+    this.vars = { TOFUGRAPH_GITHUB_URL: gh, TOFUGRAPH_GITHUB_API_URL: gh, TOFUGRAPH_GITHUB_OIDC_ISSUER: gh, ...vars };
+    this.persist = persist;
+    ({ mf: this.mf, url: this.url } = await startServer(this.vars, 0, persist));
     expect((await this.api("POST", "/api/v1/tenants", ROOT_KEY, { name: "acme" })).status).toBe(201);
     this.adminKey = (await this.api<{ secret: string }>("POST", "/api/v1/tenants/acme/keys", ROOT_KEY, { name: "admin", role: "admin" })).body.secret;
+  }
+
+  /** Restarts the Worker on the storage and port it had, with these variables added. */
+  async restart(vars: Record<string, string> = {}): Promise<void> {
+    const port = Number(new URL(this.url).port);
+    await this.mf.dispose();
+    this.vars = { ...this.vars, ...vars };
+    ({ mf: this.mf, url: this.url } = await startServer(this.vars, port, this.persist));
   }
 
   async stop(): Promise<void> {

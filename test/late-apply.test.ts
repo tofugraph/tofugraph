@@ -76,6 +76,15 @@ describe("an apply that stops sending heartbeats", () => {
     });
     expect(reported.body.status).toBe("succeeded");
     expect((await h.api<{ frozen: boolean }>("GET", T(tx), h.adminKey)).body.frozen).toBe(true);
+    // A runner whose answer was lost sends the report again and learns what was recorded, whatever it sends now.
+    const repeated = await h.api<{ status: string }>("POST", `/api/v1/tenants/acme/runs/${plan.id}/report`, plan.token, { ok: false, error: "x" });
+    expect(repeated.status).toBe(200);
+    expect(repeated.body.status).toBe("succeeded");
+    // That is all the token can still do.
+    expect((await h.api("GET", T(tx), plan.token)).status).toBe(403);
+    expect((await h.api("POST", `/api/v1/tenants/acme/runs/${plan.id}/heartbeat`, plan.token, {})).status).toBe(403);
+    expect((await backend("POST", `${plan.token}#${tx}`, stateFile(2, "evil"))).status).toBe(403);
+    expect((await h.api("GET", "/api/v1/tenants/acme/runs", plan.token)).status).toBe(403);
 
     seen = h.gh.dispatches.length;
     await h.gh.webhook(h.url, "issue_comment", h.gh.commentEvent(1, "alice", "tofugraph apply"));
@@ -141,5 +150,21 @@ describe("an apply that stops sending heartbeats", () => {
     expect(committed.body.status).toBe("committed");
     await until("the comment to drop the transaction", async () => !h.gh.comment(1).includes("Needs attention"), 10_000);
     expect((await h.state())["terraform_data.a"]).toBe("a2");
+  });
+});
+
+describe("a command on a pull request from a fork", () => {
+  it("is ignored before anything is read or planned for it", async () => {
+    h.commit("f9", "a9", "b9");
+    h.gh.pulls.set(9, { number: 9, sha: "f9", ref: "main", files: ["infra/app/main.tf"], mergeable: true, reviews: [], fork: true });
+    const seen = h.gh.dispatches.length;
+    const from = h.gh.requests.length;
+    expect((await h.gh.webhook(h.url, "issue_comment", h.gh.commentEvent(9, "alice", "tofugraph plan"))).status).toBe(202);
+    await until("the pull request to be read", async () => h.gh.requests.slice(from).includes("GET /repos/acme/infra/pulls/9"), 10_000);
+    await new Promise((r) => setTimeout(r, 1000));
+    // Only the pull request itself was read: not its files, its configuration or the commenter's permission.
+    expect(h.gh.requests.slice(from).filter((r) => !r.startsWith("POST /app/installations/"))).toEqual(["GET /repos/acme/infra/pulls/9"]);
+    expect(h.gh.dispatches.length).toBe(seen);
+    expect(h.gh.comment(9)).toBe("");
   });
 });

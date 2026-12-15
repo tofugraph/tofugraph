@@ -119,8 +119,10 @@ export function scriptMetadata(bindings: unknown[], migrationTag: string | undef
     compatibility_flags: [...COMPATIBILITY_FLAGS],
     bindings,
     keep_bindings: [...KEPT_BINDINGS],
-    // Workers Logs keeps what the Worker logs, server errors included, for the dashboard.
-    observability: { enabled: logs, head_sampling_rate: 1 },
+    // Workers Logs keeps what the Worker logs, server errors included, for the dashboard. Invocation logs, which
+    // record every request's URL and headers, stay off: sign-in links and GitHub's callbacks carry one-time codes in
+    // their query strings, which the logs' redaction does not recognise. Query strings are left out of URLs too.
+    observability: { enabled: logs, head_sampling_rate: 1, redact_query_string: true, logs: { enabled: logs, invocation_logs: false, head_sampling_rate: 1 } },
     ...(steps.length
       ? {
           migrations: {

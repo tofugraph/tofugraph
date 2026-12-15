@@ -65,6 +65,8 @@ const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["pulls", "publish_tries", "INTEGER NOT NULL DEFAULT 0"],
   ["runs", "state", "TEXT"],
   ["runs", "dispatch_tries", "INTEGER NOT NULL DEFAULT 0"],
+  ["runs", "reported_token", "TEXT"],
+  ["runs", "output_format", "INTEGER NOT NULL DEFAULT 0"],
 ];
 
 export function migrateOrchestration(sql: SqlStorage): void {
@@ -75,6 +77,9 @@ export function migrateOrchestration(sql: SqlStorage): void {
   // The state a run is on, so that runs can be listed by state without reading each run.
   sql.exec("UPDATE runs SET state = json_extract(project_json, '$.state') WHERE state IS NULL");
   sql.exec("CREATE INDEX IF NOT EXISTS runs_by_state ON runs (state, created_at)");
+  sql.exec("CREATE INDEX IF NOT EXISTS runs_by_reported_token ON runs (reported_token)");
+  // Output stored as text, which is sealed once the deployment has an encryption key; empty when there is none.
+  sql.exec(`CREATE INDEX IF NOT EXISTS runs_with_text_output ON runs (id) WHERE output_format = ${OUTPUT_TEXT} AND output IS NOT NULL`);
 }
 
 /** A self-hosted agent, as its agent key describes it. */
@@ -108,11 +113,14 @@ export const HEARTBEAT_TIMEOUT = 10 * MIN;
 export const MAX_RUN = 6 * 60 * MIN;
 /** How long the token of an apply that timed out keeps working for its own transaction, in case the job is still running. */
 const LATE_APPLY = 24 * 60 * MIN;
+/** How long a run's token may repeat the report it sent. */
+const REPORT_GRACE = 60 * MIN;
 /** How many times publishing a pull request's comment and statuses is tried again after a failure. */
 const PUBLISH_TRIES = 10;
 const OUTPUT_MAX = 64 * 1024;
-/** Run output is sealed with the deployment's encryption key, like states; sealed output is stored as this prefix and base64. */
-const SEALED = "sealed:";
+/** How run output is stored, in runs.output_format: as text, or sealed with the deployment's encryption key and base64 encoded. */
+const OUTPUT_TEXT = 0;
+const OUTPUT_SEALED = 1;
 /** How often a webhook delivery is tried before it is dropped; GitHub's Redeliver can bring it back. */
 const EVENT_ATTEMPTS = 8;
 /** How often starting a run's workflow is tried before the run fails. */
@@ -183,6 +191,8 @@ export interface RunRow {
   log_url: string | null;
   summary: string | null;
   output: string | null;
+  /** OUTPUT_TEXT or OUTPUT_SEALED; the column is added by migration, so a row read before it may lack it. */
+  output_format: number;
   error: string | null;
   actor: string;
   created_at: number;
@@ -194,6 +204,8 @@ export interface RunRow {
   state: string;
   /** How often starting the run's workflow failed; while it is waiting, deadline is when it is tried again. */
   dispatch_tries: number;
+  /** The token of a run that reported, which may only repeat its report for REPORT_GRACE, in case the answer was lost. */
+  reported_token: string | null;
   [k: string]: SqlStorageValue;
 }
 
@@ -299,7 +311,8 @@ function permanentFailure(err: unknown): boolean {
 
 const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
 
-export function runView(r: RunRow) {
+/** A run as the API shows it. Sealed output is left out unless it is given, opened, as output. */
+export function runView(r: RunRow, output: string | null = r.output_format === OUTPUT_SEALED ? null : r.output) {
   const p = JSON.parse(r.project_json) as Project;
   return {
     id: r.id,
@@ -315,7 +328,7 @@ export function runView(r: RunRow) {
     sha: r.sha,
     tx_id: r.tx_id,
     summary: r.summary ? (JSON.parse(r.summary) as PlanSummary) : null,
-    output: r.output,
+    output,
     error: r.error,
     log_url: r.log_url,
     actor: r.actor,
@@ -342,18 +355,47 @@ export class Orchestrator {
 
   private readonly sealer: Sealer;
 
-  private async sealOutput(text: string): Promise<string> {
-    return this.sealer.enabled ? SEALED + base64(await this.sealer.sealText(text)) : text;
+  private async sealOutput(text: string): Promise<{ output: string; format: number }> {
+    return this.sealer.enabled ? { output: base64(await this.sealer.sealText(text)), format: OUTPUT_SEALED } : { output: text, format: OUTPUT_TEXT };
+  }
+
+  /** A run's output, opened if it is sealed. */
+  private async openOutput(r: RunRow): Promise<string | null> {
+    if (r.output === null || r.output_format !== OUTPUT_SEALED) return r.output;
+    try {
+      return await this.sealer.openText(fromBase64(r.output));
+    } catch (e) {
+      console.error("opening run output", r.id, e);
+      return "(the output could not be decrypted)";
+    }
   }
 
   /** A run's view with its output readable. */
-  async openView<V extends { output: string | null }>(v: V): Promise<V> {
-    if (!v.output?.startsWith(SEALED)) return v;
-    try {
-      return { ...v, output: await this.sealer.openText(fromBase64(v.output.slice(SEALED.length))) };
-    } catch (e) {
-      console.error("opening run output", e);
-      return { ...v, output: "(the output could not be decrypted)" };
+  async openRunView(r: RunRow): Promise<ReturnType<typeof runView>> {
+    return runView(r, await this.openOutput(r));
+  }
+
+  /**
+   * Seals output stored as text before the deployment had an encryption key, a batch at a time, for at most
+   * budget milliseconds; an alarm soon after goes on with the rest.
+   */
+  async sealTextOutputs(budget = 5_000): Promise<void> {
+    if (!this.sealer.enabled) return;
+    const end = Date.now() + budget;
+    for (;;) {
+      const rows = this.sql
+        .exec<{ id: string; output: string }>(`SELECT id, output FROM runs WHERE output_format = ${OUTPUT_TEXT} AND output IS NOT NULL LIMIT 50`)
+        .toArray();
+      if (!rows.length) return;
+      for (const row of rows) {
+        const o = await this.sealOutput(row.output);
+        // Unless a report replaced the output meanwhile.
+        this.sql.exec(`UPDATE runs SET output = ?, output_format = ? WHERE id = ? AND output_format = ${OUTPUT_TEXT} AND output = ?`, o.output, o.format, row.id, row.output);
+      }
+      if (Date.now() > end) {
+        await this.alarmBy(Date.now() + 1000);
+        return;
+      }
     }
   }
 
@@ -366,9 +408,25 @@ export class Orchestrator {
 
   // ---- central config ------------------------------------------------------
 
+  /**
+   * The tenant's settings. Settings that no longer parse stop pull request runs until an admin sets them again;
+   * they never fall back to the defaults, which may allow more.
+   */
   central(): CentralConfig {
+    const r = this.storedCentral();
+    if ("error" in r) throw new HttpError(409, r.error);
+    return r.config;
+  }
+
+  /** The tenant's settings, or why the stored ones cannot be read, with what is stored so an admin can fix it. */
+  storedCentral(): { config: CentralConfig } | { error: string; stored: string } {
     const r = this.sql.exec<{ data: string }>("SELECT data FROM orch_config WHERE id = 1").toArray()[0];
-    return parseCentral(r ? JSON.parse(r.data) : null);
+    if (!r) return { config: parseCentral(null) };
+    try {
+      return { config: parseCentral(JSON.parse(r.data), true) };
+    } catch (e) {
+      return { error: `the tenant's pull request settings cannot be read (${(e as Error).message}); an admin can set them again with tofugraph config set`, stored: r.data };
+    }
   }
 
   setCentral(v: unknown, actor: string): CentralConfig {
@@ -818,6 +876,8 @@ export class Orchestrator {
     const gh = await this.gh(installation);
     const pr = await gh.json<PullPayload & { mergeable: boolean | null }>("GET", `/repos/${repo.full_name}/pulls/${number}`);
     if (pr.state !== "open") return;
+    // Commands on pull requests from forks are ignored before anything is read or planned for them.
+    if (pr.head.repo?.full_name !== repo.full_name) return;
     const known = this.pull(repo.full_name, number);
     // A configuration stored before the default branch decided how pull requests apply is read again.
     const legacy = !!known?.config && this.config(known)!.policy !== POLICY;
@@ -1005,19 +1065,21 @@ export class Orchestrator {
   private putRun(r: RunRow): void {
     this.sql.exec(
       `INSERT INTO runs (id, repo, number, project, project_json, command, executor, status, sha, tx_id, token_hash, deadline, gh_run_id, agent, idle_at, log_url,
-         summary, output, error, actor, created_at, started_at, finished_at, plan_sha256, state, dispatch_tries)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         summary, output, error, actor, created_at, started_at, finished_at, plan_sha256, state, dispatch_tries, reported_token, output_format)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET status = excluded.status, tx_id = excluded.tx_id, token_hash = excluded.token_hash, deadline = excluded.deadline,
          gh_run_id = excluded.gh_run_id, agent = excluded.agent, idle_at = excluded.idle_at, log_url = excluded.log_url, summary = excluded.summary, output = excluded.output, error = excluded.error,
-         started_at = excluded.started_at, finished_at = excluded.finished_at, plan_sha256 = excluded.plan_sha256, dispatch_tries = excluded.dispatch_tries`,
+         started_at = excluded.started_at, finished_at = excluded.finished_at, plan_sha256 = excluded.plan_sha256, dispatch_tries = excluded.dispatch_tries,
+         reported_token = excluded.reported_token, output_format = excluded.output_format`,
       r.id, r.repo, r.number, r.project, r.project_json, r.command, r.executor, r.status, r.sha, r.tx_id, r.token_hash, r.deadline, r.gh_run_id,
       r.agent, r.idle_at ?? null, r.log_url, r.summary, r.output, r.error, r.actor, r.created_at, r.started_at, r.finished_at, r.plan_sha256 ?? null,
-      r.state ?? (JSON.parse(r.project_json) as Project).state, r.dispatch_tries ?? 0,
+      r.state ?? (JSON.parse(r.project_json) as Project).state, r.dispatch_tries ?? 0, r.reported_token ?? null, r.output_format ?? OUTPUT_TEXT,
     );
   }
 
   /** The latest plan and apply run of each shown project at the head commit. */
-  private views(pull: PullRow): ProjectView[] {
+  /** The pull request's projects at its head commit, each with its latest plan run and the apply of that plan. */
+  private projectRuns(pull: PullRow): { p: Project; plan: RunRow | null; apply: RunRow | null }[] {
     const cfg = this.config(pull);
     if (!cfg) return [];
     const names = new Set(JSON.parse(pull.projects) as string[]);
@@ -1029,8 +1091,27 @@ export class Orchestrator {
         const plan = mine.filter((r) => r.command === "plan").pop() ?? null;
         // An apply belongs to the plan it applies, so a newer plan hides it.
         const apply = mine.filter((r) => r.command === "apply" && plan && r.tx_id === plan.tx_id).pop() ?? null;
-        return { name: p.name, dir: p.dir, state: p.state, workspace: p.workspace, plan: plan && runView(plan), apply: apply && runView(apply) };
+        return { p, plan, apply };
       });
+  }
+
+  /** The projects' runs, without sealed output. */
+  private views(pull: PullRow): ProjectView[] {
+    return this.projectRuns(pull).map(({ p, plan, apply }) => ({ name: p.name, dir: p.dir, state: p.state, workspace: p.workspace, plan: plan && runView(plan), apply: apply && runView(apply) }));
+  }
+
+  /** The projects' runs, with their output opened. */
+  private async openViews(pull: PullRow): Promise<ProjectView[]> {
+    return Promise.all(
+      this.projectRuns(pull).map(async ({ p, plan, apply }) => ({
+        name: p.name,
+        dir: p.dir,
+        state: p.state,
+        workspace: p.workspace,
+        plan: plan && (await this.openRunView(plan)),
+        apply: apply && (await this.openRunView(apply)),
+      })),
+    );
   }
 
   private stateRef(p: Project): StateRef {
@@ -1066,6 +1147,8 @@ export class Orchestrator {
       plan_sha256: null,
       state: p.state,
       dispatch_tries: 0,
+      reported_token: null,
+      output_format: OUTPUT_TEXT,
     };
   }
 
@@ -1573,7 +1656,13 @@ export class Orchestrator {
         hash, Date.now() - LATE_APPLY,
       )
       .toArray()[0];
-    if (!r || !r.tx_id) return null;
+    if (!r || !r.tx_id) {
+      // A run that already reported: its token may only send the report again, which answers with what was recorded.
+      const done = this.sql
+        .exec<RunRow>("SELECT * FROM runs WHERE reported_token = ? AND finished_at > ?", hash, Date.now() - REPORT_GRACE)
+        .toArray()[0];
+      return done ? { id: `run:${done.id}`, name: `run ${done.id} (reported)`, tenant: this.tenant(), role: "viewer", states: [], reportOnly: true } : null;
+    }
     const p = JSON.parse(r.project_json) as Project;
     return {
       id: `run:${r.id}`,
@@ -1634,10 +1723,14 @@ export class Orchestrator {
       }
       r.status = rep.ok ? "succeeded" : "failed";
       r.summary = rep.summary ? JSON.stringify(rep.summary) : null;
-      r.output = rep.output ? await this.sealOutput(tail(String(rep.output), OUTPUT_MAX)) : null;
+      const output = rep.output ? await this.sealOutput(tail(String(rep.output), OUTPUT_MAX)) : null;
+      r.output = output?.output ?? null;
+      r.output_format = output?.format ?? OUTPUT_TEXT;
       r.error = rep.error ? String(rep.error).slice(0, 4000) : null;
       if (rep.log_url) r.log_url = String(rep.log_url);
       r.finished_at = Date.now();
+      // The token stops working, except to repeat this report: a runner whose answer was lost tries again.
+      r.reported_token = r.token_hash;
       r.token_hash = null;
       r.deadline = null;
       this.putRun(r);
@@ -1724,6 +1817,12 @@ export class Orchestrator {
 
   // ---- timeouts -----------------------------------------------------------------
 
+  /** Makes sure the alarm goes off by t. */
+  private async alarmBy(t: number): Promise<void> {
+    const cur = await this.ctx.storage.getAlarm();
+    if (cur === null || cur > t) await this.ctx.storage.setAlarm(t);
+  }
+
   private armAlarm(): void {
     const next = this.sql.exec<{ t: number | null }>(
       `SELECT MIN(t) AS t FROM (SELECT MIN(deadline) AS t FROM runs WHERE deadline IS NOT NULL AND status IN ('waiting', 'dispatched', 'running')
@@ -1741,6 +1840,7 @@ export class Orchestrator {
   }
 
   async alarm(): Promise<void> {
+    await this.sealTextOutputs();
     await this.serialize(async () => {
       const now = Date.now();
       const due = this.sql
@@ -1824,9 +1924,7 @@ export class Orchestrator {
     const cfg = this.config(pull);
     if (!cfg && !pull.config_error && !pull.note && !(JSON.parse(pull.held ?? "[]") as HeldTx[]).length) return;
     const held = await this.refreshHeld(pull);
-    const projects = await Promise.all(
-      this.views(pull).map(async (v) => ({ ...v, plan: v.plan && (await this.openView(v.plan)), apply: v.apply && (await this.openView(v.apply)) })),
-    );
+    const projects = await this.openViews(pull);
     const input: CommentInput = { sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects, note: pull.note, configError: pull.config_error, held };
     const body = renderComment(input);
     const gh = await this.gh(pull.installation_id);

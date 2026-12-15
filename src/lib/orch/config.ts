@@ -72,9 +72,10 @@ function strList(v: unknown, what: string): string[] {
 /** The most globs a list in a configuration may have. */
 const MAX_GLOBS = 100;
 
-/** A list of globs, each within the length and wildcard limits. */
-function globList(v: unknown, what: string): string[] {
+/** A list of globs, each within the length and wildcard limits unless the list was stored before those limits. */
+function globList(v: unknown, what: string, stored = false): string[] {
   const l = strList(v, what);
+  if (stored) return l;
   if (l.length > MAX_GLOBS) throw new ConfigError(`${what}: at most ${MAX_GLOBS} globs`);
   for (const g of l) {
     const msg = globError(g);
@@ -108,23 +109,26 @@ export function cleanPath(p: string): string | null {
   return out.join("/");
 }
 
-function repoStates(v: unknown): Record<string, string[]> {
+function repoStates(v: unknown, stored: boolean): Record<string, string[]> {
   if (v === undefined || v === null) return {};
   if (typeof v !== "object" || Array.isArray(v)) throw new ConfigError("repo_states must map repository globs to lists of state globs");
   const out: Record<string, string[]> = {};
   for (const [repo, l] of Object.entries(v as Record<string, unknown>)) {
     if (!repo) throw new ConfigError("repo_states: a repository glob is empty");
-    const bad = globError(repo);
+    const bad = stored ? null : globError(repo);
     if (bad) throw new ConfigError(`repo_states: ${bad}`);
-    const states = globList(l, `repo_states.${repo}`);
+    const states = globList(l, `repo_states.${repo}`, stored);
     if (!states.length) throw new ConfigError(`repo_states.${repo} must name at least one state glob`);
     out[repo] = states;
   }
   return out;
 }
 
-/** Validates and normalises central config, filling defaults. */
-export function parseCentral(v: unknown): CentralConfig {
+/**
+ * Validates and normalises central config, filling defaults. stored reads settings saved earlier: their globs
+ * were accepted then, so the size limits on new globs do not apply to them (matching stays linear in any case).
+ */
+export function parseCentral(v: unknown, stored = false): CentralConfig {
   if (v === null || v === undefined) return { ...DEFAULT_CENTRAL };
   if (typeof v !== "object" || Array.isArray(v)) throw new ConfigError("config must be an object");
   const o = v as Record<string, unknown>;
@@ -146,9 +150,9 @@ export function parseCentral(v: unknown): CentralConfig {
     runner,
     runners: [...new Set(runners)],
     apply_teams: strList(o.apply_teams, "apply_teams"),
-    repos: globList(o.repos, "repos"),
-    states: globList(o.states, "states"),
-    repo_states: repoStates(o.repo_states),
+    repos: globList(o.repos, "repos", stored),
+    states: globList(o.states, "states", stored),
+    repo_states: repoStates(o.repo_states, stored),
     workflow,
   };
 }

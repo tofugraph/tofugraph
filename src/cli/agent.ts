@@ -13,6 +13,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { UsageError } from "./client";
+import { ERRORED_STATE, KEEP_DIR_EXIT } from "./run";
 import { runApiPath, type ClaimedRun } from "./runner";
 
 /** A run the server offers to agents. */
@@ -72,6 +73,8 @@ export class Agent {
   private readonly base: string;
   private readonly queue = new Map<string, Offer>();
   private readonly active = new Map<string, Promise<void>>();
+  /** Run directories to keep instead of deleting, because they hold the only copy of an apply's state. */
+  private readonly keep = new Set<string>();
   private ws: WebSocket | null = null;
   private timers: NodeJS.Timeout[] = [];
   private stopping = false;
@@ -235,7 +238,9 @@ export class Agent {
         this.o.log(`tofugraph agent: ${label}: done`);
       }
     } finally {
-      await this.cleanUp(dir);
+      if (this.keep.delete(dir)) {
+        this.o.log(`tofugraph agent: kept ${dir}, because its checkout holds the only copy of the state an apply wrote (${ERRORED_STATE}); delete it once the state is safe`);
+      } else await this.cleanUp(dir);
     }
   }
 
@@ -288,6 +293,7 @@ export class Agent {
     }
     const { checkout: _checkout, ...forRunner } = claimed;
     const result = await this.spawnRunner(JSON.stringify(forRunner), src, home, label);
+    if (result === KEEP_DIR_EXIT) this.keep.add(dir);
     // A runner that reported a failure exits non-zero too; the server ignores a second report.
     return result === 0 ? null : typeof result === "string" ? result : `the runner exited with code ${result}`;
   }

@@ -8,12 +8,13 @@
 // same time.
 
 import { spawn } from "node:child_process";
-import { accessSync, constants, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, constants, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { type StateRef, refString } from "../lib/names";
 import { ApiError, type Client, type Connection, UsageError, apiStatePath, backendAddress, backendConfig, statePath } from "./client";
+import { checkPlanBackend } from "./planfile";
 
 export interface Tx {
   id: string;
@@ -85,10 +86,15 @@ export class Runner {
   private readonly client: Client;
   private readonly state: StateRef;
 
+  /**
+   * With pin, as for a pull request run, the run always uses the state's own addresses on this server: they override
+   * any address in the project's backend block or in the environment, and apply checks that a saved plan names them.
+   */
   constructor(
     conn: Connection,
     private readonly bin: string,
     private readonly log: (s: string) => void = (s) => process.stderr.write(s + "\n"),
+    private readonly pin = false,
   ) {
     this.client = conn.client;
     this.state = conn.state!;
@@ -98,14 +104,20 @@ export class Runner {
     return `${apiStatePath(this.state)}/transactions/${encodeURIComponent(id)}${rest}`;
   }
 
+  /** The state's backend addresses on this server. */
+  addresses(): { address: string; lock_address: string; unlock_address: string } {
+    const address = this.client.url + statePath(this.state);
+    return { address, lock_address: address + "/lock", unlock_address: address + "/lock" };
+  }
+
   /** The environment for a run in a transaction: the key is sent as KEY#TXID. */
   env(txId: string, base = process.env): NodeJS.ProcessEnv {
     const env = { ...base };
-    const addr = this.client.url + statePath(this.state);
-    if (!base.TF_HTTP_ADDRESS) {
-      env.TF_HTTP_ADDRESS = addr;
-      env.TF_HTTP_LOCK_ADDRESS = addr + "/lock";
-      env.TF_HTTP_UNLOCK_ADDRESS = addr + "/lock";
+    if (this.pin || !base.TF_HTTP_ADDRESS) {
+      const a = this.addresses();
+      env.TF_HTTP_ADDRESS = a.address;
+      env.TF_HTTP_LOCK_ADDRESS = a.lock_address;
+      env.TF_HTTP_UNLOCK_ADDRESS = a.unlock_address;
     }
     env.TF_HTTP_USERNAME ||= "tofugraph";
     env.TF_HTTP_PASSWORD = `${this.client.key}#${txId}`;
@@ -194,6 +206,14 @@ export class Runner {
    * until someone commits or discards it, whatever happens to this process.
    */
   async apply(planPath: string, txId: string, extra: string[], tee?: (s: string) => void): Promise<Tx> {
+    // A saved plan carries its own backend addresses, which apply uses instead of the working directory's.
+    if (this.pin) {
+      try {
+        checkPlanBackend(readFileSync(planPath), this.addresses());
+      } catch (e) {
+        throw new Error(`${(e as Error).message}; nothing was applied`);
+      }
+    }
     try {
       await this.client.json<Tx>("POST", this.txPath(txId, "/applying"));
     } catch (e) {
@@ -201,11 +221,16 @@ export class Runner {
       throw e;
     }
     let applyErr: unknown = null;
+    const started = Date.now();
     try {
       await this.run(txId, ["apply", "-input=false", ...(tee ? ["-no-color"] : []), ...extra, planPath], false, tee);
     } catch (e) {
       applyErr = e;
     }
+    // When the server refuses the state, for example because it is larger than the server takes, OpenTofu and
+    // Terraform write it to errored.tfstate in the working directory instead. Committing now would record an older
+    // state than the resources that exist, so the transaction stays open and the state is kept.
+    if (applyErr && isNewFile(ERRORED_STATE, started)) await this.keepUnsaved(txId, (applyErr as Error).message);
     // Commit even when apply failed part way: the state it wrote describes what now exists.
     let tx: Tx;
     const kept = `The applied state is kept in the transaction until it is committed or discarded: tofugraph tx commit ${txId}, or tofugraph tx abort ${txId} --discard-state. Download it with: tofugraph tx state ${txId}`;
@@ -227,6 +252,27 @@ export class Runner {
     }
     if (applyErr) throw new Error(`apply failed: ${(applyErr as Error).message}`);
     return tx;
+  }
+
+  /**
+   * Keeps the state an apply wrote but could not save: on the server with the transaction, which stays open, and
+   * in errored.tfstate. Always throws: an UnsavedStateError when only the file holds it.
+   */
+  private async keepUnsaved(txId: string, why: string): Promise<never> {
+    const file = resolve(ERRORED_STATE);
+    const data = readFileSync(file);
+    const next = `Once the server can take the whole state, write it to the transaction and run tofugraph tx commit ${txId}; or discard the transaction with tofugraph tx abort ${txId} --discard-state after moving what it created elsewhere.`;
+    try {
+      await this.client.request("PUT", this.txPath(txId, "/unsaved-state"), data, { "content-type": "application/json" });
+    } catch (e) {
+      throw new UnsavedStateError(
+        `apply failed (${why}), and the server did not take the state it wrote (${data.length} bytes), nor keep it with transaction ${txId}: ${(e as Error).message}. The only copy of that state is ${file}: keep it. Transaction ${txId} stays open. ${next}`,
+        file,
+      );
+    }
+    throw new Error(
+      `apply failed (${why}), and the server did not take the state it wrote (${data.length} bytes). The state is kept with transaction ${txId}, which stays open: read it with tofugraph tx state ${txId} --unsaved. It is also in ${file}. ${next}`,
+    );
   }
 
   /**
@@ -252,28 +298,29 @@ export class Runner {
 
   /**
    * Runs "init" for a working directory whose state lives in transaction txId.
-   * With pin, the state's addresses are given on the command line, where they
+   * A pinned runner gives the state's addresses on the command line, where they
    * override any address in the project's backend block, and init fails
-   * unless the project uses the http backend. A pull request run pins them,
-   * so that a backend block in the pull request cannot send the run's token
-   * and state to another server.
+   * unless the project then uses the http backend at exactly those addresses.
+   * A pull request run pins them, so that a backend block in the pull request
+   * cannot send the run's token and state to another server.
    */
-  async init(txId: string, tee?: (s: string) => void, pin = false): Promise<void> {
+  async init(txId: string, tee?: (s: string) => void): Promise<void> {
     const args = ["init", "-input=false", ...(tee ? ["-no-color"] : [])];
-    if (pin) {
-      const env = this.env(txId);
+    const want = this.addresses();
+    if (this.pin) {
       args.push(
         "-reconfigure",
-        `-backend-config=address=${env.TF_HTTP_ADDRESS}`,
-        `-backend-config=lock_address=${env.TF_HTTP_LOCK_ADDRESS ?? `${env.TF_HTTP_ADDRESS}/lock`}`,
-        `-backend-config=unlock_address=${env.TF_HTTP_UNLOCK_ADDRESS ?? `${env.TF_HTTP_ADDRESS}/lock`}`,
+        `-backend-config=address=${want.address}`,
+        `-backend-config=lock_address=${want.lock_address}`,
+        `-backend-config=unlock_address=${want.unlock_address}`,
       );
     }
     await this.run(txId, args, false, tee);
-    if (pin) {
-      const { type, address } = backendConfig(".", this.env(txId));
-      if (type !== "http" || address !== this.env(txId).TF_HTTP_ADDRESS) {
-        throw new Error(`the project must use the http backend with an empty block (backend "http" {}); init configured ${type || "no"} backend${address ? ` at ${address}` : ""}`);
+    if (this.pin) {
+      const got = backendConfig(".", this.env(txId));
+      if (got.type !== "http" || got.address !== want.address || got.lock_address !== want.lock_address || got.unlock_address !== want.unlock_address) {
+        const at = got.address ? ` at ${got.address} (lock ${got.lock_address || "not set"}, unlock ${got.unlock_address || "not set"})` : "";
+        throw new Error(`the project must use the http backend with an empty block (backend "http" {}); init configured ${got.type || "no"} backend${at}`);
       }
     }
   }
@@ -302,6 +349,31 @@ export class Runner {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  }
+}
+
+/** Where OpenTofu and Terraform write a state that the backend refused. */
+export const ERRORED_STATE = "errored.tfstate";
+
+/** The exit code that tells tofugraph agent to keep a run's directory, because it holds the only copy of a state. */
+export const KEEP_DIR_EXIT = 3;
+
+/** An apply's state that only a local file holds. */
+export class UnsavedStateError extends Error {
+  constructor(
+    message: string,
+    readonly file: string,
+  ) {
+    super(message);
+  }
+}
+
+/** Whether file exists and was written at or after since. */
+function isNewFile(file: string, since: number): boolean {
+  try {
+    return statSync(file).mtimeMs >= since - 1000;
+  } catch {
+    return false;
   }
 }
 
