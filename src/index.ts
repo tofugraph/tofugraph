@@ -311,6 +311,17 @@ async function readJson<T>(req: Request): Promise<T> {
   }
 }
 
+/** A JSON body, where an empty body counts as {}. */
+async function readJsonOrEmpty(req: Request): Promise<unknown> {
+  const text = await req.text();
+  if (text.trim() === "") return {};
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new HttpError(400, "invalid JSON body");
+  }
+}
+
 async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Response> {
   const parts = pathSegments(url.pathname.slice("/api/v1/".length));
   const m = req.method;
@@ -498,7 +509,7 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
     if (m === "GET") return stateApi(env, ref, p, m, rest, q);
     // Plan files are raw bytes; every other body is JSON.
     if (route.op === "tx.plan.put") return stateApi(env, ref, p, m, rest, q, { raw: req.body });
-    return stateApi(env, ref, p, m, rest, q, { json: await req.json().catch(() => ({})) });
+    return stateApi(env, ref, p, m, rest, q, { json: await readJsonOrEmpty(req) });
   }
 
   return error(404, "not found");

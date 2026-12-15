@@ -56,7 +56,7 @@ It cannot create agent keys.
 | `POST /tenants` `{name}` | root | create a tenant |
 | `GET, POST /admin-keys`, `DELETE /admin-keys/{id}` | root | manage admin keys |
 | `GET, POST /tenants/{t}/keys` `{name, role, states}`, `DELETE /tenants/{t}/keys/{id}` | admin | manage tenant keys; the secret is returned once. Role `agent` with `repos` (1 to 50 OWNER/REPO globs, matched case-insensitively) makes an agent key |
-| `GET, PUT /tenants/{t}/retention` | viewer, admin | the tenant's retention policy |
+| `GET, PUT /tenants/{t}/retention` | viewer, admin | the tenant's retention policy `{keep_days, keep_versions, max_days}`; a PUT replaces it, and fields left out or null are not set |
 | `GET /tenants/{t}/states[?deleted=true]` | viewer | the tenant's states and workspaces |
 | `GET /tenants/{t}/audit[?limit=&before=]` | admin | audit log, newest first; see below |
 | `GET /tenants/{t}/resources` | viewer | search every state; see below |
@@ -70,8 +70,8 @@ It cannot create agent keys.
 | `GET /states/{t}/{s}/{w}/diff?from=&to=` | viewer | instances that changed between two revisions |
 | `GET /states/{t}/{s}/{w}/blast-radius?address=` | viewer | resources that depend on a resource, directly or not |
 | `GET /states/{t}/{s}/{w}/lock` | viewer | the lock holder, or 404 |
-| `GET, PUT /states/{t}/{s}/{w}/retention` | viewer, admin | the state's retention override |
-| `POST /states/{t}/{s}/{w}/prune` `{policy}` | admin | apply a retention policy now |
+| `GET, PUT /states/{t}/{s}/{w}/retention` | viewer, admin | the state's retention override, or null; fields left out or null follow the tenant, and `keep_days` and `max_days` may not be lower than the tenant's `keep_days` |
+| `POST /states/{t}/{s}/{w}/prune` `{policy}` | admin | apply the state's retention policy now, with the fields given replaced for this run; returns the policy used and the deleted revisions |
 | `GET /states/{t}/{s}/{w}/transactions[?status=]` | viewer | transactions, newest first |
 | `POST /states/{t}/{s}/{w}/transactions` `{label}` | planner | open a transaction owned by the calling key, with an optional label shown in conflicts |
 | `GET /states/{t}/{s}/{w}/transactions/{id}` | viewer | a transaction with its log; `applied` says whether an apply may have changed it (see below) |

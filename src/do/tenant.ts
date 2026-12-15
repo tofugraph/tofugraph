@@ -6,7 +6,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../env";
 import { randomId, randomSecret, sha256Hex } from "../lib/crypto";
 import type { RetentionPolicy } from "../lib/retention";
-import { validatePolicy } from "../lib/retention";
+import { parsePolicy } from "../lib/retention";
 import { isRole, type Principal, type Role } from "../lib/roles";
 import type { ActionsClaims } from "../lib/github";
 import { HttpError } from "../lib/http";
@@ -201,11 +201,11 @@ export class TenantDO extends DurableObject<Env> {
     return r ? (JSON.parse(r) as RetentionPolicy) : {};
   }
 
-  async setRetention(p: RetentionPolicy, actor: string): Promise<{ policy: RetentionPolicy } | { error: string }> {
-    const msg = validatePolicy(p);
-    if (msg) return { error: msg };
-    const clean: RetentionPolicy = {};
-    for (const k of ["keep_days", "keep_versions", "max_days"] as const) if (p[k]) clean[k] = p[k];
+  /** Replaces the tenant's policy; fields left out or null are not set. */
+  async setRetention(body: unknown, actor: string): Promise<{ policy: RetentionPolicy } | { error: string }> {
+    const r = parsePolicy(body ?? {});
+    if ("error" in r) return r;
+    const clean = r.policy;
     this.sql.exec("UPDATE info SET retention = ? WHERE id = 1", JSON.stringify(clean));
     this.audit(actor, "tenant.retention", "", JSON.stringify(clean));
     return { policy: clean };

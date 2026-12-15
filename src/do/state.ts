@@ -29,7 +29,7 @@ import { error, HttpError, intParam, json } from "../lib/http";
 import { refString, type StateRef } from "../lib/names";
 import { allows, isRole, type Role } from "../lib/roles";
 import { AUDIT_HEADER, auditHeader, backendMethods, backendPermission, stateRoute, validTxId, type BackendOp, type StateOp } from "../lib/access";
-import { effectivePolicy, revisionsToDelete, validatePolicy, type RetentionPolicy } from "../lib/retention";
+import { effectivePolicy, floorError, parsePolicy, revisionsToDelete, validatePolicy, type RetentionPolicy } from "../lib/retention";
 import { compileFilter, maskSensitive, type SearchItem } from "../lib/search";
 
 const CHUNK = 1024 * 1024; // revision blobs are stored in 1 MiB chunks
@@ -1087,13 +1087,14 @@ export class StateDO extends DurableObject<Env> {
       case "retention.get":
         return json({ policy: this.meta()?.retention ?? null });
       case "retention.set": {
-        const r = await this.serialize(async () => this.setRetention((await req.json()) as RetentionPolicy | null));
+        const body = await jsonBody(req);
+        const r = await this.serialize(async () => this.setRetention(body));
         return audited(json(r), "state.retention", JSON.stringify(r.policy));
       }
       case "prune": {
-        const policy = (await req.json()) as RetentionPolicy;
-        const r = await this.serialize(() => this.prune(policy));
-        return audited(json(r), "state.prune", `${JSON.stringify(policy)}; deleted ${r.deleted.length} revisions`);
+        const body = await jsonBody(req, {});
+        const r = await this.serialize(() => this.pruneNow(body));
+        return audited(json(r), "state.prune", `${JSON.stringify(r.policy)}; deleted ${r.deleted.length} revisions`);
       }
       case "tx.list":
         return json(this.listTransactions(q));
@@ -1295,15 +1296,47 @@ export class StateDO extends DurableObject<Env> {
     return { transactions: rows.map(txView) };
   }
 
-  private async setRetention(p: RetentionPolicy | null) {
-    if (p) {
-      const msg = validatePolicy(p);
+  /**
+   * Sets or, with null, removes the state's override of the tenant policy. Fields left out or null follow the
+   * tenant, and the override may not lower the tenant's keep_days.
+   */
+  private async setRetention(body: unknown): Promise<{ policy: RetentionPolicy | null }> {
+    if (!this.meta()) throw new HttpError(404, "no such state");
+    let p: RetentionPolicy | null = null;
+    if (body !== null) {
+      const r = parsePolicy(body);
+      if ("error" in r) throw new HttpError(400, r.error);
+      p = r.policy;
+      const tenant = await this.tenantPolicy();
+      const msg = floorError(tenant, p) ?? validatePolicy(effectivePolicy(tenant, p));
       if (msg) throw new HttpError(400, msg);
     }
+    // Read again: the tenant call above may have let another request in.
     const m = this.meta();
     if (!m) throw new HttpError(404, "no such state");
     this.putMeta({ ...m, retention: p });
     return { policy: p };
+  }
+
+  private async tenantPolicy(): Promise<RetentionPolicy> {
+    const m = this.meta();
+    return m ? await this.env.TENANT.getByName(m.tenant).retention() : {};
+  }
+
+  /**
+   * Prunes now. The fields given replace those of the state's policy for this run only; the tenant's keep_days
+   * stays a floor.
+   */
+  private async pruneNow(body: unknown): Promise<{ policy: RetentionPolicy; deleted: number[] }> {
+    const r = parsePolicy(body ?? {});
+    if ("error" in r) throw new HttpError(400, r.error);
+    const tenant = await this.tenantPolicy();
+    const msg = floorError(tenant, r.policy);
+    if (msg) throw new HttpError(400, msg);
+    const policy = effectivePolicy(tenant, { ...(this.meta()?.retention ?? {}), ...r.policy });
+    const invalid = validatePolicy(policy);
+    if (invalid) throw new HttpError(400, invalid);
+    return { policy, ...(await this.prune(policy)) };
   }
 
   // ---- retention and expiry --------------------------------------------
@@ -1370,6 +1403,17 @@ export class StateDO extends DurableObject<Env> {
 }
 
 // ---- helpers -------------------------------------------------------------
+
+/** A request's JSON body, or empty if there is none; 400 if it is not JSON. */
+async function jsonBody(req: Request, empty?: unknown): Promise<unknown> {
+  const text = await req.text();
+  if (empty !== undefined && text.trim() === "") return empty;
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new HttpError(400, "the body must be JSON");
+  }
+}
 
 interface InstanceRow {
   key: string;

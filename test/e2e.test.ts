@@ -300,6 +300,11 @@ describe("api", () => {
       const w = await fetch(`${url}/acme/search`, { method: "POST", headers: { authorization: `Bearer ${keys.applier}` }, body: JSON.stringify({ ...st, serial }) });
       expect(w.status).toBe(200);
     }
+    // The tenant's keep_days is a floor that a prune cannot go below.
+    const kept = await api<{ deleted: number[] }>("POST", "/api/v1/states/acme/search/default/prune", keys.admin!, { keep_versions: 1 });
+    expect(kept.status).toBe(200);
+    expect(kept.body.deleted).toEqual([]);
+    expect((await api("PUT", "/api/v1/tenants/acme/retention", keys.admin!, { keep_versions: 100 })).status).toBe(200);
     const pruned = await api<{ deleted: number[] }>("POST", "/api/v1/states/acme/search/default/prune", keys.admin!, { keep_versions: 1 });
     expect(pruned.status).toBe(200);
     expect(pruned.body.deleted).toEqual([1, 2]);

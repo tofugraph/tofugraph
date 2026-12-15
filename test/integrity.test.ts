@@ -1,9 +1,11 @@
 // What a commit keeps when transactions overlap: changes outside a plan never
 // replace an instance another transaction reserved, two transactions that began
-// on an empty state can both commit, and a deleted state starts afresh.
+// on an empty state can both commit, and a deleted state starts afresh. And what
+// retention may delete: never a revision inside the tenant's keep_days.
 
 import type { Miniflare } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { CLI, run } from "./harness";
 import { ROOT_KEY, startServer } from "./server";
 
 interface Res {
@@ -182,5 +184,88 @@ describe("state integrity", () => {
     const c2 = await commit("gone2", early);
     expect(c2.status, c2.text).toBe(409);
     expect(await head("gone2")).toEqual({ b: "b1" });
+  });
+});
+
+describe("retention floor", () => {
+  let mf: Miniflare;
+  let url = "";
+  let key = "";
+
+  async function call(method: string, path: string, body?: unknown): Promise<Res> {
+    const r = await fetch(url + path, {
+      method,
+      headers: { authorization: `Bearer ${key}` },
+      body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
+    });
+    const text = await r.text();
+    let json: any = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      /* not JSON */
+    }
+    return { status: r.status, text, json };
+  }
+
+  const R = "/api/v1/states/acme/r/default/retention";
+  const P = "/api/v1/states/acme/r/default/prune";
+  const tg = (...args: string[]) => run("node", [CLI, ...args], "/tmp", { TOFUGRAPH_URL: url, TOFUGRAPH_API_KEY: key });
+
+  beforeAll(async () => {
+    ({ mf, url } = await startServer());
+    key = ROOT_KEY;
+    expect((await call("POST", "/api/v1/tenants", { name: "acme" })).status).toBe(201);
+    expect((await call("PUT", "/api/v1/tenants/acme/retention", { keep_days: 90, keep_versions: 100, max_days: 360 })).status).toBe(200);
+    key = (await call("POST", "/api/v1/tenants/acme/keys", { name: "ops", role: "admin" })).json.secret;
+    expect((await call("POST", "/acme/r", stateFile(1, { a: "a1" }))).status).toBe(200);
+  });
+
+  afterAll(() => mf?.dispose());
+
+  it("refuses a state override below the tenant's keep_days", async () => {
+    for (const body of [{ max_days: 30 }, { keep_days: 30 }, { keep_days: 30, max_days: 400 }]) {
+      const r = await call("PUT", R, body);
+      expect(r.status, JSON.stringify(body)).toBe(400);
+      expect(r.json.error).toContain("the tenant's keep_days (90)");
+    }
+    expect((await call("PUT", R, { keep_days: 120, max_days: 100 })).status).toBe(400);
+    expect((await call("PUT", R, { max_days: 30, keepdays: 400 })).json.error).toContain("unknown policy fields: keepdays");
+    expect((await call("GET", R)).json.policy).toBeNull();
+  });
+
+  it("sets only the fields given, and the others follow the tenant", async () => {
+    const r = await call("PUT", R, { keep_days: null, keep_versions: 10, max_days: null });
+    expect(r.status, r.text).toBe(200);
+    expect(r.json.policy).toEqual({ keep_versions: 10 });
+    // The CLI sends only the options given.
+    const set = await tg("retention", "set", "--state", "acme/r", "--max-days", "400");
+    expect(set.code, set.stderr).toBe(0);
+    expect((await call("GET", R)).json.policy).toEqual({ max_days: 400 });
+    const low = await tg("retention", "set", "--state", "acme/r", "--max-days", "30");
+    expect(low.code).toBe(1);
+    expect(low.stderr).toContain("the tenant's keep_days (90)");
+    expect((await tg("retention", "set", "--state", "acme/r")).stderr).toContain("give --keep-days");
+    expect((await call("GET", R)).json.policy).toEqual({ max_days: 400 });
+  });
+
+  it("validates a prune and keeps the tenant's floor", async () => {
+    for (const body of [{ keep_versions: "all", max_days: -5 }, { keep_days: 1 }, { max_days: 30 }, { keepdays: 1 }, [1], "x"]) {
+      const r = await call("POST", P, body);
+      expect(r.status, JSON.stringify(body)).toBe(400);
+    }
+    // With no body, or only some fields, it applies the state's policy with those fields replaced.
+    const now = await call("POST", P);
+    expect(now.status, now.text).toBe(200);
+    expect(now.json).toEqual({ policy: { keep_days: 90, keep_versions: 100, max_days: 400 }, deleted: [] });
+    const some = await call("POST", P, { keep_versions: 5 });
+    expect(some.json.policy).toEqual({ keep_days: 90, keep_versions: 5, max_days: 400 });
+  });
+
+  it("refuses unknown fields in the tenant policy", async () => {
+    key = ROOT_KEY;
+    const r = await call("PUT", "/api/v1/tenants/acme/retention", { keep_days: 90, maxdays: 360 });
+    expect(r.status).toBe(400);
+    expect((await call("GET", "/api/v1/tenants/acme/retention")).json.policy).toEqual({ keep_days: 90, keep_versions: 100, max_days: 360 });
   });
 });

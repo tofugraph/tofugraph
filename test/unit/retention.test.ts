@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { effectivePolicy, revisionsToDelete, validatePolicy } from "../../src/lib/retention";
+import { effectivePolicy, floorError, parsePolicy, revisionsToDelete, validatePolicy } from "../../src/lib/retention";
 
 const DAY = 86_400_000;
 const now = Date.UTC(2026, 11, 14);
@@ -42,5 +42,33 @@ describe("policies", () => {
   it("merges a state override over the tenant policy", () => {
     expect(effectivePolicy({ keep_days: 90, keep_versions: 100, max_days: 360 }, { keep_versions: 10 })).toEqual({ keep_days: 90, keep_versions: 10, max_days: 360 });
     expect(effectivePolicy({ keep_days: 90 }, null)).toEqual({ keep_days: 90 });
+    // Null in an override follows the tenant rather than removing its field.
+    expect(effectivePolicy({ keep_days: 90, keep_versions: 100, max_days: 360 }, { keep_days: null, keep_versions: null, max_days: 400 })).toEqual({
+      keep_days: 90,
+      keep_versions: 100,
+      max_days: 400,
+    });
+  });
+
+  it("keeps the tenant's keep_days as a floor", () => {
+    const tenant = { keep_days: 90, keep_versions: 100, max_days: 360 };
+    expect(floorError(tenant, { max_days: 30 })).toMatch(/max_days must not be less than the tenant's keep_days \(90\)/);
+    expect(floorError(tenant, { keep_days: 30 })).toMatch(/keep_days must not be less/);
+    expect(floorError(tenant, { keep_days: 120, max_days: 120 })).toBeNull();
+    expect(floorError({}, { keep_days: 1 })).toBeNull();
+    // An override stored before the tenant raised its floor cannot delete inside it.
+    expect(effectivePolicy({ keep_days: 120 }, { keep_days: 30, max_days: 60 })).toEqual({ keep_days: 120, max_days: 120 });
+    const r = revs(200);
+    const del = revisionsToDelete(r, effectivePolicy(tenant, { keep_days: null, keep_versions: null, max_days: 30 }), 200, new Set(), now);
+    expect(del.every((n) => now - r[n - 1]!.created_at > 90 * DAY)).toBe(true);
+  });
+
+  it("reads a policy from a request body", () => {
+    expect(parsePolicy({ keep_days: 90, keep_versions: null })).toEqual({ policy: { keep_days: 90 } });
+    expect(parsePolicy({})).toEqual({ policy: {} });
+    expect(parsePolicy({ keep_versions: "all", max_days: -5 })).toEqual({ error: expect.stringMatching(/keep_versions must be a positive whole number/) });
+    expect(parsePolicy({ keepdays: 5 })).toEqual({ error: expect.stringMatching(/unknown policy fields: keepdays/) });
+    expect(parsePolicy([1])).toEqual({ error: expect.stringMatching(/JSON object/) });
+    expect(parsePolicy("90")).toEqual({ error: expect.stringMatching(/JSON object/) });
   });
 });

@@ -152,6 +152,11 @@ A revision is deleted when it is older than `max_days`, or when it is older
 than `keep_days` and not among the newest `keep_versions`. The current
 revision is never deleted. With no policy, everything is kept.
 
+`retention set --tenant` replaces the tenant's policy with the options
+given. `retention set --state` overrides only the options given; the others
+follow the tenant. The tenant's `keep_days` is a floor: a state's
+`keep_days` or `max_days` cannot be lower.
+
 ## Documentation
 
 - [docs/http-backend.md](docs/http-backend.md): the backend protocol, locking and limits

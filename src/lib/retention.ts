@@ -16,8 +16,10 @@ export interface RevisionInfo {
 
 const DAY = 86_400_000;
 
+const FIELDS = ["keep_days", "keep_versions", "max_days"] as const;
+
 export function validatePolicy(p: RetentionPolicy): string | null {
-  for (const k of ["keep_days", "keep_versions", "max_days"] as const) {
+  for (const k of FIELDS) {
     const v = p[k];
     if (v === undefined || v === null) continue;
     if (!Number.isInteger(v) || v < 1) return `${k} must be a positive whole number`;
@@ -26,9 +28,51 @@ export function validatePolicy(p: RetentionPolicy): string | null {
   return null;
 }
 
-/** Merges a per-state override over the tenant policy, field by field. */
+/**
+ * Reads a policy from a request body: an object with only the three fields, each a positive whole number, null or
+ * left out. Returns the fields that are set, or an error.
+ */
+export function parsePolicy(body: unknown): { policy: RetentionPolicy } | { error: string } {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return { error: "the policy must be a JSON object" };
+  const unknown = Object.keys(body).filter((k) => !(FIELDS as readonly string[]).includes(k));
+  if (unknown.length) return { error: `unknown policy fields: ${unknown.join(", ")}; use ${FIELDS.join(", ")}` };
+  const msg = validatePolicy(body as RetentionPolicy);
+  if (msg) return { error: msg };
+  return { policy: given(body as RetentionPolicy) };
+}
+
+/** The fields of a policy that are set. */
+function given(p: RetentionPolicy): RetentionPolicy {
+  const out: RetentionPolicy = {};
+  for (const k of FIELDS) if (p[k] !== undefined && p[k] !== null) out[k] = p[k];
+  return out;
+}
+
+/**
+ * Refuses a policy that would delete revisions younger than the tenant's keep_days, the floor that no state
+ * override or prune may lower.
+ */
+export function floorError(tenant: RetentionPolicy, p: RetentionPolicy): string | null {
+  const floor = tenant.keep_days;
+  if (!floor) return null;
+  if (p.keep_days != null && p.keep_days < floor) return `keep_days must not be less than the tenant's keep_days (${floor})`;
+  if (p.max_days != null && p.max_days < floor) return `max_days must not be less than the tenant's keep_days (${floor})`;
+  return null;
+}
+
+/**
+ * Merges a per-state override over the tenant policy, field by field; a field the override leaves out or sets to
+ * null follows the tenant. The tenant's keep_days stays a floor even for an override set before the tenant raised
+ * it: keep_days is never less, and max_days never less than keep_days.
+ */
 export function effectivePolicy(tenant: RetentionPolicy, override: RetentionPolicy | null): RetentionPolicy {
-  return { ...tenant, ...Object.fromEntries(Object.entries(override ?? {}).filter(([, v]) => v !== undefined)) };
+  const p = { ...given(tenant), ...given(override ?? {}) };
+  const floor = tenant.keep_days;
+  if (floor) {
+    if (!p.keep_days || p.keep_days < floor) p.keep_days = floor;
+    if (p.max_days && p.max_days < p.keep_days) p.max_days = p.keep_days;
+  }
+  return p;
 }
 
 /**
