@@ -1,0 +1,110 @@
+import { describe, expect, it } from "vitest";
+import { parseCommand } from "../../src/lib/orch/commands";
+import { ConfigError, DEFAULT_CENTRAL, globRegex, parseCentral, parseRepoConfig, projectMatches } from "../../src/lib/orch/config";
+import { renderComment, statuses, tail, type ProjectView } from "../../src/lib/orch/render";
+
+describe("repository config", () => {
+  const yml = `
+version: 1
+require: [checks]
+projects:
+  - name: network
+    dir: ./infra/network/
+    state: network
+    when_modified: ["*.tf", "../modules/**", "!README.md"]
+  - dir: infra/app
+    state: app
+    workspace: prod
+    autoplan: false
+    var_files: [prod.tfvars]
+`;
+
+  it("parses projects and adds central requirements", () => {
+    const c = parseRepoConfig(yml, DEFAULT_CENTRAL);
+    expect(c.require).toEqual(["approved", "mergeable", "checks"]);
+    expect(c.apply).toBe("before_merge");
+    expect(c.projects[0]).toMatchObject({ name: "network", dir: "infra/network", workspace: "default", autoplan: true });
+    expect(c.projects[1]).toMatchObject({ name: "infra/app", workspace: "prod", autoplan: false, var_files: ["prod.tfvars"] });
+  });
+
+  it("matches changed files relative to the project's dir", () => {
+    const [net, app] = parseRepoConfig(yml, DEFAULT_CENTRAL).projects;
+    expect(projectMatches(net!, ["infra/network/main.tf"])).toBe(true);
+    expect(projectMatches(net!, ["infra/network/sub/main.tf"])).toBe(false);
+    expect(projectMatches(net!, ["infra/modules/vpc/main.tf"])).toBe(true);
+    expect(projectMatches(net!, ["infra/network/README.md"])).toBe(false);
+    expect(projectMatches(app!, ["infra/app/envs/prod.tfvars"])).toBe(true);
+    expect(projectMatches(app!, ["infra/application/main.tf"])).toBe(false);
+  });
+
+  it("refuses what the tenant does not allow", () => {
+    expect(() => parseRepoConfig("projects: [{dir: a, state: s}]\nrunner: agent", DEFAULT_CENTRAL)).toThrow(ConfigError);
+    expect(() => parseRepoConfig("projects: [{dir: ../a, state: s}]", DEFAULT_CENTRAL)).toThrow(/inside the repository/);
+    expect(() => parseRepoConfig("projects: [{dir: a, state: s}, {dir: a, state: t}]", DEFAULT_CENTRAL)).toThrow(/two projects/);
+    expect(() => parseRepoConfig("projects: [{dir: a, state: 'x y'}]", DEFAULT_CENTRAL)).toThrow(/state/);
+    expect(() => parseRepoConfig("projects: [{dir: a, state: s, colour: red}]", DEFAULT_CENTRAL)).toThrow(/unknown key colour/);
+    expect(() => parseRepoConfig(": : :", DEFAULT_CENTRAL)).toThrow(/YAML/);
+  });
+
+  it("validates central config", () => {
+    expect(parseCentral({ require: ["checks"], apply: "on_merge" })).toMatchObject({ require: ["checks"], apply: "on_merge", workflow: "tofugraph.yml" });
+    expect(() => parseCentral({ require: ["nothing"] })).toThrow(/unknown requirement/);
+    expect(() => parseCentral({ workflow: "../x.yml" })).toThrow(/workflow/);
+    expect(() => parseCentral({ colour: 1 })).toThrow(/unknown setting/);
+  });
+
+  it("compiles globs", () => {
+    expect(globRegex("a/**/b.tf").test("a/b.tf")).toBe(true);
+    expect(globRegex("a/**/b.tf").test("a/x/y/b.tf")).toBe(true);
+    expect(globRegex("a/*.tf").test("a/x/b.tf")).toBe(false);
+    expect(globRegex("acme/*").test("acme/infra")).toBe(true);
+  });
+});
+
+describe("comment commands", () => {
+  it("parses commands", () => {
+    expect(parseCommand("tofugraph plan")).toEqual({ command: { name: "plan", projects: [] } });
+    expect(parseCommand("\n  Tofugraph apply -p a --project b --project=c\nthanks")).toEqual({ command: { name: "apply", projects: ["a", "b", "c"] } });
+    expect(parseCommand("tofugraph")).toEqual({ command: { name: "help", projects: [] } });
+    expect(parseCommand("looks good, tofugraph apply")).toBeNull();
+    expect(parseCommand("tofugraph destroy")).toEqual({ error: 'unknown command "destroy"' });
+    expect(parseCommand("tofugraph apply -p")).toEqual({ error: "-p needs a project name" });
+    expect(parseCommand("tofugraph unlock -p a")).toEqual({ error: "unlock takes no projects" });
+  });
+});
+
+describe("rendering", () => {
+  const view = (plan: Partial<ProjectView["plan"]> | null, apply: Partial<ProjectView["apply"]> | null = null): ProjectView => ({
+    name: "app",
+    dir: "infra/app",
+    state: "app",
+    workspace: "default",
+    plan: plan && { id: "r1", command: "plan", status: "succeeded", sha: "abc", summary: null, output: null, error: null, log_url: null, tx_id: "t1", ...plan },
+    apply: apply && { id: "r2", command: "apply", status: "succeeded", sha: "abc", summary: null, output: null, error: null, log_url: null, tx_id: "t1", ...apply },
+  });
+
+  it("summarises plans and statuses", () => {
+    const projects = [view({ summary: { add: 1, change: 2, destroy: 0, instances: 3 }, output: "Plan: 1 to add" })];
+    const input = { sha: "abcdef0123", apply: "before_merge" as const, projects, note: null, configError: null };
+    const body = renderComment(input);
+    expect(body).toContain("| app | app/default | +1 ~2 -0 | waiting for `tofugraph apply` |");
+    expect(body).toContain("Plan: 1 to add");
+    expect(statuses(input)).toEqual({
+      "tofugraph/plan": { state: "success", description: "1 planned, 1 with changes" },
+      "tofugraph/apply": { state: "pending", description: "1 waiting for tofugraph apply" },
+    });
+    const applied = { ...input, projects: [view({ summary: { add: 1, change: 0, destroy: 0, instances: 1 } }, {})] };
+    expect(statuses(applied)["tofugraph/apply"]).toEqual({ state: "success", description: "1 applied" });
+    const failed = { ...input, projects: [view({ status: "failed", error: "boom" })] };
+    expect(statuses(failed)["tofugraph/plan"].state).toBe("failure");
+    expect(renderComment(failed)).toContain("Error: boom");
+  });
+
+  it("keeps comments under GitHub's limit", () => {
+    const big = "x".repeat(200) + "\n";
+    const projects = Array.from({ length: 5 }, (_, i) => ({ ...view({ output: big.repeat(2000) }), name: `p${i}` }));
+    const body = renderComment({ sha: "abc", apply: "before_merge", projects, note: null, configError: null });
+    expect(body.length).toBeLessThan(65_536);
+    expect(tail("one\ntwo\nthree", 8)).toBe("... (8 characters cut)\nthree");
+  });
+});

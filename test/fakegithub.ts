@@ -1,0 +1,224 @@
+// A small fake of the GitHub API, enough for the pull request tests: the
+// App manifest flow, installation tokens, pull requests, comments,
+// statuses, workflow dispatches and GitHub Actions OIDC tokens.
+
+import { createHmac, createVerify, generateKeyPairSync, randomBytes, sign, type KeyObject } from "node:crypto";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+
+const b64url = (b: Buffer | string) => Buffer.from(b).toString("base64url");
+
+export interface FakePull {
+  number: number;
+  sha: string;
+  ref: string;
+  files: string[];
+  mergeable: boolean | null;
+  reviews: { user: string; state: string }[];
+  fork?: boolean;
+  state?: "open" | "closed";
+  merged?: boolean;
+}
+
+export interface Dispatch {
+  repo: string;
+  workflow: string;
+  ref: string;
+  inputs: Record<string, string>;
+}
+
+export class FakeGitHub {
+  server!: Server;
+  url = "";
+  readonly appKey = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  private readonly oidcKey = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  readonly webhookSecret = randomBytes(16).toString("hex");
+  readonly repo = { full_name: "acme/infra", id: 100 };
+  readonly installation = 7;
+  /** .tofugraph.yml by commit. */
+  configs = new Map<string, string>();
+  pulls = new Map<number, FakePull>();
+  permissions = new Map<string, string>();
+  statuses: { sha: string; context: string; state: string; description: string }[] = [];
+  comments = new Map<number, { id: number; issue: number; body: string }>();
+  dispatches: Dispatch[] = [];
+  onDispatch: (d: Dispatch) => void = () => undefined;
+  private nextComment = 1000;
+  private nextRun = 5000;
+  requests: string[] = [];
+
+  async start(): Promise<void> {
+    this.server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c: Buffer) => (body += c));
+      req.on("end", () => {
+        try {
+          this.handle(req, res, body);
+        } catch (e) {
+          res.writeHead(500).end(String(e));
+        }
+      });
+    });
+    await new Promise<void>((r) => this.server.listen(0, "127.0.0.1", r));
+    const a = this.server.address() as { port: number };
+    this.url = `http://127.0.0.1:${a.port}`;
+  }
+
+  stop(): Promise<void> {
+    return new Promise((r) => this.server.close(() => r()));
+  }
+
+  private send(res: ServerResponse, status: number, v?: unknown) {
+    res.writeHead(status, { "content-type": "application/json" });
+    res.end(v === undefined ? "" : JSON.stringify(v));
+  }
+
+  /** Checks an App JWT, signed with the App's key. */
+  private appAuth(req: IncomingMessage): boolean {
+    const t = (req.headers.authorization ?? "").replace(/^Bearer /, "");
+    const [h, p, s] = t.split(".");
+    if (!h || !p || !s) return false;
+    const v = createVerify("RSA-SHA256");
+    v.update(`${h}.${p}`);
+    return v.verify(this.appKey.publicKey, Buffer.from(s, "base64url"));
+  }
+
+  private tokenAuth(req: IncomingMessage): boolean {
+    return req.headers.authorization === "token ghs_fake";
+  }
+
+  private pullJson(p: FakePull) {
+    return {
+      number: p.number,
+      state: p.state ?? "open",
+      merged: !!p.merged,
+      mergeable: p.mergeable,
+      head: { sha: p.sha, ref: p.ref, repo: { full_name: p.fork ? "mallory/infra" : this.repo.full_name } },
+      base: { ref: "main", repo: this.repo },
+    };
+  }
+
+  private handle(req: IncomingMessage, res: ServerResponse, body: string) {
+    const u = new URL(req.url ?? "/", this.url);
+    const path = u.pathname;
+    const m = req.method ?? "GET";
+    this.requests.push(`${m} ${path}`);
+    if (path === "/.well-known/jwks") {
+      const jwk = this.oidcKey.publicKey.export({ format: "jwk" });
+      return this.send(res, 200, { keys: [{ ...jwk, kid: "k1", alg: "RS256", use: "sig" }] });
+    }
+    if (path === "/oidc-token") {
+      const now = Math.floor(Date.now() / 1000);
+      const claims = {
+        iss: this.url,
+        aud: u.searchParams.get("audience"),
+        exp: now + 300,
+        nbf: now - 5,
+        iat: now,
+        repository: u.searchParams.get("repo") ?? this.repo.full_name,
+        repository_id: u.searchParams.get("repo_id") ?? String(this.repo.id),
+        repository_owner: "acme",
+        run_id: String(this.nextRun++),
+        workflow_ref: `${this.repo.full_name}/.github/workflows/${u.searchParams.get("workflow") ?? "tofugraph.yml"}@refs/heads/main`,
+        event_name: "workflow_dispatch",
+      };
+      return this.send(res, 200, { value: this.jwt(claims) });
+    }
+    let r: RegExpExecArray | null;
+    if ((r = /^\/app-manifests\/([^/]+)\/conversions$/.exec(path)) && m === "POST") {
+      return this.send(res, 201, {
+        id: 42,
+        slug: "tofugraph-test",
+        owner: { login: "acme" },
+        html_url: `${this.url}/apps/tofugraph-test`,
+        pem: this.appKey.privateKey.export({ type: "pkcs1", format: "pem" }),
+        webhook_secret: this.webhookSecret,
+      });
+    }
+    if ((r = /^\/app\/installations\/(\d+)(\/access_tokens)?$/.exec(path))) {
+      if (!this.appAuth(req)) return this.send(res, 401, { message: "bad app jwt" });
+      if (Number(r[1]) !== this.installation) return this.send(res, 404, { message: "Not Found" });
+      if (r[2]) return this.send(res, 201, { token: "ghs_fake", expires_at: new Date(Date.now() + 3600_000).toISOString() });
+      return this.send(res, 200, { id: this.installation, account: { login: "acme" } });
+    }
+    if (!path.startsWith(`/repos/${this.repo.full_name}/`)) return this.send(res, 404, { message: "Not Found" });
+    if (!this.tokenAuth(req)) return this.send(res, 401, { message: "Bad credentials" });
+    const rest = path.slice(`/repos/${this.repo.full_name}`.length);
+    const page = Number(u.searchParams.get("page") ?? "1");
+    if (rest === "/contents/.tofugraph.yml") {
+      const text = this.configs.get(u.searchParams.get("ref") ?? "");
+      if (text === undefined) return this.send(res, 404, { message: "Not Found" });
+      res.writeHead(200, { "content-type": "application/vnd.github.raw" });
+      return res.end(text);
+    }
+    if ((r = /^\/pulls\/(\d+)(\/files|\/reviews)?$/.exec(rest))) {
+      const p = this.pulls.get(Number(r[1]));
+      if (!p) return this.send(res, 404, { message: "Not Found" });
+      if (r[2] === "/files") return this.send(res, 200, page > 1 ? [] : p.files.map((f) => ({ filename: f })));
+      if (r[2] === "/reviews") return this.send(res, 200, page > 1 ? [] : p.reviews.map((x) => ({ user: { login: x.user }, state: x.state })));
+      return this.send(res, 200, this.pullJson(p));
+    }
+    if ((r = /^\/collaborators\/([^/]+)\/permission$/.exec(rest))) return this.send(res, 200, { permission: this.permissions.get(r[1]!) ?? "read" });
+    if ((r = /^\/commits\/([^/]+)\/status$/.exec(rest))) return this.send(res, 200, { statuses: this.latestStatuses(r[1]!) });
+    if ((r = /^\/commits\/([^/]+)\/check-runs$/.exec(rest))) return this.send(res, 200, { check_runs: [] });
+    if ((r = /^\/statuses\/([^/]+)$/.exec(rest)) && m === "POST") {
+      const b = JSON.parse(body) as { state: string; context: string; description: string };
+      this.statuses.push({ sha: r[1]!, ...b });
+      return this.send(res, 201, {});
+    }
+    if ((r = /^\/issues\/(\d+)\/comments$/.exec(rest)) && m === "POST") {
+      const id = this.nextComment++;
+      this.comments.set(id, { id, issue: Number(r[1]), body: (JSON.parse(body) as { body: string }).body });
+      return this.send(res, 201, { id });
+    }
+    if ((r = /^\/issues\/comments\/(\d+)$/.exec(rest)) && m === "PATCH") {
+      const c = this.comments.get(Number(r[1]));
+      if (!c) return this.send(res, 404, { message: "Not Found" });
+      c.body = (JSON.parse(body) as { body: string }).body;
+      return this.send(res, 200, { id: c.id });
+    }
+    if ((r = /^\/actions\/workflows\/([^/]+)\/dispatches$/.exec(rest)) && m === "POST") {
+      const b = JSON.parse(body) as { ref: string; inputs: Record<string, string> };
+      const d = { repo: this.repo.full_name, workflow: r[1]!, ref: b.ref, inputs: b.inputs };
+      this.dispatches.push(d);
+      setImmediate(() => this.onDispatch(d));
+      return this.send(res, 204);
+    }
+    return this.send(res, 404, { message: `Not Found: ${m} ${path}` });
+  }
+
+  latestStatuses(sha: string) {
+    const out = new Map<string, { context: string; state: string; description: string }>();
+    for (const s of this.statuses) if (s.sha === sha) out.set(s.context, s);
+    return [...out.values()];
+  }
+
+  /** The sticky comment of a pull request. */
+  comment(issue: number): string {
+    return [...this.comments.values()].filter((c) => c.issue === issue).map((c) => c.body).join("\n----\n");
+  }
+
+  jwt(claims: Record<string, unknown>, key: KeyObject = this.oidcKey.privateKey): string {
+    const h = b64url(JSON.stringify({ alg: "RS256", typ: "JWT", kid: "k1" }));
+    const p = b64url(JSON.stringify(claims));
+    return `${h}.${p}.${b64url(sign("RSA-SHA256", Buffer.from(`${h}.${p}`), key))}`;
+  }
+
+  /** Sends a webhook to the server, signed like GitHub does. */
+  async webhook(serverUrl: string, event: string, payload: Record<string, unknown>): Promise<Response> {
+    const body = JSON.stringify({ ...payload, repository: this.repo, installation: { id: this.installation } });
+    const sig = "sha256=" + createHmac("sha256", this.webhookSecret).update(body).digest("hex");
+    return fetch(`${serverUrl}/github/webhook`, {
+      method: "POST",
+      headers: { "x-github-event": event, "x-github-delivery": randomBytes(8).toString("hex"), "x-hub-signature-256": sig, "content-type": "application/json" },
+      body,
+    });
+  }
+
+  pullEvent(action: string, n: number) {
+    return { action, number: n, pull_request: this.pullJson(this.pulls.get(n)!) };
+  }
+
+  commentEvent(n: number, user: string, text: string) {
+    return { action: "created", issue: { number: n, pull_request: {} }, comment: { body: text, user: { login: user, type: "User" } } };
+  }
+}

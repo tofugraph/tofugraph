@@ -3,14 +3,38 @@
 
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../env";
-import { randomId, randomSecret, sha256Hex } from "../lib/crypto";
+import { randomId, randomSecret, Sealer, sha256Hex } from "../lib/crypto";
 import { validTenant } from "../lib/names";
 import type { Principal } from "../lib/roles";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS tenants (name TEXT PRIMARY KEY, created_at INTEGER NOT NULL, created_by TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS admin_keys (id TEXT PRIMARY KEY, name TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, created_by TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS github_app (id INTEGER PRIMARY KEY CHECK (id = 1), app_id INTEGER NOT NULL, slug TEXT NOT NULL, owner TEXT NOT NULL,
+  html_url TEXT NOT NULL, public_url TEXT NOT NULL, private_key BLOB NOT NULL, webhook_secret BLOB NOT NULL, created_at INTEGER NOT NULL, created_by TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS installations (id INTEGER PRIMARY KEY, tenant TEXT NOT NULL, account TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS tickets (hash TEXT PRIMARY KEY, kind TEXT NOT NULL, data TEXT NOT NULL, expires_at INTEGER NOT NULL);
 `;
+
+/** The GitHub App, with its secrets opened. */
+export interface GitHubApp {
+  app_id: number;
+  slug: string;
+  owner: string;
+  html_url: string;
+  public_url: string;
+  private_key: string;
+  webhook_secret: string;
+}
+
+export interface Installation {
+  id: number;
+  tenant: string;
+  account: string;
+  created_at: string;
+}
+
+const TICKET_MS = 10 * 60_000;
 
 /** Admin keys look like tga_<43 characters>. */
 export function adminKeySecret(): string {
@@ -19,10 +43,12 @@ export function adminKeySecret(): string {
 
 export class RootDO extends DurableObject<Env> {
   private sql: SqlStorage;
+  private sealer: Sealer;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
+    this.sealer = new Sealer(env.TOFUGRAPH_ENCRYPTION_KEY);
     ctx.blockConcurrencyWhile(async () => {
       for (const s of SCHEMA.split(";").map((x) => x.trim()).filter(Boolean)) this.sql.exec(s);
     });
@@ -67,5 +93,84 @@ export class RootDO extends DurableObject<Env> {
 
   async deleteAdminKey(id: string): Promise<boolean> {
     return this.sql.exec("DELETE FROM admin_keys WHERE id = ?", id).rowsWritten > 0;
+  }
+
+  // ---- GitHub App ------------------------------------------------------
+
+  /** Creates a single-use ticket for the setup or install flow and returns its secret. */
+  async createTicket(kind: "setup" | "install", data: Record<string, unknown>): Promise<string> {
+    const secret = randomSecret();
+    const now = Date.now();
+    this.sql.exec("DELETE FROM tickets WHERE expires_at < ?", now);
+    this.sql.exec("INSERT INTO tickets (hash, kind, data, expires_at) VALUES (?, ?, ?, ?)", await sha256Hex(secret), kind, JSON.stringify(data), now + TICKET_MS);
+    return secret;
+  }
+
+  /** Returns a ticket's data (JSON) if it is valid, and deletes it when consume is set. */
+  async takeTicket(secret: string, kind: "setup" | "install", consume: boolean): Promise<string | null> {
+    const hash = await sha256Hex(secret);
+    const t = this.sql.exec<{ data: string; expires_at: number }>("SELECT data, expires_at FROM tickets WHERE hash = ? AND kind = ?", hash, kind).toArray()[0];
+    if (!t || t.expires_at < Date.now()) return null;
+    if (consume) this.sql.exec("DELETE FROM tickets WHERE hash = ?", hash);
+    return t.data;
+  }
+
+  async saveGitHubApp(app: GitHubApp, actor: string): Promise<void> {
+    const key = await this.sealer.sealText(app.private_key);
+    const secret = await this.sealer.sealText(app.webhook_secret);
+    this.sql.exec(
+      `INSERT INTO github_app (id, app_id, slug, owner, html_url, public_url, private_key, webhook_secret, created_at, created_by)
+       VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO UPDATE SET app_id = excluded.app_id, slug = excluded.slug, owner = excluded.owner, html_url = excluded.html_url,
+         public_url = excluded.public_url, private_key = excluded.private_key, webhook_secret = excluded.webhook_secret,
+         created_at = excluded.created_at, created_by = excluded.created_by`,
+      app.app_id, app.slug, app.owner, app.html_url, app.public_url, key, secret, Date.now(), actor,
+    );
+    // Installations belong to the App; a new App starts without any.
+    this.sql.exec("DELETE FROM installations");
+  }
+
+  async gitHubApp(): Promise<GitHubApp | null> {
+    const r = this.sql
+      .exec<{ app_id: number; slug: string; owner: string; html_url: string; public_url: string; private_key: ArrayBuffer; webhook_secret: ArrayBuffer }>(
+        "SELECT app_id, slug, owner, html_url, public_url, private_key, webhook_secret FROM github_app WHERE id = 1",
+      )
+      .toArray()[0];
+    if (!r) return null;
+    return {
+      app_id: r.app_id,
+      slug: r.slug,
+      owner: r.owner,
+      html_url: r.html_url,
+      public_url: r.public_url,
+      private_key: await this.sealer.openText(new Uint8Array(r.private_key)),
+      webhook_secret: await this.sealer.openText(new Uint8Array(r.webhook_secret)),
+    };
+  }
+
+  /** Links an installation to a tenant. Refuses an installation that another tenant already has. */
+  async linkInstallation(id: number, tenant: string, account: string): Promise<{ ok: true } | { error: string }> {
+    const cur = this.sql.exec<{ tenant: string }>("SELECT tenant FROM installations WHERE id = ?", id).toArray()[0];
+    if (cur && cur.tenant !== tenant) return { error: `this installation already belongs to tenant ${cur.tenant}` };
+    if (!cur) this.sql.exec("INSERT INTO installations (id, tenant, account, created_at) VALUES (?, ?, ?, ?)", id, tenant, account, Date.now());
+    return { ok: true };
+  }
+
+  async installationTenant(id: number): Promise<string | null> {
+    return this.sql.exec<{ tenant: string }>("SELECT tenant FROM installations WHERE id = ?", id).toArray()[0]?.tenant ?? null;
+  }
+
+  async removeInstallation(id: number): Promise<void> {
+    this.sql.exec("DELETE FROM installations WHERE id = ?", id);
+  }
+
+  async listInstallations(tenant?: string): Promise<Installation[]> {
+    return this.sql
+      .exec<{ id: number; tenant: string; account: string; created_at: number }>(
+        `SELECT * FROM installations ${tenant ? "WHERE tenant = ?" : ""} ORDER BY account`,
+        ...(tenant ? [tenant] : []),
+      )
+      .toArray()
+      .map((i) => ({ ...i, created_at: new Date(i.created_at).toISOString() }));
   }
 }

@@ -40,7 +40,8 @@ further coordination. Its tables:
   Removed instances are kept as tombstones while open transactions may need
   them.
 - `edges`: dependencies between resources, for blast-radius queries.
-- `outputs`, `lock`, `transactions`, `reservations` and `tx_state`.
+- `outputs`, `lock`, `transactions`, `reservations`, `tx_state` and
+  `tx_plan` (saved plan files of open transactions, optionally encrypted).
 
 A daily alarm expires old transactions and applies the retention policy.
 
@@ -50,9 +51,20 @@ One instance per tenant. It holds the tenant's API keys, its retention
 policy, a catalog of its states (updated by each StateDO after a write) and
 its audit log.
 
+It also runs the tenant's [pull requests](pull-requests.md): `pulls` (head
+commit, parsed `.tofugraph.yml`, the comment and statuses last written),
+`runs` (one row per plan or apply, with its transaction, a hash of its run
+token and its deadline), `orch_config` (the tenant's settings) and
+`deliveries` (webhook ids of the last day, so a redelivery is ignored).
+GitHub events for one tenant are handled one at a time. The object's alarm
+fires at the earliest run deadline and fails runs that stopped reporting.
+
 ## RootDO
 
-A single instance that lists tenants and holds admin keys.
+A single instance that lists tenants and holds admin keys, the GitHub App
+(its private key and webhook secret, encrypted when a key is set), the map
+from GitHub App installations to tenants, and the single-use tickets of the
+App setup and install links.
 
 ## Deployment
 

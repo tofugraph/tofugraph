@@ -1,0 +1,933 @@
+// Pull request orchestration, run inside the TenantDO. It reacts to GitHub
+// events and comments, keeps the runs of each pull request, dispatches
+// them to GitHub Actions, and keeps the pull request's comment and commit
+// statuses up to date. Each run is a transaction on its project's state,
+// so pull requests that change different resources run in parallel.
+
+import type { Env } from "../env";
+import { randomId, randomSecret, sha256Hex } from "../lib/crypto";
+import { appJwt, GitHub, GitHubError, githubUrls, importPrivateKey, type ActionsClaims } from "../lib/github";
+import { HttpError } from "../lib/http";
+import type { StateRef } from "../lib/names";
+import type { Principal } from "../lib/roles";
+import { HELP, parseCommand, type Command } from "../lib/orch/commands";
+import {
+  CONFIG_FILE,
+  ConfigError,
+  parseCentral,
+  parseRepoConfig,
+  projectMatches,
+  repoAllowed,
+  stateAllowed,
+  type CentralConfig,
+  type Project,
+  type RepoConfig,
+} from "../lib/orch/config";
+import { renderComment, statuses, tail, type CommentInput, type PlanSummary, type ProjectView, type RunStatus, type RunView } from "../lib/orch/render";
+import type { GitHubApp } from "./root";
+
+export const ORCH_SCHEMA = `
+CREATE TABLE IF NOT EXISTS orch_config (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS pulls (repo TEXT NOT NULL, number INTEGER NOT NULL, repo_id INTEGER NOT NULL, installation_id INTEGER NOT NULL,
+  head_sha TEXT NOT NULL, base_ref TEXT NOT NULL, fork INTEGER NOT NULL, state TEXT NOT NULL, config TEXT, config_error TEXT,
+  projects TEXT NOT NULL DEFAULT '[]', note TEXT, comment_id INTEGER, comment_hash TEXT, statuses TEXT NOT NULL DEFAULT '{}',
+  updated_at INTEGER NOT NULL, PRIMARY KEY (repo, number));
+CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, repo TEXT NOT NULL, number INTEGER NOT NULL, project TEXT NOT NULL,
+  project_json TEXT NOT NULL, command TEXT NOT NULL, executor TEXT NOT NULL, status TEXT NOT NULL, sha TEXT NOT NULL, tx_id TEXT,
+  token_hash TEXT, deadline INTEGER, gh_run_id TEXT, log_url TEXT, summary TEXT, output TEXT, error TEXT, actor TEXT NOT NULL,
+  created_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER);
+CREATE INDEX IF NOT EXISTS runs_by_pull ON runs (repo, number, created_at);
+CREATE INDEX IF NOT EXISTS runs_by_token ON runs (token_hash);
+CREATE INDEX IF NOT EXISTS runs_by_deadline ON runs (deadline);
+CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, at INTEGER NOT NULL);
+`;
+
+const MIN = 60_000;
+export const CLAIM_TIMEOUT = 15 * MIN;
+export const HEARTBEAT_TIMEOUT = 10 * MIN;
+export const MAX_RUN = 6 * 60 * MIN;
+const OUTPUT_MAX = 64 * 1024;
+const MAX_CHANGED_FILES_PAGES = 30;
+const ACTIVE: RunStatus[] = ["waiting", "dispatched", "running"];
+
+interface PullRow {
+  repo: string;
+  number: number;
+  repo_id: number;
+  installation_id: number;
+  head_sha: string;
+  base_ref: string;
+  fork: number;
+  state: string;
+  config: string | null;
+  config_error: string | null;
+  projects: string;
+  note: string | null;
+  comment_id: number | null;
+  comment_hash: string | null;
+  statuses: string;
+  updated_at: number;
+  [k: string]: SqlStorageValue;
+}
+
+export interface RunRow {
+  id: string;
+  repo: string;
+  number: number;
+  project: string;
+  project_json: string;
+  command: "plan" | "apply";
+  executor: string;
+  status: RunStatus;
+  sha: string;
+  tx_id: string | null;
+  token_hash: string | null;
+  deadline: number | null;
+  gh_run_id: string | null;
+  log_url: string | null;
+  summary: string | null;
+  output: string | null;
+  error: string | null;
+  actor: string;
+  created_at: number;
+  started_at: number | null;
+  finished_at: number | null;
+  [k: string]: SqlStorageValue;
+}
+
+/** What a runner receives when it claims a run. */
+export interface ClaimedRun {
+  token: string;
+  run: {
+    id: string;
+    tenant: string;
+    command: "plan" | "apply";
+    repo: string;
+    number: number;
+    sha: string;
+    tx_id: string;
+    state: StateRef;
+    project: Project;
+  };
+}
+
+export interface RunReport {
+  ok: boolean;
+  summary?: PlanSummary | null;
+  output?: string | null;
+  error?: string | null;
+  log_url?: string | null;
+}
+
+/** The parts of GitHub webhook payloads that Tofugraph reads. */
+interface PullPayload {
+  number: number;
+  state: string;
+  merged?: boolean;
+  head: { sha: string; ref: string; repo: { full_name: string } | null };
+  base: { ref: string; repo: { full_name: string; id: number } };
+}
+
+interface Repo {
+  full_name: string;
+  id: number;
+}
+
+export interface Event {
+  name: string;
+  payload: Record<string, unknown>;
+}
+
+const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
+
+export function runView(r: RunRow): RunView & Record<string, unknown> {
+  return {
+    id: r.id,
+    repo: r.repo,
+    number: r.number,
+    project: r.project,
+    command: r.command,
+    executor: r.executor,
+    status: r.status,
+    sha: r.sha,
+    tx_id: r.tx_id,
+    summary: r.summary ? (JSON.parse(r.summary) as PlanSummary) : null,
+    output: r.output,
+    error: r.error,
+    log_url: r.log_url,
+    actor: r.actor,
+    created_at: iso(r.created_at),
+    started_at: iso(r.started_at),
+    finished_at: iso(r.finished_at),
+  };
+}
+
+export class Orchestrator {
+  private queue: Promise<unknown> = Promise.resolve();
+  private app: { app: GitHubApp; key: CryptoKey; exp: number } | null = null;
+  private tokens = new Map<number, { token: string; exp: number }>();
+
+  constructor(
+    private readonly sql: SqlStorage,
+    private readonly ctx: DurableObjectState,
+    private readonly env: Env,
+    private readonly tenant: () => string,
+    private readonly audit: (actor: string, action: string, target: string, detail: string) => void,
+  ) {}
+
+  /** Runs one piece of work at a time, so GitHub calls cannot interleave with other changes. */
+  private serialize<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(fn, fn);
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  // ---- central config ------------------------------------------------------
+
+  central(): CentralConfig {
+    const r = this.sql.exec<{ data: string }>("SELECT data FROM orch_config WHERE id = 1").toArray()[0];
+    return parseCentral(r ? JSON.parse(r.data) : null);
+  }
+
+  setCentral(v: unknown, actor: string): CentralConfig {
+    let c: CentralConfig;
+    try {
+      c = parseCentral(v);
+    } catch (e) {
+      throw new HttpError(400, (e as Error).message);
+    }
+    this.sql.exec("INSERT INTO orch_config (id, data) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET data = excluded.data", JSON.stringify(c));
+    this.audit(actor, "orchestration.config", "", JSON.stringify(c));
+    return c;
+  }
+
+  // ---- GitHub access ---------------------------------------------------------
+
+  private async gitHubApp(): Promise<{ app: GitHubApp; key: CryptoKey }> {
+    if (this.app && this.app.exp > Date.now()) return this.app;
+    const app = await this.env.ROOT.getByName("root").gitHubApp();
+    if (!app) throw new Error("no GitHub App is set up; run tofugraph github setup");
+    this.app = { app, key: await importPrivateKey(app.private_key), exp: Date.now() + MIN };
+    return this.app;
+  }
+
+  /** A client authenticated as the App's installation. */
+  private async gh(installation: number): Promise<GitHub> {
+    const urls = githubUrls(this.env);
+    const hit = this.tokens.get(installation);
+    if (hit && hit.exp > Date.now() + 5 * MIN) return new GitHub(urls.api, `token ${hit.token}`);
+    const { app, key } = await this.gitHubApp();
+    const jwt = await appJwt(app.app_id, key);
+    const r = await new GitHub(urls.api, `Bearer ${jwt}`).json<{ token: string; expires_at: string }>("POST", `/app/installations/${installation}/access_tokens`);
+    this.tokens.set(installation, { token: r.token, exp: Date.parse(r.expires_at) });
+    return new GitHub(urls.api, `token ${r.token}`);
+  }
+
+  // ---- events ----------------------------------------------------------------
+
+  /** Accepts a webhook delivery. The work continues after this returns, one delivery at a time. */
+  async event(delivery: string, e: Event): Promise<void> {
+    const now = Date.now();
+    if (delivery) {
+      if (this.sql.exec("SELECT 1 FROM deliveries WHERE id = ?", delivery).toArray().length) return;
+      this.sql.exec("INSERT INTO deliveries (id, at) VALUES (?, ?)", delivery, now);
+      this.sql.exec("DELETE FROM deliveries WHERE at < ?", now - 24 * 60 * MIN);
+    }
+    const work = this.serialize(() => this.handle(e)).catch((err) => console.error("github event", e.name, err));
+    this.ctx.waitUntil(work);
+  }
+
+  private async handle(e: Event): Promise<void> {
+    const p = e.payload;
+    const installation = (p.installation as { id?: number } | undefined)?.id;
+    const repo = p.repository as Repo | undefined;
+    if (!installation || !repo) return;
+    if (!repoAllowed(this.central(), repo.full_name)) return;
+    if (e.name === "pull_request") {
+      const pr = p.pull_request as PullPayload;
+      const action = p.action as string;
+      if (["opened", "reopened", "synchronize"].includes(action)) await this.refresh(installation, repo, pr, "autoplan", action === "reopened");
+      else if (action === "closed") await this.closed(installation, repo, pr);
+    } else if (e.name === "issue_comment" && p.action === "created") {
+      const issue = p.issue as { number: number; pull_request?: unknown };
+      const comment = p.comment as { body: string; user: { login: string; type: string } };
+      if (!issue.pull_request || comment.user.type === "Bot") return;
+      const parsed = parseCommand(comment.body);
+      if (!parsed) return;
+      await this.comment(installation, repo, issue.number, comment.user.login, parsed);
+    } else if (e.name === "workflow_run" && p.action === "completed") {
+      await this.workflowRunCompleted(p.workflow_run as { id: number; display_title?: string; conclusion: string; html_url: string });
+    }
+  }
+
+  private pull(repo: string, number: number): PullRow | null {
+    return this.sql.exec<PullRow>("SELECT * FROM pulls WHERE repo = ? AND number = ?", repo, number).toArray()[0] ?? null;
+  }
+
+  private savePull(p: PullRow): void {
+    p.updated_at = Date.now();
+    this.sql.exec(
+      `INSERT INTO pulls (repo, number, repo_id, installation_id, head_sha, base_ref, fork, state, config, config_error, projects, note, comment_id, comment_hash, statuses, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (repo, number) DO UPDATE SET repo_id = excluded.repo_id, installation_id = excluded.installation_id, head_sha = excluded.head_sha,
+         base_ref = excluded.base_ref, fork = excluded.fork, state = excluded.state, config = excluded.config, config_error = excluded.config_error,
+         projects = excluded.projects, note = excluded.note, comment_id = excluded.comment_id, comment_hash = excluded.comment_hash,
+         statuses = excluded.statuses, updated_at = excluded.updated_at`,
+      p.repo, p.number, p.repo_id, p.installation_id, p.head_sha, p.base_ref, p.fork, p.state, p.config, p.config_error, p.projects, p.note,
+      p.comment_id, p.comment_hash, p.statuses, p.updated_at,
+    );
+  }
+
+  /** Records a pull request's current head and returns its row. */
+  private upsertPull(installation: number, repo: Repo, pr: PullPayload): { pull: PullRow; moved: boolean } {
+    const cur = this.pull(repo.full_name, pr.number);
+    const fork = pr.head.repo?.full_name !== repo.full_name ? 1 : 0;
+    const state = pr.merged ? "merged" : pr.state;
+    if (cur) {
+      const moved = cur.head_sha !== pr.head.sha;
+      Object.assign(cur, { repo_id: repo.id, installation_id: installation, head_sha: pr.head.sha, base_ref: pr.base.ref, fork, state });
+      return { pull: cur, moved };
+    }
+    const pull: PullRow = {
+      repo: repo.full_name,
+      number: pr.number,
+      repo_id: repo.id,
+      installation_id: installation,
+      head_sha: pr.head.sha,
+      base_ref: pr.base.ref,
+      fork,
+      state,
+      config: null,
+      config_error: null,
+      projects: "[]",
+      note: null,
+      comment_id: null,
+      comment_hash: null,
+      statuses: "{}",
+      updated_at: 0,
+    };
+    return { pull, moved: true };
+  }
+
+  /** Reads .tofugraph.yml at the head commit. Returns null when the repository has none. */
+  private async loadConfig(gh: GitHub, pull: PullRow): Promise<RepoConfig | null> {
+    let text: string;
+    try {
+      const res = await gh.request("GET", `/repos/${pull.repo}/contents/${CONFIG_FILE}?ref=${pull.head_sha}`, undefined, "application/vnd.github.raw+json");
+      text = await res.text();
+    } catch (e) {
+      if (e instanceof GitHubError && e.status === 404) {
+        pull.config = null;
+        pull.config_error = null;
+        return null;
+      }
+      throw e;
+    }
+    try {
+      const cfg = parseRepoConfig(text, this.central());
+      const central = this.central();
+      for (const p of cfg.projects) if (!stateAllowed(central, p.state)) throw new ConfigError(`project ${p.name}: state ${p.state} is not allowed in this tenant`);
+      pull.config = JSON.stringify(cfg);
+      pull.config_error = null;
+      return cfg;
+    } catch (e) {
+      if (!(e instanceof ConfigError)) throw e;
+      pull.config = null;
+      pull.config_error = e.message;
+      return null;
+    }
+  }
+
+  private config(pull: PullRow): RepoConfig | null {
+    return pull.config ? (JSON.parse(pull.config) as RepoConfig) : null;
+  }
+
+  private async changedFiles(gh: GitHub, pull: PullRow): Promise<string[]> {
+    const files = await gh.list<{ filename: string; previous_filename?: string }>(`/repos/${pull.repo}/pulls/${pull.number}/files`, MAX_CHANGED_FILES_PAGES);
+    return files.flatMap((f) => (f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]));
+  }
+
+  /** Handles a new or updated pull request: discards plans for older commits and plans the changed projects. */
+  private async refresh(installation: number, repo: Repo, pr: PullPayload, actor: string, again = false): Promise<void> {
+    const up = this.upsertPull(installation, repo, pr);
+    const pull = up.pull;
+    const moved = up.moved || again;
+    if (pull.fork) {
+      pull.note = "Pull requests from forks are not planned.";
+      this.savePull(pull);
+      await this.publish(pull);
+      return;
+    }
+    if (moved) {
+      pull.note = null;
+      await this.discardPlans(pull, null, "a newer commit was pushed");
+    }
+    const gh = await this.gh(installation);
+    const cfg = await this.loadConfig(gh, pull);
+    if (!cfg) {
+      pull.projects = "[]";
+      this.savePull(pull);
+      if (pull.config_error) await this.publish(pull);
+      return;
+    }
+    const files = await this.changedFiles(gh, pull);
+    const changed = cfg.projects.filter((p) => projectMatches(p, files));
+    pull.projects = JSON.stringify(changed.map((p) => p.name));
+    this.savePull(pull);
+    if (moved) await this.startPlans(pull, changed.filter((p) => p.autoplan), actor);
+    await this.publish(pull);
+  }
+
+  private async closed(installation: number, repo: Repo, pr: PullPayload): Promise<void> {
+    const cur = this.pull(repo.full_name, pr.number);
+    if (!cur) return;
+    const { pull } = this.upsertPull(installation, repo, pr);
+    const cfg = this.config(pull);
+    if (pr.merged && cfg?.apply === "on_merge") {
+      const ready = this.views(pull).filter((v) => v.plan?.status === "succeeded" && v.plan.summary?.instances && !v.apply);
+      this.savePull(pull);
+      if (ready.length) {
+        await this.startApplies(pull, ready.map((v) => v.name), "merge");
+        await this.publish(pull);
+        return;
+      }
+    }
+    await this.discardPlans(pull, null, pr.merged ? "the pull request was merged" : "the pull request was closed");
+    this.savePull(pull);
+    await this.publish(pull);
+  }
+
+  // ---- comments ----------------------------------------------------------------
+
+  private async comment(installation: number, repo: Repo, number: number, user: string, parsed: NonNullable<ReturnType<typeof parseCommand>>): Promise<void> {
+    const gh = await this.gh(installation);
+    const pr = await gh.json<PullPayload & { mergeable: boolean | null }>("GET", `/repos/${repo.full_name}/pulls/${number}`);
+    if (pr.state !== "open") return;
+    const known = this.pull(repo.full_name, number);
+    if (!known || known.head_sha !== pr.head.sha) await this.refresh(installation, repo, pr, "autoplan");
+    const pull = this.pull(repo.full_name, number);
+    if (!pull) return;
+    if ("error" in parsed) {
+      pull.note = `@${user}: ${parsed.error}.\n\n${HELP}`;
+      this.savePull(pull);
+      await this.publish(pull);
+      return;
+    }
+    const cmd = parsed.command;
+    if (cmd.name === "help") {
+      pull.note = HELP;
+      this.savePull(pull);
+      await this.publish(pull);
+      return;
+    }
+    if (pull.fork) return;
+    const refuse = async (why: string) => {
+      pull.note = `@${user}: \`tofugraph ${cmd.name}\` refused: ${why}`;
+      this.savePull(pull);
+      await this.publish(pull);
+    };
+    const perm = await this.permission(gh, pull.repo, user);
+    if (perm !== "admin" && perm !== "write") return refuse("it needs write access to the repository.");
+    const cfg = this.config(pull);
+    if (!cfg) return refuse(pull.config_error ? "the configuration is invalid." : `the repository has no ${CONFIG_FILE}.`);
+    pull.note = null;
+    if (cmd.name === "unlock") {
+      if (this.activeRuns(pull, "apply").length) return refuse("an apply is running.");
+      await this.discardPlans(pull, null, `unlocked by ${user}`);
+      this.audit(`github:${user}`, "pull.unlock", `${pull.repo}#${pull.number}`, "");
+      pull.note = `@${user} discarded this pull request's plans.`;
+      this.savePull(pull);
+      await this.publish(pull);
+      return;
+    }
+    const selected = this.select(cfg, pull, cmd);
+    if ("error" in selected) return refuse(selected.error);
+    if (cmd.name === "plan") {
+      if (!selected.projects.length) return refuse("no project changed; name one with -p.");
+      // A named project that the diff does not touch is still planned and shown.
+      const shown = new Set(JSON.parse(pull.projects) as string[]);
+      for (const p of selected.projects) shown.add(p.name);
+      pull.projects = JSON.stringify(cfg.projects.filter((p) => shown.has(p.name)).map((p) => p.name));
+      this.savePull(pull);
+      await this.startPlans(pull, selected.projects, user);
+      await this.publish(pull);
+      return;
+    }
+    // apply
+    if (cfg.apply === "on_merge") return refuse("this repository applies when the pull request is merged.");
+    if (this.activeRuns(pull, "apply").length) return refuse("an apply is already running.");
+    const views = this.views(pull).filter((v) => selected.projects.some((p) => p.name === v.name));
+    const notPlanned = views.filter((v) => v.plan?.status !== "succeeded").map((v) => v.name);
+    if (notPlanned.length) return refuse(`these projects have no successful plan at ${pull.head_sha.slice(0, 7)}: ${notPlanned.join(", ")}.`);
+    const todo = views.filter((v) => v.plan!.summary?.instances && v.apply?.status !== "succeeded");
+    if (!todo.length) return refuse("there is nothing to apply.");
+    const teams = this.central().apply_teams;
+    if (teams.length && !(await this.inTeams(gh, teams, user))) return refuse(`it needs membership of ${teams.join(" or ")}.`);
+    const failed = await this.requirements(gh, pull, cfg, pr.mergeable);
+    if (failed.length) return refuse(failed.join(" "));
+    this.audit(`github:${user}`, "pull.apply", `${pull.repo}#${pull.number}`, todo.map((v) => v.name).join(", "));
+    this.savePull(pull);
+    await this.startApplies(pull, todo.map((v) => v.name), user);
+    await this.publish(pull);
+  }
+
+  private select(cfg: RepoConfig, pull: PullRow, cmd: Command): { projects: Project[] } | { error: string } {
+    if (cmd.projects.length) {
+      const unknown = cmd.projects.filter((n) => !cfg.projects.some((p) => p.name === n));
+      if (unknown.length) return { error: `unknown project ${unknown.join(", ")}.` };
+      return { projects: cfg.projects.filter((p) => cmd.projects.includes(p.name)) };
+    }
+    const names = new Set(JSON.parse(pull.projects) as string[]);
+    return { projects: cfg.projects.filter((p) => names.has(p.name)) };
+  }
+
+  private async permission(gh: GitHub, repo: string, user: string): Promise<string> {
+    try {
+      const r = await gh.json<{ permission: string }>("GET", `/repos/${repo}/collaborators/${encodeURIComponent(user)}/permission`);
+      return r.permission;
+    } catch (e) {
+      if (e instanceof GitHubError && e.status === 404) return "none";
+      throw e;
+    }
+  }
+
+  private async inTeams(gh: GitHub, teams: string[], user: string): Promise<boolean> {
+    for (const t of teams) {
+      const [org, slug] = t.split("/");
+      if (!org || !slug) continue;
+      try {
+        const m = await gh.json<{ state: string }>("GET", `/orgs/${org}/teams/${slug}/memberships/${encodeURIComponent(user)}`);
+        if (m.state === "active") return true;
+      } catch (e) {
+        if (!(e instanceof GitHubError && e.status === 404)) throw e;
+      }
+    }
+    return false;
+  }
+
+  /** Returns why the apply requirements are not met, or an empty list. */
+  private async requirements(gh: GitHub, pull: PullRow, cfg: RepoConfig, mergeable: boolean | null): Promise<string[]> {
+    const out: string[] = [];
+    if (cfg.require.includes("approved")) {
+      const reviews = await gh.list<{ user: { login: string } | null; state: string }>(`/repos/${pull.repo}/pulls/${pull.number}/reviews`);
+      const latest = new Map<string, string>();
+      for (const r of reviews) if (r.user && ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(r.state)) latest.set(r.user.login, r.state);
+      const states = [...latest.values()];
+      if (states.includes("CHANGES_REQUESTED")) out.push("A reviewer requested changes.");
+      else if (!states.includes("APPROVED")) out.push("The pull request is not approved.");
+    }
+    if (cfg.require.includes("mergeable")) {
+      if (mergeable === null) out.push("GitHub is still checking whether the pull request can be merged; try again in a moment.");
+      else if (!mergeable) out.push("The pull request has merge conflicts.");
+    }
+    if (cfg.require.includes("checks")) {
+      const sha = pull.head_sha;
+      const combined = await gh.json<{ statuses: { context: string; state: string }[] }>("GET", `/repos/${pull.repo}/commits/${sha}/status`);
+      const bad = combined.statuses.filter((s) => !s.context.startsWith("tofugraph/") && s.state !== "success").map((s) => s.context);
+      const runs = await gh.list<{ name: string; status: string; conclusion: string | null }>(`/repos/${pull.repo}/commits/${sha}/check-runs`, 5, "check_runs");
+      for (const r of runs) {
+        if (r.name.startsWith("tofugraph")) continue;
+        if (r.status !== "completed" || !["success", "neutral", "skipped"].includes(r.conclusion ?? "")) bad.push(r.name);
+      }
+      if (bad.length) out.push(`These checks have not passed: ${[...new Set(bad)].join(", ")}.`);
+    }
+    return out;
+  }
+
+  // ---- runs --------------------------------------------------------------------
+
+  private runs(pull: PullRow): RunRow[] {
+    return this.sql.exec<RunRow>("SELECT * FROM runs WHERE repo = ? AND number = ? ORDER BY created_at, id", pull.repo, pull.number).toArray();
+  }
+
+  private activeRuns(pull: PullRow, command?: "plan" | "apply"): RunRow[] {
+    return this.runs(pull).filter((r) => ACTIVE.includes(r.status) && (!command || r.command === command));
+  }
+
+  getRun(id: string): RunRow | null {
+    return this.sql.exec<RunRow>("SELECT * FROM runs WHERE id = ?", id).toArray()[0] ?? null;
+  }
+
+  private putRun(r: RunRow): void {
+    this.sql.exec(
+      `INSERT INTO runs (id, repo, number, project, project_json, command, executor, status, sha, tx_id, token_hash, deadline, gh_run_id, log_url,
+         summary, output, error, actor, created_at, started_at, finished_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO UPDATE SET status = excluded.status, tx_id = excluded.tx_id, token_hash = excluded.token_hash, deadline = excluded.deadline,
+         gh_run_id = excluded.gh_run_id, log_url = excluded.log_url, summary = excluded.summary, output = excluded.output, error = excluded.error,
+         started_at = excluded.started_at, finished_at = excluded.finished_at`,
+      r.id, r.repo, r.number, r.project, r.project_json, r.command, r.executor, r.status, r.sha, r.tx_id, r.token_hash, r.deadline, r.gh_run_id,
+      r.log_url, r.summary, r.output, r.error, r.actor, r.created_at, r.started_at, r.finished_at,
+    );
+  }
+
+  /** The latest plan and apply run of each shown project at the head commit. */
+  private views(pull: PullRow): ProjectView[] {
+    const cfg = this.config(pull);
+    if (!cfg) return [];
+    const names = new Set(JSON.parse(pull.projects) as string[]);
+    const runs = this.runs(pull).filter((r) => r.sha === pull.head_sha);
+    return cfg.projects
+      .filter((p) => names.has(p.name))
+      .map((p) => {
+        const mine = runs.filter((r) => r.project === p.name);
+        const plan = mine.filter((r) => r.command === "plan").pop() ?? null;
+        // An apply belongs to the plan it applies, so a newer plan hides it.
+        const apply = mine.filter((r) => r.command === "apply" && plan && r.tx_id === plan.tx_id).pop() ?? null;
+        return { name: p.name, dir: p.dir, state: p.state, workspace: p.workspace, plan: plan && runView(plan), apply: apply && runView(apply) };
+      });
+  }
+
+  private stateRef(p: Project): StateRef {
+    return { tenant: this.tenant(), state: p.state, workspace: p.workspace };
+  }
+
+  private newRun(pull: PullRow, p: Project, command: "plan" | "apply", actor: string, txId: string | null): RunRow {
+    return {
+      id: randomId(9),
+      repo: pull.repo,
+      number: pull.number,
+      project: p.name,
+      project_json: JSON.stringify(p),
+      command,
+      executor: "actions",
+      status: "waiting",
+      sha: pull.head_sha,
+      tx_id: txId,
+      token_hash: null,
+      deadline: null,
+      gh_run_id: null,
+      log_url: null,
+      summary: null,
+      output: null,
+      error: null,
+      actor,
+      created_at: Date.now(),
+      started_at: null,
+      finished_at: null,
+    };
+  }
+
+  /** Queues plan runs. Earlier plans of the same projects are discarded first. */
+  private async startPlans(pull: PullRow, projects: Project[], actor: string): Promise<void> {
+    if (!projects.length) return;
+    await this.discardPlans(pull, new Set(projects.map((p) => p.name)), "planned again");
+    const applying = this.activeRuns(pull, "apply").length > 0;
+    for (const p of projects) {
+      const r = this.newRun(pull, p, "plan", actor, null);
+      this.putRun(r);
+      if (!applying) await this.dispatch(pull, r);
+    }
+    this.armAlarm();
+  }
+
+  private async startApplies(pull: PullRow, names: string[], actor: string): Promise<void> {
+    const cfg = this.config(pull)!;
+    for (const v of this.views(pull).filter((x) => names.includes(x.name))) {
+      const p = cfg.projects.find((x) => x.name === v.name)!;
+      const r = this.newRun(pull, p, "apply", actor, v.plan!.tx_id!);
+      this.putRun(r);
+      await this.dispatch(pull, r);
+    }
+    this.armAlarm();
+  }
+
+  /** Starts the workflow for a run. */
+  private async dispatch(pull: PullRow, r: RunRow): Promise<void> {
+    const workflow = this.central().workflow;
+    r.status = "dispatched";
+    r.deadline = Date.now() + CLAIM_TIMEOUT;
+    try {
+      const gh = await this.gh(pull.installation_id);
+      // The workflow is taken from the base branch, never from the pull request's own changes.
+      await gh.request("POST", `/repos/${pull.repo}/actions/workflows/${workflow}/dispatches`, {
+        ref: pull.base_ref,
+        inputs: { run: `${this.tenant()}/${r.id}`, sha: r.sha },
+      });
+    } catch (e) {
+      r.status = "failed";
+      r.deadline = null;
+      r.finished_at = Date.now();
+      r.error =
+        e instanceof GitHubError && e.status === 404
+          ? `could not start .github/workflows/${workflow} on ${pull.base_ref}; add it with: tofugraph github workflow`
+          : (e as Error).message;
+    }
+    this.putRun(r);
+  }
+
+  /**
+   * Discards plans: cancels plan runs that have not finished and aborts the
+   * transactions of finished plans that were not applied. A transaction
+   * that is being applied is never touched. With names, only those projects.
+   */
+  private async discardPlans(pull: PullRow, names: Set<string> | null, why: string): Promise<void> {
+    const runs = this.runs(pull);
+    const applying = new Set(runs.filter((r) => r.command === "apply" && ACTIVE.includes(r.status)).map((r) => r.tx_id));
+    const applied = new Set(runs.filter((r) => r.command === "apply" && r.status === "succeeded").map((r) => r.tx_id));
+    for (const r of runs) {
+      if (r.command !== "plan" || (names && !names.has(r.project))) continue;
+      if (r.tx_id && (applying.has(r.tx_id) || applied.has(r.tx_id))) continue;
+      // Only unfinished plans and plans with changes can hold an open transaction.
+      const holds = ACTIVE.includes(r.status) || (r.status === "succeeded" && !!r.summary && (JSON.parse(r.summary) as PlanSummary).instances > 0);
+      if (!holds) continue;
+      r.status = "cancelled";
+      r.error = why;
+      r.finished_at = Date.now();
+      r.token_hash = null;
+      r.deadline = null;
+      this.putRun(r);
+      if (r.tx_id) await this.abortTx(JSON.parse(r.project_json) as Project, r.tx_id, why);
+    }
+    for (const r of runs) {
+      // Applies that wait for a plan run that is now gone are cancelled too.
+      if (r.command === "apply" && r.status === "waiting" && (!names || names.has(r.project))) {
+        r.status = "cancelled";
+        r.error = why;
+        r.finished_at = Date.now();
+        this.putRun(r);
+      }
+    }
+  }
+
+  private async stateCall(ref: StateRef, method: string, path: string, body?: unknown): Promise<Response> {
+    return this.env.STATE.getByName(`${ref.tenant}/${ref.state}/${ref.workspace}`).fetch(
+      new Request(`https://state/api/${path}`, {
+        method,
+        headers: { "x-tg-ref": JSON.stringify(ref), "x-tg-actor": "tofugraph", "content-type": "application/json" },
+        body: body === undefined ? null : JSON.stringify(body),
+      }),
+    );
+  }
+
+  private async abortTx(p: Project, txId: string, why: string): Promise<void> {
+    const res = await this.stateCall(this.stateRef(p), "POST", `transactions/${encodeURIComponent(txId)}/abort`, { reason: why });
+    if (!res.ok && res.status !== 409 && res.status !== 404) console.error("aborting transaction", txId, res.status, await res.text());
+  }
+
+  // ---- runner API ---------------------------------------------------------------
+
+  /** Claims a dispatched run for a GitHub Actions job, after its OIDC token was verified. */
+  async claim(id: string, claims: ActionsClaims, logUrl: string | null): Promise<ClaimedRun> {
+    return this.serialize(async () => {
+      const r = this.getRun(id);
+      if (!r) throw new HttpError(404, "no such run");
+      if (r.status !== "dispatched") throw new HttpError(409, `run ${id} is ${r.status}`);
+      const pull = this.pull(r.repo, r.number)!;
+      if (String(claims.repository_id) !== String(pull.repo_id)) throw new HttpError(403, `this run belongs to ${r.repo}, not ${claims.repository}`);
+      const workflow = this.central().workflow;
+      if (!claims.workflow_ref?.includes(`/.github/workflows/${workflow}@`)) {
+        throw new HttpError(403, `runs must be claimed from .github/workflows/${workflow}`);
+      }
+      const p = JSON.parse(r.project_json) as Project;
+      if (r.command === "plan") {
+        const res = await this.stateCall(this.stateRef(p), "POST", "transactions", { label: `${r.repo}#${r.number} (${p.name})` });
+        if (!res.ok) throw new HttpError(502, `opening a transaction on ${p.state}/${p.workspace}: ${((await res.json()) as { error: string }).error}`);
+        r.tx_id = ((await res.json()) as { id: string }).id;
+      }
+      const token = `tgr_${this.tenant()}_${randomSecret()}`;
+      const now = Date.now();
+      Object.assign(r, {
+        status: "running",
+        token_hash: await sha256Hex(token),
+        deadline: now + HEARTBEAT_TIMEOUT,
+        started_at: now,
+        gh_run_id: String(claims.run_id),
+        log_url: logUrl,
+      });
+      this.putRun(r);
+      this.armAlarm();
+      await this.publish(pull);
+      return {
+        token,
+        run: { id: r.id, tenant: this.tenant(), command: r.command, repo: r.repo, number: r.number, sha: r.sha, tx_id: r.tx_id!, state: this.stateRef(p), project: p },
+      };
+    });
+  }
+
+  /** Resolves a runner token to the principal its state requests run as. */
+  authenticateRunner(hash: string): Principal | null {
+    const r = this.sql.exec<RunRow>("SELECT * FROM runs WHERE token_hash = ? AND status = 'running'", hash).toArray()[0];
+    if (!r) return null;
+    const p = JSON.parse(r.project_json) as Project;
+    return {
+      id: `run:${r.id}`,
+      name: `run ${r.id} (${r.repo}#${r.number} ${r.project})`,
+      tenant: this.tenant(),
+      role: r.command === "apply" ? "applier" : "planner",
+      states: [p.state],
+    };
+  }
+
+  async heartbeat(id: string): Promise<{ status: string }> {
+    const r = this.getRun(id);
+    if (!r) throw new HttpError(404, "no such run");
+    if (r.status === "running") {
+      r.deadline = Math.min(Date.now() + HEARTBEAT_TIMEOUT, (r.started_at ?? Date.now()) + MAX_RUN);
+      this.putRun(r);
+    }
+    return { status: r.status };
+  }
+
+  async report(id: string, rep: RunReport): Promise<{ status: string }> {
+    return this.serialize(async () => {
+      const r = this.getRun(id);
+      if (!r) throw new HttpError(404, "no such run");
+      const pull = this.pull(r.repo, r.number)!;
+      if (r.status !== "running") {
+        // The run was cancelled while it ran; make sure its plan holds nothing.
+        if (r.command === "plan" && r.tx_id) await this.abortTx(JSON.parse(r.project_json) as Project, r.tx_id, "the run was cancelled");
+        return { status: r.status };
+      }
+      r.status = rep.ok ? "succeeded" : "failed";
+      r.summary = rep.summary ? JSON.stringify(rep.summary) : null;
+      r.output = rep.output ? tail(String(rep.output), OUTPUT_MAX) : null;
+      r.error = rep.error ? String(rep.error).slice(0, 4000) : null;
+      if (rep.log_url) r.log_url = String(rep.log_url);
+      r.finished_at = Date.now();
+      r.token_hash = null;
+      r.deadline = null;
+      this.putRun(r);
+      if (r.command === "plan" && !rep.ok && r.tx_id) await this.abortTx(JSON.parse(r.project_json) as Project, r.tx_id, "the plan failed");
+      if (r.command === "apply" && !this.activeRuns(pull, "apply").length) await this.pump(pull);
+      await this.publish(pull);
+      return { status: r.status };
+    });
+  }
+
+  /** Starts plan runs that waited for an apply to finish. */
+  private async pump(pull: PullRow): Promise<void> {
+    for (const r of this.runs(pull)) if (r.command === "plan" && r.status === "waiting") await this.dispatch(pull, r);
+    this.armAlarm();
+  }
+
+  private async workflowRunCompleted(w: { id: number; display_title?: string; conclusion: string; html_url: string }): Promise<void> {
+    if (w.conclusion === "success") return;
+    const title = w.display_title ?? "";
+    const m = /^tofugraph ([^/\s]+)\/([A-Za-z0-9_-]+)$/.exec(title);
+    const byTitle = m && m[1] === this.tenant() ? this.getRun(m[2]!) : null;
+    const byId = this.sql.exec<RunRow>("SELECT * FROM runs WHERE gh_run_id = ? AND status = 'running'", String(w.id)).toArray();
+    for (const r of [...(byTitle ? [byTitle] : []), ...byId]) {
+      if (r.status !== "dispatched" && r.status !== "running") continue;
+      await this.fail(r, `the workflow run ended (${w.conclusion}) before the run reported back`, w.html_url);
+    }
+  }
+
+  /** Fails a run that will not report. A plan's transaction is aborted; an apply's is kept, since it may have changed resources. */
+  private async fail(r: RunRow, why: string, logUrl?: string): Promise<void> {
+    r.status = "failed";
+    r.error = why;
+    r.finished_at = Date.now();
+    r.token_hash = null;
+    r.deadline = null;
+    if (logUrl) r.log_url ??= logUrl;
+    const p = JSON.parse(r.project_json) as Project;
+    if (r.command === "apply" && r.tx_id) {
+      r.error += `. The apply may have changed resources, so transaction ${r.tx_id} on ${p.state}/${p.workspace} is kept open: check the job, then run tofugraph tx commit ${r.tx_id} or tofugraph tx abort ${r.tx_id} with --state ${this.tenant()}/${p.state}/${p.workspace}`;
+    }
+    this.putRun(r);
+    if (r.command === "plan" && r.tx_id) await this.abortTx(p, r.tx_id, why);
+    const pull = this.pull(r.repo, r.number)!;
+    if (r.command === "apply" && !this.activeRuns(pull, "apply").length) await this.pump(pull);
+    await this.publish(pull);
+  }
+
+  // ---- timeouts -----------------------------------------------------------------
+
+  private armAlarm(): void {
+    const next = this.sql.exec<{ t: number | null }>("SELECT MIN(deadline) AS t FROM runs WHERE deadline IS NOT NULL").one().t;
+    if (next === null) return;
+    this.ctx.waitUntil(
+      (async () => {
+        const cur = await this.ctx.storage.getAlarm();
+        if (cur === null || cur > next) await this.ctx.storage.setAlarm(Math.max(next, Date.now() + 1000));
+      })(),
+    );
+  }
+
+  async alarm(): Promise<void> {
+    await this.serialize(async () => {
+      const due = this.sql.exec<RunRow>("SELECT * FROM runs WHERE deadline IS NOT NULL AND deadline <= ?", Date.now()).toArray();
+      for (const r of due) {
+        const why =
+          r.status === "dispatched"
+            ? "the workflow did not start within 15 minutes; check the repository's Actions tab"
+            : (r.started_at ?? 0) + MAX_RUN <= Date.now()
+              ? "the run took longer than 6 hours"
+              : "the runner stopped sending heartbeats";
+        try {
+          await this.fail(r, why);
+        } catch (e) {
+          console.error("failing run", r.id, e);
+        }
+      }
+    });
+    this.armAlarm();
+  }
+
+  // ---- comment and statuses -------------------------------------------------------
+
+  /** Brings the pull request's comment and commit statuses up to date. A GitHub failure is logged, not thrown. */
+  private async publish(pull: PullRow): Promise<void> {
+    try {
+      await this.publishNow(pull);
+    } catch (e) {
+      console.error("updating pull request", pull.repo, pull.number, e);
+      this.savePull(pull);
+    }
+  }
+
+  private async publishNow(pull: PullRow): Promise<void> {
+    const cfg = this.config(pull);
+    if (!cfg && !pull.config_error && !pull.note) return;
+    const input: CommentInput = { sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects: this.views(pull), note: pull.note, configError: pull.config_error };
+    const body = renderComment(input);
+    const gh = await this.gh(pull.installation_id);
+    const hash = await sha256Hex(body);
+    if (hash !== pull.comment_hash) {
+      if (pull.comment_id) {
+        try {
+          await gh.request("PATCH", `/repos/${pull.repo}/issues/comments/${pull.comment_id}`, { body });
+        } catch (e) {
+          if (!(e instanceof GitHubError && e.status === 404)) throw e;
+          pull.comment_id = null;
+        }
+      }
+      if (!pull.comment_id) {
+        const c = await gh.json<{ id: number }>("POST", `/repos/${pull.repo}/issues/${pull.number}/comments`, { body });
+        pull.comment_id = c.id;
+      }
+      pull.comment_hash = hash;
+    }
+    if (cfg || pull.config_error) {
+      const sent = JSON.parse(pull.statuses) as Record<string, string>;
+      for (const [context, st] of Object.entries(statuses(input))) {
+        const key = `${pull.head_sha}:${context}`;
+        const val = `${st.state}:${st.description}`;
+        if (sent[key] === val) continue;
+        await gh.request("POST", `/repos/${pull.repo}/statuses/${pull.head_sha}`, { state: st.state, context, description: st.description.slice(0, 140) });
+        sent[key] = val;
+      }
+      // Keep only the head commit's entries.
+      for (const k of Object.keys(sent)) if (!k.startsWith(pull.head_sha + ":")) delete sent[k];
+      pull.statuses = JSON.stringify(sent);
+    }
+    this.savePull(pull);
+  }
+
+  // ---- listing ----------------------------------------------------------------------
+
+  listRuns(q: { repo?: string | null; number?: number; limit: number }): RunRow[] {
+    const where: string[] = [];
+    const args: SqlStorageValue[] = [];
+    if (q.repo) {
+      where.push("repo = ?");
+      args.push(q.repo);
+    }
+    if (q.number !== undefined) {
+      where.push("number = ?");
+      args.push(q.number);
+    }
+    return this.sql.exec<RunRow>(`SELECT * FROM runs ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY created_at DESC LIMIT ?`, ...args, q.limit).toArray();
+  }
+}

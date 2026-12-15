@@ -1,5 +1,6 @@
 // TenantDO: one Durable Object per tenant. It holds the tenant's API keys
-// and roles, its settings, the catalog of its states and its audit log.
+// and roles, its settings, the catalog of its states, its audit log, and
+// the runs of its pull request orchestration.
 
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../env";
@@ -7,6 +8,10 @@ import { randomId, randomSecret, sha256Hex } from "../lib/crypto";
 import type { RetentionPolicy } from "../lib/retention";
 import { validatePolicy } from "../lib/retention";
 import { isRole, type Principal, type Role } from "../lib/roles";
+import type { ActionsClaims } from "../lib/github";
+import { HttpError } from "../lib/http";
+import type { CentralConfig } from "../lib/orch/config";
+import { ORCH_SCHEMA, Orchestrator, runView, type ClaimedRun, type Event, type RunReport } from "./orchestrator";
 
 export interface StateSummary {
   state: string;
@@ -56,13 +61,15 @@ export function tenantKeySecret(tenant: string): string {
 
 export class TenantDO extends DurableObject<Env> {
   private sql: SqlStorage;
+  private orch: Orchestrator;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
     ctx.blockConcurrencyWhile(async () => {
-      for (const s of SCHEMA.split(";").map((x) => x.trim()).filter(Boolean)) this.sql.exec(s);
+      for (const s of (SCHEMA + ORCH_SCHEMA).split(";").map((x) => x.trim()).filter(Boolean)) this.sql.exec(s);
     });
+    this.orch = new Orchestrator(this.sql, ctx, env, () => this.info()?.name ?? "", (a, b, c, d) => this.audit(a, b, c, d));
   }
 
   private info(): { name: string; created_at: number; retention: string | null } | null {
@@ -192,5 +199,64 @@ export class TenantDO extends DurableObject<Env> {
       )
       .toArray();
     return { events: rows.map((r) => ({ ...r, time: new Date(r.time).toISOString() })) };
+  }
+
+  // ---- pull request orchestration --------------------------------------
+
+  async orchestrationConfig(): Promise<CentralConfig> {
+    return this.orch.central();
+  }
+
+  async setOrchestrationConfig(v: unknown, actor: string): Promise<CentralConfig | { error: string }> {
+    try {
+      return this.orch.setCentral(v, actor);
+    } catch (e) {
+      if (e instanceof HttpError) return { error: e.message };
+      throw e;
+    }
+  }
+
+  async githubEvent(delivery: string, e: Event): Promise<void> {
+    if (!this.info()) return;
+    await this.orch.event(delivery, e);
+  }
+
+  /** RPC results cannot carry HttpError, so failures come back as { status, error }. */
+  private async wrap<T>(fn: () => Promise<T>): Promise<T | { status: number; error: string }> {
+    try {
+      return await fn();
+    } catch (e) {
+      if (e instanceof HttpError) return { status: e.status, error: e.message };
+      throw e;
+    }
+  }
+
+  async claimRun(id: string, claims: ActionsClaims, logUrl: string | null): Promise<ClaimedRun | { status: number; error: string }> {
+    return this.wrap(() => this.orch.claim(id, claims, logUrl));
+  }
+
+  async authenticateRunner(hash: string): Promise<Principal | null> {
+    return this.orch.authenticateRunner(hash);
+  }
+
+  async runHeartbeat(id: string): Promise<{ status: string } | { status: number; error: string }> {
+    return this.wrap(() => this.orch.heartbeat(id));
+  }
+
+  async runReport(id: string, r: RunReport): Promise<{ status: string } | { status: number; error: string }> {
+    return this.wrap(() => this.orch.report(id, r));
+  }
+
+  async listRuns(q: { repo?: string | null; number?: number; limit: number }) {
+    return this.orch.listRuns(q).map(runView);
+  }
+
+  async getRun(id: string) {
+    const r = this.orch.getRun(id);
+    return r ? runView(r) : null;
+  }
+
+  override async alarm(): Promise<void> {
+    await this.orch.alarm();
   }
 }

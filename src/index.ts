@@ -6,6 +6,9 @@ import { error, HttpError, intParam, json } from "./lib/http";
 import { DEFAULT_WORKSPACE, globMatch, validRef, validTenant, type StateRef } from "./lib/names";
 import { allows, type Permission, type Principal } from "./lib/roles";
 import type { SearchItem } from "./lib/search";
+import { handleGitHub } from "./github";
+import { githubUrls, TokenError, verifyActionsToken } from "./lib/github";
+import { workflowFile } from "./lib/orch/workflow";
 
 export { StateDO } from "./do/state";
 export { TenantDO } from "./do/tenant";
@@ -59,10 +62,16 @@ async function authenticate(env: Env, secret: string): Promise<Principal | null>
     } else {
       p = await env.ROOT.getByName("root").authenticate(hash);
     }
-  } else if (secret.startsWith("tgk_") && secret.length > 4 + 1 + 1 + 43) {
+  } else if ((secret.startsWith("tgk_") || secret.startsWith("tgr_")) && secret.length > 4 + 1 + 1 + 43) {
+    // tgk_ are API keys; tgr_ are the short-lived tokens of pull request runs.
     const tenant = secret.slice(4, -44);
-    if (secret[secret.length - 44] === "_" && validTenant(tenant)) p = await env.TENANT.getByName(tenant).authenticate(hash);
+    if (secret[secret.length - 44] === "_" && validTenant(tenant)) {
+      const t = env.TENANT.getByName(tenant);
+      p = secret.startsWith("tgk_") ? await t.authenticate(hash) : await t.authenticateRunner(hash);
+    }
   }
+  // Run tokens end with their run, so they are never cached.
+  if (secret.startsWith("tgr_")) return p;
   if (cache.size > 10_000) cache.clear();
   cache.set(hash, { p, exp: Date.now() + CACHE_MS });
   return p;
@@ -99,6 +108,9 @@ export default {
     const url = new URL(req.url);
     try {
       if (url.pathname === "/healthz") return json({ status: "ok", version: VERSION });
+      if (url.pathname.startsWith("/github/")) return await handleGitHub(req, url, env);
+      const claim = /^\/api\/v1\/tenants\/([^/]+)\/runs\/([^/]+)\/claim$/.exec(url.pathname);
+      if (claim && req.method === "POST") return await claimRun(req, env, url, decodeURIComponent(claim[1]!), decodeURIComponent(claim[2]!));
       const creds = credentials(req);
       if (!creds) return unauthorized("an API key is required");
       const p = await authenticate(env, creds.secret);
@@ -210,6 +222,20 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
       return "error" in r ? error(r.status, r.error) : json(r, 201);
     }
   }
+  if (parts[0] === "github" && parts.length === 1 && m === "GET") {
+    needRootAdmin(p);
+    const app = await root.gitHubApp();
+    return json({ app: app && { app_id: app.app_id, slug: app.slug, owner: app.owner, html_url: app.html_url, public_url: app.public_url }, installations: await root.listInstallations() });
+  }
+  if (parts[0] === "github" && parts[1] === "setup" && parts.length === 2 && m === "POST") {
+    needRootAdmin(p);
+    const body = await readJson<{ org?: string; name?: string; public?: boolean }>(req);
+    const name = String(body.name ?? "");
+    if (!/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,33}$/.test(name)) return error(400, "name must be 1 to 34 letters, digits, spaces, '.', '-' and '_'");
+    if (body.org !== undefined && (typeof body.org !== "string" || !/^[A-Za-z0-9-]{1,39}$/.test(body.org))) return error(400, "org is not a GitHub organization name");
+    const ticket = await root.createTicket("setup", { public_url: url.origin, name, org: body.org ?? null, public: !!body.public, actor });
+    return json({ url: `${url.origin}/github/setup?ticket=${encodeURIComponent(ticket)}` }, 201);
+  }
   if (parts[0] === "admin-keys") {
     needRootAdmin(p);
     if (parts.length === 1 && m === "GET") return json({ keys: await root.listAdminKeys() });
@@ -242,6 +268,56 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
       if (parts.length === 4 && m === "DELETE") {
         cache.clear();
         return (await t.deleteKey(parts[3]!, actor)) ? new Response(null, { status: 204 }) : error(404, "no such key");
+      }
+    }
+    if (what === "orchestration" && parts.length === 3) {
+      if (m === "GET") {
+        need(p, "read", tenant);
+        return json({ config: await t.orchestrationConfig() });
+      }
+      if (m === "PUT") {
+        need(p, "admin", tenant);
+        await tenantExists(env, p, tenant);
+        const r = await t.setOrchestrationConfig(await readJson(req), actor);
+        return "error" in r ? error(400, r.error) : json({ config: r });
+      }
+    }
+    if (what === "github") {
+      need(p, "admin", tenant);
+      await tenantExists(env, p, tenant);
+      const app = await root.gitHubApp();
+      if (parts.length === 3 && m === "GET") {
+        return json({ app: app && { slug: app.slug, owner: app.owner, html_url: app.html_url }, installations: await root.listInstallations(tenant) });
+      }
+      if (parts[3] === "install" && parts.length === 4 && m === "POST") {
+        if (!app) return error(409, "no GitHub App is set up; run tofugraph github setup with the root key");
+        const body = await readJson<{ account?: string }>(req);
+        if (typeof body.account !== "string" || !/^[A-Za-z0-9-]{1,39}$/.test(body.account)) return error(400, "account must be the GitHub user or organization to install the App on");
+        const ticket = await root.createTicket("install", { tenant, actor, account: body.account });
+        return json({ url: `${githubUrls(env).web}/apps/${encodeURIComponent(app.slug)}/installations/new?state=${encodeURIComponent(ticket)}` }, 201);
+      }
+      if (parts[3] === "workflow" && parts.length === 4 && m === "GET") {
+        if (!app) return error(409, "no GitHub App is set up; run tofugraph github setup with the root key");
+        const cfg = await t.orchestrationConfig();
+        return json({ path: `.github/workflows/${cfg.workflow}`, content: workflowFile(app.public_url, VERSION) });
+      }
+    }
+    if (what === "runs") {
+      const id = parts[3];
+      if (!id && m === "GET") {
+        need(p, "read", tenant);
+        const pr = q.get("pr");
+        return json({ runs: await t.listRuns({ repo: q.get("repo"), number: pr ? intParam(pr, "pr") : undefined, limit: Math.min(intParam(q.get("limit"), "limit", 50)!, 500) }) });
+      }
+      if (id && parts.length === 4 && m === "GET") {
+        need(p, "read", tenant);
+        const r = await t.getRun(id);
+        return r ? json(r) : error(404, "no such run");
+      }
+      if (id && parts.length === 5 && m === "POST" && (parts[4] === "heartbeat" || parts[4] === "report")) {
+        if (p.id !== `run:${id}` || p.tenant !== tenant) throw new HttpError(403, "only the run's own token can do this");
+        const r = parts[4] === "heartbeat" ? await t.runHeartbeat(id) : await t.runReport(id, await readJson(req));
+        return "error" in r ? error(r.status as number, r.error) : json(r);
       }
     }
     if (what === "retention") {
@@ -281,6 +357,15 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
     const ref = { tenant: parts[1]!, state: parts[2]!, workspace: parts[3]! };
     if (!validRef(ref)) return error(404, "no such state");
     const rest = parts.slice(4);
+    if (rest[0] === "transactions" && rest[1] && rest[2] === "plan" && rest.length === 3 && (m === "GET" || m === "PUT")) {
+      // Saved plan files hold secrets, so reading one needs the plan permission too.
+      need(p, "plan", ref.tenant, ref.state);
+      await tenantExists(env, p, ref.tenant);
+      const target = new URL(`https://state/api/${rest.map(encodeURIComponent).join("/")}`);
+      return stateStub(env, ref).fetch(
+        new Request(target, { method: m, headers: { "x-tg-ref": JSON.stringify(ref), "x-tg-actor": actorOf(p) }, body: m === "PUT" ? req.body : null }),
+      );
+    }
     let perm: Permission = "read";
     if (m !== "GET") {
       const [a, , c] = rest;
@@ -393,3 +478,26 @@ async function tenantSummary(env: Env, p: Principal, tenant: string, q: URLSearc
   return total;
 }
 
+
+// ---- pull request runs -------------------------------------------------------
+
+/** A GitHub Actions job claims its run with the job's OIDC token, whose audience is this server's URL. */
+async function claimRun(req: Request, env: Env, url: URL, tenant: string, id: string): Promise<Response> {
+  if (!validTenant(tenant)) return error(404, "no such tenant");
+  const h = req.headers.get("authorization") ?? "";
+  if (!h.startsWith("Bearer ")) return unauthorized("send the job's GitHub OIDC token as a bearer token");
+  const app = await env.ROOT.getByName("root").gitHubApp();
+  if (!app) return error(409, "no GitHub App is set up");
+  let claims;
+  try {
+    claims = await verifyActionsToken(h.slice(7).trim(), githubUrls(env).oidc, app.public_url);
+  } catch (e) {
+    if (e instanceof TokenError) return unauthorized(`invalid OIDC token: ${e.message}`);
+    throw e;
+  }
+  const body = (await req.json().catch(() => ({}))) as { log_url?: string };
+  const logUrl = typeof body.log_url === "string" && /^https:\/\//.test(body.log_url) ? body.log_url.slice(0, 500) : null;
+  const r = await env.TENANT.getByName(tenant).claimRun(id, claims, logUrl);
+  if ("error" in r) return error(r.status, r.error);
+  return json(r, 201);
+}
