@@ -38,3 +38,35 @@ describe("pendingMigrations", () => {
     expect(() => pendingMigrations("v999")).toThrow(/does not know/);
   });
 });
+
+describe("uploadScript", () => {
+  it("sends the metadata as JSON and the module as a file part", async () => {
+    const { createServer } = await import("node:http");
+    const { uploadScript } = await import("../../src/cli/deploy");
+    let seen: { method?: string; url?: string; auth?: string; form?: FormData } = {};
+    const server = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const r = new Request("http://x", { method: "POST", headers: { "content-type": req.headers["content-type"]! }, body: Buffer.concat(chunks) });
+      seen = { method: req.method, url: req.url, auth: req.headers.authorization, form: await r.formData() };
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ success: true, errors: [] }));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as { port: number }).port;
+    try {
+      await uploadScript("tok", "acct", "tofugraph", { main_module: "worker.js" }, new TextEncoder().encode("export default {}"), `http://127.0.0.1:${port}`);
+    } finally {
+      server.close();
+    }
+    expect(seen.method).toBe("PUT");
+    expect(seen.url).toBe("/accounts/acct/workers/scripts/tofugraph");
+    expect(seen.auth).toBe("Bearer tok");
+    const meta = seen.form!.get("metadata") as File;
+    expect(JSON.parse(await meta.text())).toEqual({ main_module: "worker.js" });
+    const mod = seen.form!.get("worker.js") as File;
+    expect(mod.name).toBe("worker.js");
+    expect(mod.type).toBe("application/javascript+module");
+    expect(await mod.text()).toBe("export default {}");
+  });
+});

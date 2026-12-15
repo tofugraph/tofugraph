@@ -4,7 +4,7 @@
 
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import Cloudflare, { toFile } from "cloudflare";
+import Cloudflare from "cloudflare";
 import { createHash, randomBytes } from "node:crypto";
 import { COMPATIBILITY_DATE, COMPATIBILITY_FLAGS, DURABLE_OBJECTS, MAIN_MODULE, MIGRATIONS } from "../manifest";
 import { UsageError } from "./client";
@@ -89,26 +89,23 @@ export async function deploy(opts: DeployOptions, env = process.env): Promise<De
   const workerPath = opts.workerPath ?? fileURLToPath(new URL("./worker.js", import.meta.url));
   const code = readFileSync(workerPath);
   opts.log(`Uploading ${opts.name} (${Math.round(code.length / 1024)} KiB) to account ${account_id}...`);
-  await cf.workers.scripts.update(opts.name, {
-    account_id,
-    metadata: {
-      main_module: MAIN_MODULE,
-      compatibility_date: COMPATIBILITY_DATE,
-      compatibility_flags: [...COMPATIBILITY_FLAGS],
-      bindings,
-      keep_bindings: ["secret_text"],
-      ...(steps.length
-        ? {
-            migrations: {
-              old_tag: existing?.migration_tag ?? undefined,
-              new_tag: steps[steps.length - 1]!.tag,
-              steps: steps.map((m) => ({ new_sqlite_classes: [...m.new_sqlite_classes] })),
-            },
-          }
-        : {}),
-    },
-    files: [await toFile(code, MAIN_MODULE, { type: "application/javascript+module" })],
-  });
+  const metadata = {
+    main_module: MAIN_MODULE,
+    compatibility_date: COMPATIBILITY_DATE,
+    compatibility_flags: [...COMPATIBILITY_FLAGS],
+    bindings,
+    keep_bindings: ["secret_text"],
+    ...(steps.length
+      ? {
+          migrations: {
+            old_tag: existing?.migration_tag ?? undefined,
+            new_tag: steps[steps.length - 1]!.tag,
+            steps: steps.map((m) => ({ new_sqlite_classes: [...m.new_sqlite_classes] })),
+          },
+        }
+      : {}),
+  };
+  await uploadScript(apiToken, account_id, opts.name, metadata, code);
 
   // Serve it on workers.dev.
   let url: string | null = null;
@@ -120,4 +117,31 @@ export async function deploy(opts: DeployOptions, env = process.env): Promise<De
     opts.log(`Could not enable the workers.dev URL (${(e as Error).message}). Set up a workers.dev subdomain or a custom domain in the Cloudflare dashboard.`);
   }
   return { url, rootKey, encryptionKey, migrations: steps.map((m) => m.tag) };
+}
+
+const API_BASE = "https://api.cloudflare.com/client/v4";
+
+/** The multipart body of a Worker upload: the metadata as JSON, then the module. */
+export function scriptUploadBody(metadata: object, code: Uint8Array): FormData {
+  const form = new FormData();
+  form.append("metadata", new Blob([JSON.stringify(metadata)], { type: "application/json" }));
+  form.append(MAIN_MODULE, new Blob([new Uint8Array(code)], { type: "application/javascript+module" }), MAIN_MODULE);
+  return form;
+}
+
+/**
+ * Uploads the Worker. This calls the API directly: the SDK's
+ * workers.scripts.update sends a body the API rejects (error 10021).
+ */
+export async function uploadScript(apiToken: string, accountId: string, name: string, metadata: object, code: Uint8Array, apiBase = API_BASE): Promise<void> {
+  const res = await fetch(`${apiBase}/accounts/${encodeURIComponent(accountId)}/workers/scripts/${encodeURIComponent(name)}`, {
+    method: "PUT",
+    headers: { authorization: `Bearer ${apiToken}` },
+    body: scriptUploadBody(metadata, code),
+  });
+  const body = (await res.json().catch(() => null)) as { success?: boolean; errors?: { code: number; message: string }[] } | null;
+  if (!res.ok || !body?.success) {
+    const errs = body?.errors?.map((e) => `${e.code}: ${e.message}`).join("; ") || `${res.status} ${res.statusText}`;
+    throw new Error(`uploading the Worker failed: ${errs}`);
+  }
 }
