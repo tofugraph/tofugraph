@@ -128,6 +128,36 @@ describe.skipIf(!BIN)("self-hosted agents", () => {
     await h.api("DELETE", `/api/v1/tenants/acme/keys/${key.id}`, h.adminKey);
   });
 
+  it("reports a run it cannot unpack and keeps going", async () => {
+    const key = await agentKey("no-tar");
+    const dir = mkdtempSync(join(tmpdir(), "tofugraph-agent-"));
+    const keyFile = join(dir, "key");
+    writeFileSync(keyFile, key.secret + "\n", { mode: 0o600 });
+    // No tar on its PATH: unpacking fails to start a process.
+    const child = spawn(process.execPath, [CLI, "agent", "--key-file", keyFile, "--concurrency", "1"], {
+      env: { ...baseEnv(), PATH: "/nonexistent", TOFUGRAPH_URL: h.url },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    child.stderr.on("data", (d: Buffer) => (out += d));
+    child.stdout.on("data", (d: Buffer) => (out += d));
+    const exited = new Promise<number | null>((r) => child.on("close", (code) => r(code)));
+    try {
+      await until("agent connected", async () =>
+        (await h.api<{ agents: { id: string; connections: number }[] }>("GET", "/api/v1/tenants/acme/agents", h.adminKey)).body.agents.some((x) => x.id === key.id && x.connections > 0),
+      );
+      const n = await open();
+      const [p] = await h.finished(n, "plan", 1, 10_000);
+      expect(p!.error, out).toMatch(/^tofugraph agent: unpacking acme\/infra at agent\d+: spawn tar ENOENT/);
+      expect(child.exitCode, out).toBe(null);
+      child.kill("SIGTERM");
+      expect(await exited, out).toBe(0);
+    } finally {
+      if (child.exitCode === null) child.kill("SIGKILL");
+    }
+    await h.api("DELETE", `/api/v1/tenants/acme/keys/${key.id}`, h.adminKey);
+  });
+
   it("finishes the runs in progress when it is stopped", async () => {
     const key = await agentKey("service");
     const dir = mkdtempSync(join(tmpdir(), "tofugraph-agent-"));

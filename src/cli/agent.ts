@@ -246,7 +246,8 @@ export class Agent {
   private async cleanUp(dir: string): Promise<void> {
     if (this.o.runAs) {
       // The user empties its two directories; root then removes only empty directories and its own tarball.
-      const r = await asUser(this.o.runAs, "sh", ["-c", "chmod -R u+rwX -- src home 2>/dev/null; find src home -mindepth 1 -depth -delete"], dir);
+      // A claim another agent won leaves neither directory.
+      const r = !existsSync(join(dir, "src")) && !existsSync(join(dir, "home")) ? 0 : await asUser(this.o.runAs, "sh", ["-c", "chmod -R u+rwX -- src home 2>/dev/null; find src home -mindepth 1 -depth -delete"], dir);
       if (r !== 0) this.o.log(`tofugraph agent: emptying ${dir} as ${this.o.runAs.name}: find exited with ${r}`);
       rmSync(join(dir, "src.tar.gz"), { force: true });
       try {
@@ -381,8 +382,8 @@ async function unpack(tarball: string, src: string, runAs?: RunAs): Promise<void
     tar.on("error", reject);
     tar.on("close", resolve);
   });
-  await pipeline(createReadStream(tarball), tar.stdin).catch(() => undefined);
-  const code = await exited;
+  // Both are awaited together: tar may fail to start while the tarball is still being piped.
+  const [code] = await Promise.all([exited, pipeline(createReadStream(tarball), tar.stdin).catch(() => undefined)]);
   if (code !== 0) throw new Error(stderr.trim() || `tar exited with ${code}`);
 }
 
