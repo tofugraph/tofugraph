@@ -25,7 +25,8 @@ const checkouts = h.checkouts;
 const runnerResults = h.runnerResults;
 
 beforeAll(async () => {
-  await h.start();
+  // Run output is sealed like states when the deployment has an encryption key.
+  await h.start({ TOFUGRAPH_ENCRYPTION_KEY: Buffer.alloc(32, 9).toString("base64") });
   ({ url, adminKey } = h);
 });
 
@@ -162,6 +163,9 @@ describe.skipIf(!BIN)("pull requests", () => {
     expect(gh.dispatches[0]).toMatchObject({ workflow: "tofugraph.yml", ref: "main", inputs: { sha: "sha1" } });
     expect(gh.comment(1)).toContain("| app | app/default | +0 ~2 -0 |");
     expect(gh.comment(1)).toContain("waiting for `tofugraph apply`");
+    // The plan's output, stored sealed, reads back in the runs API and the comment.
+    expect(p1!.output).toMatch(/Plan: 0 to add, 2 to change, 0 to destroy/);
+    expect(gh.comment(1)).toMatch(/Plan: 0 to add, 2 to change, 0 to destroy/);
     expect(gh.latestStatuses("sha1")).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ context: "tofugraph/plan", state: "success" }),

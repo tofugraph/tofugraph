@@ -82,6 +82,7 @@ export interface Run {
   agent: string | null;
   status: string;
   error: string | null;
+  output?: string | null;
   sha: string;
 }
 

@@ -34,6 +34,8 @@ import { effectivePolicy, floorError, parsePolicy, revisionsToDelete, validatePo
 import { compileFilter, maskSensitive, type SearchItem } from "../lib/search";
 
 const CHUNK = 1024 * 1024; // revision blobs are stored in 1 MiB chunks
+/** Durable Object SQLite refuses rows, strings and BLOBs over 8 MB; one instance's or output's row stays below this. */
+const MAX_ROW_BYTES = 7.5 * 1024 * 1024;
 const DAY = 86_400_000;
 
 interface Meta {
@@ -425,12 +427,21 @@ export class StateDO extends DurableObject<Env> {
     const outputs = new Map<string, { value: Uint8Array; sensitive: boolean; fp: string }>();
     for (const [name, o] of Object.entries(s.outputs)) {
       const c = canonical(o as Json);
-      outputs.set(name, { value: await this.sealer.sealText(c), sensitive: !!o.sensitive, fp: await sha256Hex(c) });
+      const value = await this.sealer.sealText(c);
+      if (value.length > MAX_ROW_BYTES) throw new HttpError(413, `output ${name} is larger than ${MAX_ROW_BYTES} bytes, the most a row can hold`, { output: name });
+      outputs.set(name, { value, sensitive: !!o.sensitive, fp: await sha256Hex(c) });
     }
     // Seal attributes only for instances that changed since the head.
     const known = new Map(this.sql.exec<{ key: string; fp: string }>("SELECT key, fp FROM instances WHERE deleted = 0").toArray().map((r) => [r.key, r.fp]));
     for (const r of rows.values()) {
-      if (known.get(r.key) !== r.fp) r.attrs = await this.sealer.sealText(canonical(r.entry.instance.attributes ?? null));
+      if (known.get(r.key) === r.fp) continue;
+      const inst = r.entry.instance;
+      r.attrs = await this.sealer.sealText(canonical(inst.attributes ?? null));
+      const size = r.attrs.length + canonical(inst.sensitive_attributes ?? []).length + JSON.stringify(inst.dependencies ?? []).length;
+      if (size > MAX_ROW_BYTES) {
+        const address = keyAddress(r.key);
+        throw new HttpError(413, `instance ${address} is larger than ${MAX_ROW_BYTES} bytes, the most a row can hold`, { address });
+      }
     }
     return { rows, outputs };
   }
@@ -540,8 +551,15 @@ export class StateDO extends DurableObject<Env> {
 
   /** Tells the tenant about the new summary and makes sure the daily alarm is set. */
   private afterWrite(): void {
+    this.updateCatalog();
+    this.ensureAlarm();
+  }
+
+  /** Sends the state's summary to the tenant's catalog, in the background. */
+  private updateCatalog(): void {
     const m = this.meta();
     if (!m) return;
+    const summary = this.summary();
     this.ctx.waitUntil(
       (async () => {
         try {
@@ -556,13 +574,13 @@ export class StateDO extends DurableObject<Env> {
             deleted: m.deleted,
             terraform_version: m.terraform_version,
             updated_at: m.updated_at,
+            summary,
           });
         } catch (e) {
           console.error("updating tenant catalog", e);
         }
       })(),
     );
-    this.ensureAlarm();
   }
 
   // ---- transactions ----------------------------------------------------
@@ -1126,6 +1144,8 @@ export class StateDO extends DurableObject<Env> {
       case "resources":
         return json(await this.search(ref, q));
       case "summary":
+        // A state last written before the catalog held summaries fills it in now.
+        this.updateCatalog();
         return json(this.summary());
       case "diff":
         return json(await this.diffRevisions(q));
@@ -1317,8 +1337,14 @@ export class StateDO extends DurableObject<Env> {
     const head = this.head();
     const to = intParam(q.get("to"), "to", head)!;
     const from = intParam(q.get("from"), "from", Math.max(to - 1, 0))!;
-    const a = from ? await this.readRevisionState(from) : null;
-    const b = to ? await this.readRevisionState(to) : null;
+    const read = async (n: number) => {
+      if (!n) return null;
+      const data = await this.readRevision(n);
+      if (!data) throw new HttpError(404, n > head ? `revision ${n} does not exist` : `revision ${n} was pruned`, { revision: n });
+      return parseState(new TextDecoder().decode(data));
+    };
+    const a = await read(from);
+    const b = await read(to);
     return { from, to, changes: diff(a, b) };
   }
 

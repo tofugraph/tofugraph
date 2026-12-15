@@ -33,6 +33,27 @@ export interface ClaimedRun {
 
 const sha256 = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
 
+/** How long to wait before each new attempt to send a report. */
+const REPORT_RETRY_MS = [2_000, 5_000, 15_000, 30_000];
+
+/**
+ * Sends a run's report. A lost connection, a server error or a 429 is tried
+ * again after each wait in waits; the server accepts a report it already has.
+ */
+export async function sendReport(send: () => Promise<unknown>, log: (s: string) => void, waits = REPORT_RETRY_MS): Promise<void> {
+  for (let i = 0; ; i++) {
+    try {
+      await send();
+      return;
+    } catch (e) {
+      const retry = !(e instanceof ApiError) || e.status >= 500 || e.status === 429;
+      if (!retry || i >= waits.length) throw e;
+      log(`tofugraph: reporting the result failed (${(e as Error).message.split("\n")[0]}); trying again in ${waits[i]! / 1000} s`);
+      await new Promise((r) => setTimeout(r, waits[i]));
+    }
+  }
+}
+
 interface PlanJson {
   resource_changes?: { change: { actions: string[]; importing?: unknown } }[];
   output_changes?: Record<string, { actions: string[] }>;
@@ -109,7 +130,10 @@ export async function executeRun(
     output += s;
     if (output.length > OUTPUT_KEEP * 2) output = output.slice(-OUTPUT_KEEP);
   };
-  const report = (body: Record<string, unknown>) => client.json("POST", runPath + "/report", { log_url: logUrl, ...body, output: output.slice(-OUTPUT_KEEP) });
+  const report = (body: Record<string, unknown>) =>
+    sendReport(() => client.json("POST", runPath + "/report", { log_url: logUrl, ...body, output: output.slice(-OUTPUT_KEEP) }), opts.log);
+  // Set once the plan or apply has finished; a report that fails after that must not turn the run into a failure.
+  let succeeded = false;
   const beat = setInterval(() => void client.json("POST", runPath + "/heartbeat").catch(() => undefined), HEARTBEAT_MS);
   beat.unref();
 
@@ -122,7 +146,7 @@ export async function executeRun(
     process.chdir(resolve(cwd, run.project.dir || "."));
     const r = new Runner({ client, state: run.state }, tfCommand(env), opts.log);
     const varArgs = run.project.var_files.map((f) => `-var-file=${f}`);
-    await r.init(run.tx_id, tee);
+    await r.init(run.tx_id, tee, true);
     const planPath = join(work, "plan.tfplan");
     if (run.command === "plan") {
       const tx = await r.plan(planPath, varArgs, run.tx_id, tee);
@@ -135,6 +159,7 @@ export async function executeRun(
       }
       // Nothing to apply: end the transaction now. A plan writes no state, so there is nothing to commit.
       else await client.json("POST", `${txPath}/abort`, { reason: "the plan has no changes" });
+      succeeded = true;
       await report({ ok: true, summary: planSummary(tx.showJson, instances, tx.hasChanges), plan_sha256: planSha });
     } else {
       const res = await client.request("GET", `${txPath}/plan`);
@@ -145,11 +170,13 @@ export async function executeRun(
       }
       writeFileSync(planPath, plan, { mode: 0o600 });
       await r.apply(planPath, run.tx_id, [], tee);
+      succeeded = true;
       await report({ ok: true });
     }
     opts.log(`tofugraph: ${run.command} of ${run.project.name} succeeded`);
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
+    if (succeeded) throw new Error(`the ${run.command} succeeded, but its result could not be reported: ${msg}`);
     await report({ ok: false, error: msg }).catch((re: unknown) => opts.log(`tofugraph: reporting the failure: ${(re as Error).message}`));
     if (e instanceof ApiError && e.status === 409 && !msg.includes("conflict")) throw new Error(`the run was cancelled or changed: ${msg}`);
     throw e;

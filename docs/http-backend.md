@@ -67,6 +67,11 @@ in a Durable Object's 128 MB of memory, so raise the limit with care.
 
 Each write becomes a numbered revision, stored gzip-compressed in 1 MiB
 chunks. When the Worker has a `TOFUGRAPH_ENCRYPTION_KEY` secret (created by
-`tofugraph deploy` unless `--no-encryption` is given), revisions and resource
-attributes are encrypted with AES-256-GCM before they are stored. Keep a copy
-of the key: without it the stored states cannot be read.
+`tofugraph deploy` unless `--no-encryption` is given), revisions, resource
+attributes, outputs, saved plans and the output of pull request runs are
+encrypted with AES-256-GCM before they are stored. Keep a copy of the key:
+without it the stored states cannot be read.
+
+An instance or output larger than 7.5 MiB does not fit in a row; a write
+that holds one is refused with 413 and names it (`address` or `output` in
+the error).

@@ -99,7 +99,9 @@ uploads the bundled Worker as an ES module, binds the three Durable Object
 classes, applies any new Durable Object migrations listed in
 `src/manifest.ts`, keeps existing secrets and the variables set in the
 Cloudflare dashboard (such as `TOFUGRAPH_GITHUB_URL`), and turns on the
-`workers.dev` route.
+`workers.dev` route and Workers Logs, so server errors can be read in the
+dashboard afterwards. Each deploy sets the logs setting again: on, or off
+with `--no-logs`.
 
 ## Limits on the Workers Free plan
 

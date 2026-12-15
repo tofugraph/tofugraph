@@ -5,7 +5,7 @@
 // so pull requests that change different resources run in parallel.
 
 import type { Env } from "../env";
-import { randomId, randomSecret, sha256Hex } from "../lib/crypto";
+import { base64, fromBase64, randomId, randomSecret, Sealer, sha256Hex } from "../lib/crypto";
 import { appJwt, GitHub, GitHubError, githubUrls, importPrivateKey, type ActionsClaims } from "../lib/github";
 import { HttpError } from "../lib/http";
 import { globMatch, type StateRef } from "../lib/names";
@@ -27,6 +27,7 @@ import {
   type RepoConfig,
   type RunnerKind,
 } from "../lib/orch/config";
+import { checksProblem, MAX_CHECKS, type CheckRun, type CommitStatus } from "../lib/orch/checks";
 import { planHasChanges, renderComment, statuses, tail, type CommentInput, type HeldTx, type PlanSummary, type ProjectView, type RunStatus, type RunView } from "../lib/orch/render";
 import type { GitHubApp } from "./root";
 
@@ -99,6 +100,8 @@ export const MAX_RUN = 6 * 60 * MIN;
 /** How long the token of an apply that timed out keeps working for its own transaction, in case the job is still running. */
 const LATE_APPLY = 24 * 60 * MIN;
 const OUTPUT_MAX = 64 * 1024;
+/** Run output is sealed with the deployment's encryption key, like states; sealed output is stored as this prefix and base64. */
+const SEALED = "sealed:";
 /** How often a webhook delivery is tried before it is dropped; GitHub's Redeliver can bring it back. */
 const EVENT_ATTEMPTS = 8;
 /** The first wait before a failed delivery is tried again; it doubles each time, up to EVENT_RETRY_MAX. */
@@ -302,7 +305,26 @@ export class Orchestrator {
     private readonly env: Env,
     private readonly tenant: () => string,
     private readonly audit: (actor: string, action: string, target: string, detail: string) => void,
-  ) {}
+  ) {
+    this.sealer = new Sealer(env.TOFUGRAPH_ENCRYPTION_KEY);
+  }
+
+  private readonly sealer: Sealer;
+
+  private async sealOutput(text: string): Promise<string> {
+    return this.sealer.enabled ? SEALED + base64(await this.sealer.sealText(text)) : text;
+  }
+
+  /** A run's view with its output readable. */
+  async openView<V extends { output: string | null }>(v: V): Promise<V> {
+    if (!v.output?.startsWith(SEALED)) return v;
+    try {
+      return { ...v, output: await this.sealer.openText(fromBase64(v.output.slice(SEALED.length))) };
+    } catch (e) {
+      console.error("opening run output", e);
+      return { ...v, output: "(the output could not be decrypted)" };
+    }
+  }
 
   /** Runs one piece of work at a time, so GitHub calls cannot interleave with other changes. */
   private serialize<T>(fn: () => Promise<T>): Promise<T> {
@@ -661,9 +683,12 @@ export class Orchestrator {
     const known = this.pull(repo.full_name, number);
     if (!known || known.head_sha !== pr.head.sha) await this.refresh(installation, repo, pr, "autoplan");
     const pull = this.pull(repo.full_name, number);
-    if (!pull) return;
+    if (!pull || pull.fork) return;
+    const perm = await this.permission(gh, pull.repo, user);
+    const writer = perm === "admin" || perm === "write";
     if ("error" in parsed) {
-      pull.note = `@${user}: ${parsed.error}.\n\n${HELP}`;
+      // What a comment says is shown back only to people who can write to the repository.
+      pull.note = writer ? `@${user}: ${parsed.error}.\n\n${HELP}` : `@${user}: Tofugraph commands need write access to the repository.`;
       this.savePull(pull);
       await this.publish(pull);
       return;
@@ -675,14 +700,12 @@ export class Orchestrator {
       await this.publish(pull);
       return;
     }
-    if (pull.fork) return;
     const refuse = async (why: string) => {
       pull.note = `@${user}: \`tofugraph ${cmd.name}\` refused: ${why}`;
       this.savePull(pull);
       await this.publish(pull);
     };
-    const perm = await this.permission(gh, pull.repo, user);
-    if (perm !== "admin" && perm !== "write") return refuse("it needs write access to the repository.");
+    if (!writer) return refuse("it needs write access to the repository.");
     const cfg = this.config(pull);
     if (!cfg) return refuse(pull.config_error ? "the configuration is invalid." : `the repository has no ${CONFIG_FILE}.`);
     pull.note = null;
@@ -729,7 +752,7 @@ export class Orchestrator {
   private select(cfg: RepoConfig, pull: PullRow, cmd: Command): { projects: Project[] } | { error: string } {
     if (cmd.projects.length) {
       const unknown = cmd.projects.filter((n) => !cfg.projects.some((p) => p.name === n));
-      if (unknown.length) return { error: `unknown project ${unknown.join(", ")}.` };
+      if (unknown.length) return { error: `unknown project ${unknown.map((n) => "`" + n.replace(/`/g, "").slice(0, 100) + "`").join(", ")}.` };
       return { projects: cfg.projects.filter((p) => cmd.projects.includes(p.name)) };
     }
     const names = new Set(JSON.parse(pull.projects) as string[]);
@@ -804,14 +827,11 @@ export class Orchestrator {
     }
     if (cfg.require.includes("checks")) {
       const sha = pull.head_sha;
-      const combined = await gh.json<{ statuses: { context: string; state: string }[] }>("GET", `/repos/${pull.repo}/commits/${sha}/status`);
-      const bad = combined.statuses.filter((s) => !s.context.startsWith("tofugraph/") && s.state !== "success").map((s) => s.context);
-      const runs = await gh.list<{ name: string; status: string; conclusion: string | null }>(`/repos/${pull.repo}/commits/${sha}/check-runs`, 5, "check_runs");
-      for (const r of runs) {
-        if (r.name.startsWith("tofugraph")) continue;
-        if (r.status !== "completed" || !["success", "neutral", "skipped"].includes(r.conclusion ?? "")) bad.push(r.name);
-      }
-      if (bad.length) out.push(`These checks have not passed: ${[...new Set(bad)].join(", ")}.`);
+      const pages = MAX_CHECKS / 100;
+      const statuses = await gh.list<CommitStatus>(`/repos/${pull.repo}/commits/${sha}/status`, pages, "statuses");
+      const runs = await gh.list<CheckRun>(`/repos/${pull.repo}/commits/${sha}/check-runs`, pages, "check_runs");
+      const problem = checksProblem(statuses, runs);
+      if (problem) out.push(problem);
     }
     return out;
   }
@@ -1298,8 +1318,8 @@ export class Orchestrator {
       // An apply that timed out but kept running reports late; what it says still counts.
       const late = r.command === "apply" && r.status === "failed" && r.started_at !== null && r.token_hash !== null;
       if (r.status !== "running" && !late) {
-        // The run was cancelled while it ran; make sure its plan holds nothing.
-        if (r.command === "plan" && r.tx_id) await this.abortTx(pull, r, r.tx_id, "the run was cancelled");
+        // The run was cancelled while it ran; make sure its plan holds nothing. A plan that already reported success keeps it.
+        if (r.command === "plan" && r.tx_id && r.status !== "succeeded") await this.abortTx(pull, r, r.tx_id, "the run was cancelled");
         return { status: r.status };
       }
       if (r.command === "plan" && rep.ok && planHasChanges(rep.summary) && r.tx_id) {
@@ -1312,7 +1332,7 @@ export class Orchestrator {
       }
       r.status = rep.ok ? "succeeded" : "failed";
       r.summary = rep.summary ? JSON.stringify(rep.summary) : null;
-      r.output = rep.output ? tail(String(rep.output), OUTPUT_MAX) : null;
+      r.output = rep.output ? await this.sealOutput(tail(String(rep.output), OUTPUT_MAX)) : null;
       r.error = rep.error ? String(rep.error).slice(0, 4000) : null;
       if (rep.log_url) r.log_url = String(rep.log_url);
       r.finished_at = Date.now();
@@ -1475,7 +1495,10 @@ export class Orchestrator {
     const cfg = this.config(pull);
     if (!cfg && !pull.config_error && !pull.note && !(JSON.parse(pull.held ?? "[]") as HeldTx[]).length) return;
     const held = await this.refreshHeld(pull);
-    const input: CommentInput = { sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects: this.views(pull), note: pull.note, configError: pull.config_error, held };
+    const projects = await Promise.all(
+      this.views(pull).map(async (v) => ({ ...v, plan: v.plan && (await this.openView(v.plan)), apply: v.apply && (await this.openView(v.apply)) })),
+    );
+    const input: CommentInput = { sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects, note: pull.note, configError: pull.config_error, held };
     const body = renderComment(input);
     const gh = await this.gh(pull.installation_id);
     const hash = await sha256Hex(body);

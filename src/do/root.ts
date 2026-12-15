@@ -75,7 +75,9 @@ export class RootDO extends DurableObject<Env> {
     if (this.sql.exec("SELECT 1 FROM tenants WHERE name = ?", name).toArray().length) return { error: "tenant already exists", status: 409 };
     const now = Date.now();
     await this.env.TENANT.getByName(name).init(name, actor);
-    this.sql.exec("INSERT INTO tenants (name, created_at, created_by) VALUES (?, ?, ?)", name, now, actor);
+    // Another request may have created the same tenant while this one waited for the tenant object.
+    const n = this.sql.exec("INSERT INTO tenants (name, created_at, created_by) VALUES (?, ?, ?) ON CONFLICT (name) DO NOTHING", name, now, actor).rowsWritten;
+    if (n === 0) return { error: "tenant already exists", status: 409 };
     return { name, created_at: new Date(now).toISOString() };
   }
 

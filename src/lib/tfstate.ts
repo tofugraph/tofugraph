@@ -217,10 +217,6 @@ function cmp(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function sameResource(a: Resource, b: Resource): boolean {
-  return (a.module ?? "") === (b.module ?? "") && a.mode === b.mode && a.type === b.type && a.name === b.name;
-}
-
 /**
  * Returns a copy of dst in which every instance named in keys is replaced by
  * its version in src, added if dst lacks it, or removed if src lacks it.
@@ -232,20 +228,22 @@ export function applyInstances(dst: State | null, src: State, keys: string[]): S
     ? { ...dst, outputs: { ...dst.outputs }, resources: dst.resources.map((r) => ({ ...r, instances: [...r.instances] })) }
     : { version: src.version, terraform_version: src.terraform_version, serial: src.serial, lineage: src.lineage, outputs: {}, resources: [] };
   const srcEntries = instances(src);
-  for (const key of keys) {
-    for (const r of out.resources) {
-      const j = r.instances.findIndex((i) => instanceKey(r, i) === key);
-      if (j >= 0) {
-        r.instances.splice(j, 1);
-        break;
-      }
-    }
+  const wanted = new Set(keys);
+  // One pass over the instances and a map of the resources keep this linear in the size of the state.
+  const byAddress = new Map<string, Resource>();
+  for (const r of out.resources) {
+    r.instances = r.instances.filter((i) => !wanted.has(instanceKey(r, i)));
+    const a = resourceAddress(r);
+    if (!byAddress.has(a)) byAddress.set(a, r);
+  }
+  for (const key of wanted) {
     const e = srcEntries.get(key);
     if (!e) continue;
-    let r = out.resources.find((x) => sameResource(x, e.resource));
+    let r = byAddress.get(resourceAddress(e.resource));
     if (!r) {
       r = { ...e.resource, instances: [] };
       out.resources.push(r);
+      byAddress.set(resourceAddress(r), r);
     } else {
       // Resource-level fields follow the newest written version.
       r.provider = e.resource.provider;

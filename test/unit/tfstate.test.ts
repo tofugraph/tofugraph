@@ -77,6 +77,35 @@ describe("merging", () => {
     expect(instances(removed).has("terraform_data.a")).toBe(false);
   });
 
+  it("replaces each instance once when a key is given twice, and keeps resource order", () => {
+    const theirs = parseState(state([res("a", { v: "theirs" }), res("b", { v: "theirs" })]));
+    const ours = parseState(state([res("a", { v: "ours" }), res("b", { v: "ours" })]));
+    const merged = applyInstances(theirs, ours, ["terraform_data.b", "terraform_data.b"]);
+    expect(merged.resources.map((r) => r.name)).toEqual(["a", "b"]);
+    expect(merged.resources[1]!.instances).toHaveLength(1);
+    expect((merged.resources[1]!.instances[0]!.attributes as { v: string }).v).toBe("ours");
+  });
+
+  it("merges large states in linear time", () => {
+    const n = 20_000;
+    const many = (v: string) => {
+      const r = res("many", {});
+      r.instances = Array.from({ length: n }, (_, i) => ({ schema_version: 0, attributes: { v }, index_key: i }));
+      return parseState(state([r]));
+    };
+    const theirs = many("theirs");
+    const ours = many("ours");
+    // In reverse order, so that each key is found at the far end of what is left.
+    const keys = [...instances(ours).keys()].reverse();
+    const t0 = performance.now();
+    const merged = applyInstances(theirs, ours, keys);
+    // The quadratic merge took minutes at this size.
+    expect(performance.now() - t0).toBeLessThan(2_000);
+    expect(merged.resources[0]!.instances).toHaveLength(n);
+    expect(merged.resources[0]!.instances[0]!.index_key).toBe(n - 1);
+    expect(merged.resources[0]!.instances.every((i) => (i.attributes as { v: string }).v === "ours")).toBe(true);
+  });
+
   it("merges outputs three ways", () => {
     const o = (v: string) => ({ value: v, type: "string" });
     const base = parseState(state([], { x: o("1"), y: o("1"), z: o("1") }));

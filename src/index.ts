@@ -12,7 +12,7 @@ import { handleGitHub } from "./github";
 import { githubUrls, TokenError, verifyActionsToken } from "./lib/github";
 import { workflowFile } from "./lib/orch/workflow";
 import type { AgentInfo } from "./do/orchestrator";
-import type { KeyInfo } from "./do/tenant";
+import type { InstanceSummary, KeyInfo } from "./do/tenant";
 
 export { StateDO } from "./do/state";
 export { TenantDO } from "./do/tenant";
@@ -61,7 +61,7 @@ function credentials(req: Request): Credentials | null {
 
 /** The tenant named in a tgk_ or tgr_ secret, which is <prefix>_<tenant>_<43 characters>. */
 function keyTenant(secret: string): string | null {
-  if (secret.length <= 4 + 1 + 1 + 43 || secret[secret.length - 44] !== "_") return null;
+  if (secret.length < 4 + 1 + 1 + 43 || secret[secret.length - 44] !== "_") return null;
   const tenant = secret.slice(4, -44);
   return validTenant(tenant) ? tenant : null;
 }
@@ -521,11 +521,6 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
 const FANOUT = 6;
 const MAX_STATES_PER_PAGE = 40;
 
-/**
- * Searches every state of a tenant the key can reach. The cursor is
- * "state/workspace" plus, when a state was cut short, a newline and the
- * last instance key returned from it.
- */
 /** The state glob of a query, if it is within the limits. */
 function stateGlobParam(q: URLSearchParams): string | null {
   const g = q.get("state");
@@ -534,6 +529,11 @@ function stateGlobParam(q: URLSearchParams): string | null {
   return g;
 }
 
+/**
+ * Searches every state of a tenant the key can reach. The cursor is
+ * "state/workspace" plus, when a state was cut short, a newline and the
+ * last instance key returned from it.
+ */
 async function tenantSearch(env: Env, p: Principal, tenant: string, q: URLSearchParams) {
   const limit = Math.max(1, Math.min(intParam(q.get("limit"), "limit", 100)!, 1000));
   const stateGlob = stateGlobParam(q);
@@ -596,25 +596,51 @@ async function tenantSearch(env: Env, p: Principal, tenant: string, q: URLSearch
   return next ? { resources: out, next } : { resources: out };
 }
 
+/** States whose summary the tenant's catalog does not hold yet are asked directly, at most this many per request. */
+const MAX_SUMMARY_CALLS = 30;
+
+/**
+ * Adds up the instances of every state the key can reach. The tenant's
+ * catalog holds each state's summary as of its last write. States written
+ * before the catalog held summaries are asked directly, which also stores
+ * their summary in the catalog; states that could not be counted are listed
+ * under incomplete.
+ */
 async function tenantSummary(env: Env, p: Principal, tenant: string, q: URLSearchParams) {
   const stateGlob = stateGlobParam(q);
-  const states = (await env.TENANT.getByName(tenant).listStates()).filter((s) => canReach(p, tenant, s.state) && (!stateGlob || globMatch(stateGlob, s.state)));
+  const states = (await env.TENANT.getByName(tenant).stateSummaries()).filter((s) => canReach(p, tenant, s.state) && (!stateGlob || globMatch(stateGlob, s.state)));
   const total = { instances: 0, by_type: {} as Record<string, number>, by_module: {} as Record<string, number>, by_provider: {} as Record<string, number>, by_state: {} as Record<string, number> };
-  for (let i = 0; i < states.length; i += FANOUT) {
-    const batch = states.slice(i, i + FANOUT);
+  const incomplete: { state: string; workspace: string; error: string }[] = [];
+  const add = (s: { state: string; workspace: string }, sum: InstanceSummary) => {
+    total.instances += sum.instances;
+    total.by_state[`${s.state}/${s.workspace}`] = sum.instances;
+    for (const k of ["by_type", "by_module", "by_provider"] as const) for (const [n, c] of Object.entries(sum[k])) total[k][n] = (total[k][n] ?? 0) + c;
+  };
+  const missing: { state: string; workspace: string }[] = [];
+  for (const s of states) {
+    if (s.summary) add(s, s.summary);
+    else if (missing.length < MAX_SUMMARY_CALLS) missing.push(s);
+    else incomplete.push({ state: s.state, workspace: s.workspace, error: "not counted yet; ask again" });
+  }
+  for (let i = 0; i < missing.length; i += FANOUT) {
+    const batch = missing.slice(i, i + FANOUT);
     const rs = await Promise.all(
       batch.map(async (s) => {
-        const r = await stateApi(env, { tenant, state: s.state, workspace: s.workspace }, p, "GET", ["summary"], new URLSearchParams());
-        return { s, sum: (await r.json()) as { instances: number; by_type: Record<string, number>; by_module: Record<string, number>; by_provider: Record<string, number> } };
+        try {
+          const r = await stateApi(env, { tenant, state: s.state, workspace: s.workspace }, p, "GET", ["summary"], new URLSearchParams());
+          const body = (await r.json()) as InstanceSummary & { error?: string };
+          return r.ok ? { s, sum: body } : { s, error: body.error ?? `status ${r.status}` };
+        } catch (e) {
+          return { s, error: e instanceof Error ? e.message : String(e) };
+        }
       }),
     );
-    for (const { s, sum } of rs) {
-      total.instances += sum.instances;
-      total.by_state[`${s.state}/${s.workspace}`] = sum.instances;
-      for (const k of ["by_type", "by_module", "by_provider"] as const) for (const [n, c] of Object.entries(sum[k])) total[k][n] = (total[k][n] ?? 0) + c;
+    for (const r of rs) {
+      if (r.sum) add(r.s, r.sum);
+      else incomplete.push({ state: r.s.state, workspace: r.s.workspace, error: r.error ?? "unknown error" });
     }
   }
-  return total;
+  return incomplete.length ? { ...total, incomplete } : total;
 }
 
 

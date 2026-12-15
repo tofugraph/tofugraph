@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import { parseStateName, stateFromAddress } from "../../src/cli/client";
 import { pendingMigrations, scriptMetadata } from "../../src/cli/deploy";
 import { plannedChanges } from "../../src/cli/run";
-import { planSummary } from "../../src/cli/runner";
+import { planSummary, sendReport } from "../../src/cli/runner";
+import { ApiError } from "../../src/cli/client";
 import { planCell, planHasChanges } from "../../src/lib/orch/render";
 import { MIGRATIONS } from "../../src/manifest";
 
@@ -66,6 +67,11 @@ describe("scriptMetadata", () => {
     expect("migrations" in m).toBe(false);
     expect(scriptMetadata([], undefined, MIGRATIONS).migrations?.new_tag).toBe(MIGRATIONS[MIGRATIONS.length - 1]!.tag);
   });
+
+  it("turns Workers Logs on unless asked not to", () => {
+    expect(scriptMetadata([], "v1", []).observability).toEqual({ enabled: true, head_sampling_rate: 1 });
+    expect(scriptMetadata([], "v1", [], false).observability.enabled).toBe(false);
+  });
 });
 
 describe("pendingMigrations", () => {
@@ -105,5 +111,31 @@ describe("uploadScript", () => {
     expect(mod.name).toBe("worker.js");
     expect(mod.type).toBe("application/javascript+module");
     expect(await mod.text()).toBe("export default {}");
+  });
+});
+
+describe("sending a run's report", () => {
+  it("tries again after lost connections and server errors, but not after a refusal", async () => {
+    const log: string[] = [];
+    let calls = 0;
+    await sendReport(async () => {
+      calls++;
+      if (calls === 1) throw new TypeError("fetch failed");
+      if (calls === 2) throw new ApiError(503, "unavailable");
+    }, (s) => log.push(s), [1, 1, 1]);
+    expect(calls).toBe(3);
+    expect(log).toHaveLength(2);
+    calls = 0;
+    await expect(sendReport(async () => {
+      calls++;
+      throw new ApiError(409, "the run was cancelled");
+    }, () => undefined, [1, 1])).rejects.toThrow(/cancelled/);
+    expect(calls).toBe(1);
+    calls = 0;
+    await expect(sendReport(async () => {
+      calls++;
+      throw new ApiError(500, "boom");
+    }, () => undefined, [1, 1])).rejects.toThrow(/boom/);
+    expect(calls).toBe(3);
   });
 });

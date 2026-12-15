@@ -14,6 +14,8 @@ export interface DeployOptions {
   accountId?: string;
   rotateRootKey: boolean;
   encryption: boolean;
+  /** Turn on Workers Logs, so errors can be read later in the dashboard. Default true. */
+  logs?: boolean;
   workerPath?: string;
   log: (s: string) => void;
 }
@@ -89,7 +91,7 @@ export async function deploy(opts: DeployOptions, env = process.env): Promise<De
   const workerPath = opts.workerPath ?? fileURLToPath(new URL("./worker.js", import.meta.url));
   const code = readFileSync(workerPath);
   opts.log(`Uploading ${opts.name} (${Math.round(code.length / 1024)} KiB) to account ${account_id}...`);
-  await uploadScript(apiToken, account_id, opts.name, scriptMetadata(bindings, existing?.migration_tag, steps), code);
+  await uploadScript(apiToken, account_id, opts.name, scriptMetadata(bindings, existing?.migration_tag, steps, opts.logs ?? true), code);
 
   // Serve it on workers.dev.
   let url: string | null = null;
@@ -110,13 +112,15 @@ export async function deploy(opts: DeployOptions, env = process.env): Promise<De
 export const KEPT_BINDINGS = ["secret_text", "plain_text", "json"];
 
 /** The metadata of a Worker upload. */
-export function scriptMetadata(bindings: unknown[], migrationTag: string | undefined, steps: typeof MIGRATIONS) {
+export function scriptMetadata(bindings: unknown[], migrationTag: string | undefined, steps: typeof MIGRATIONS, logs = true) {
   return {
     main_module: MAIN_MODULE,
     compatibility_date: COMPATIBILITY_DATE,
     compatibility_flags: [...COMPATIBILITY_FLAGS],
     bindings,
     keep_bindings: [...KEPT_BINDINGS],
+    // Workers Logs keeps what the Worker logs, server errors included, for the dashboard.
+    observability: { enabled: logs, head_sampling_rate: 1 },
     ...(steps.length
       ? {
           migrations: {

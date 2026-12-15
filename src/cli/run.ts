@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { type StateRef, refString } from "../lib/names";
-import { ApiError, type Client, type Connection, UsageError, apiStatePath, backendAddress, statePath } from "./client";
+import { ApiError, type Client, type Connection, UsageError, apiStatePath, backendAddress, backendConfig, statePath } from "./client";
 
 export interface Tx {
   id: string;
@@ -236,9 +236,32 @@ export class Runner {
     }
   }
 
-  /** Runs "init" for a working directory whose state lives in transaction txId. */
-  async init(txId: string, tee?: (s: string) => void): Promise<void> {
-    await this.run(txId, ["init", "-input=false", ...(tee ? ["-no-color"] : [])], false, tee);
+  /**
+   * Runs "init" for a working directory whose state lives in transaction txId.
+   * With pin, the state's addresses are given on the command line, where they
+   * override any address in the project's backend block, and init fails
+   * unless the project uses the http backend. A pull request run pins them,
+   * so that a backend block in the pull request cannot send the run's token
+   * and state to another server.
+   */
+  async init(txId: string, tee?: (s: string) => void, pin = false): Promise<void> {
+    const args = ["init", "-input=false", ...(tee ? ["-no-color"] : [])];
+    if (pin) {
+      const env = this.env(txId);
+      args.push(
+        "-reconfigure",
+        `-backend-config=address=${env.TF_HTTP_ADDRESS}`,
+        `-backend-config=lock_address=${env.TF_HTTP_LOCK_ADDRESS ?? `${env.TF_HTTP_ADDRESS}/lock`}`,
+        `-backend-config=unlock_address=${env.TF_HTTP_UNLOCK_ADDRESS ?? `${env.TF_HTTP_ADDRESS}/lock`}`,
+      );
+    }
+    await this.run(txId, args, false, tee);
+    if (pin) {
+      const { type, address } = backendConfig(".", this.env(txId));
+      if (type !== "http" || address !== this.env(txId).TF_HTTP_ADDRESS) {
+        throw new Error(`the project must use the http backend with an empty block (backend "http" {}); init configured ${type || "no"} backend${address ? ` at ${address}` : ""}`);
+      }
+    }
   }
 
   /** Plans, asks for confirmation unless autoApprove, applies and commits. */

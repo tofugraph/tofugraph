@@ -88,7 +88,9 @@ projects:
 ```
 
 - Each project's backend block is `backend "http" {}` with no settings; the
-  runner points it at the project's state.
+  runner points it at the project's state. The runner passes the state's
+  addresses to `init` on the command line, where they override any address
+  in the block, and fails a project that uses another backend.
 - `when_modified` globs are relative to `dir`, may use `**`, and a glob
   starting with `!` excludes. The default is `["**/*.tf", "**/*.tfvars",
   "**/*.tofu"]`. Here and in the tenant's settings, a glob is at most 256
@@ -124,8 +126,9 @@ apply requirements:
   repository. An approval of an earlier commit does not count, so a push
   after the approval needs a new one.
 - `mergeable`: no merge conflicts.
-- `checks`: every other commit status and check run passed. Tofugraph's own
-  statuses are left out.
+- `checks`: every other commit status and check run of the head commit
+  passed, and at least one has reported. Tofugraph's own statuses are left
+  out, so a repository without any other CI cannot meet this requirement.
 
 Comments on pull requests from forks are ignored.
 

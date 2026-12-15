@@ -52,7 +52,8 @@ You need Node.js 22.19 or later, git and a Cloudflare account.
    ```
 
    `deploy` uploads the Worker, creates its Durable Objects, turns on its
-   `workers.dev` URL, and prints a root key once. Run it again to upgrade; the
+   `workers.dev` URL and Workers Logs (`--no-logs` leaves logs off), and
+   prints a root key once. Run it again to upgrade; the
    root key and encryption key are kept. Set `CLOUDFLARE_ACCOUNT_ID` if the
    token can see more than one account.
 
@@ -136,7 +137,9 @@ tofugraph states diff --state acme/network --from 41 --to 42
 ```
 
 Sensitive values recorded in the state are shown as `(sensitive)` unless an
-applier passes `--show-sensitive`. Every command has `--json`. The HTTP API
+applier passes `--show-sensitive`. This keeps them off screens and logs; it
+does not keep them from a key that can read the state, since the state file
+itself holds them. Every command has `--json`. The HTTP API
 behind these commands is described in [docs/api.md](docs/api.md).
 
 ## Retention

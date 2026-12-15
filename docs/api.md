@@ -31,10 +31,16 @@ Roles build on each other:
 
 | Role | Can |
 | --- | --- |
-| `viewer` | read states, revisions, outputs (masked), resources and transactions |
+| `viewer` | read states, revisions, outputs, resources and transactions |
 | `planner` | also lock states, open transactions and reserve plans |
 | `applier` | also write states, commit transactions, and see sensitive values |
 | `admin` | also delete states, set retention, manage the tenant's keys and read its audit log |
+
+Outputs and resource queries mask sensitive values unless an applier asks
+for them, so they are not shown by accident. Masking is not access control:
+any key that can read a state can download the state file and its old
+revisions, which hold the sensitive values in plain text. Give a key read
+access only to states whose secrets its holder may see.
 
 Keys are stored as SHA-256 hashes. A deleted key may keep working for up to
 a minute, because lookups are cached.
@@ -60,7 +66,7 @@ It cannot create agent keys.
 | `GET /tenants/{t}/states[?deleted=true]` | viewer | the tenant's states and workspaces |
 | `GET /tenants/{t}/audit[?limit=&before=]` | admin | audit log, newest first; see below |
 | `GET /tenants/{t}/resources` | viewer | search every state; see below |
-| `GET /tenants/{t}/resources/summary[?state=GLOB]` | viewer | instance counts by type, module, provider and state |
+| `GET /tenants/{t}/resources/summary[?state=GLOB]` | viewer | instance counts by type, module, provider and state, from the tenant's catalog; states that could not be counted are listed under `incomplete` |
 | `GET /states/{t}/{s}/{w}` | viewer | metadata of one state |
 | `GET /states/{t}/{s}/{w}/revisions[?limit=&before=]` | viewer | revisions, newest first |
 | `GET /states/{t}/{s}/{w}/revisions/{n}` | viewer | the state file of revision n |

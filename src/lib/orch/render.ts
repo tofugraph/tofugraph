@@ -5,6 +5,10 @@ import type { ApplyMode } from "./config";
 export const COMMENT_MARKER = "<!-- tofugraph -->";
 /** GitHub's limit is 65,536 characters; leave room for the table and notes. */
 const COMMENT_BUDGET = 60_000;
+/** GitHub refuses comments longer than this. */
+const COMMENT_MAX = 65_536;
+/** An output that would get fewer characters than this is left out instead. */
+const MIN_DETAIL = 500;
 
 export type RunStatus = "waiting" | "dispatched" | "running" | "succeeded" | "failed" | "cancelled";
 
@@ -186,15 +190,28 @@ export function renderComment(c: CommentInput): string {
       if (text) details.push({ title: `${p.name}: ${r.command} ${r.status === "failed" ? "failed" : "output"}`, body: text });
     }
   }
-  const per = details.length ? Math.floor(COMMENT_BUDGET / details.length) - 200 : 0;
-  for (const d of details) {
-    lines.push("", `<details><summary>${d.title}</summary>`, "", fence(tail(d.body, Math.max(per, 500))), "", "</details>");
-  }
+  const footer: string[] = [];
   const pending = c.projects.filter((p) => hasChanges(p) && !p.apply);
   if (pending.length && c.apply === "before_merge") {
-    lines.push("", "Comment `tofugraph apply` to apply these plans, or `tofugraph help` for more.");
+    footer.push("", "Comment `tofugraph apply` to apply these plans, or `tofugraph help` for more.");
   }
-  return lines.join("\n");
+  // The outputs share what is left of the comment's budget; those that would get too little are left out.
+  let room = Math.min(COMMENT_BUDGET, COMMENT_MAX - 1000 - lines.join("\n").length - footer.join("\n").length);
+  let left = details.length;
+  for (const d of details) {
+    const wrap = `\n\n<details><summary>${d.title}</summary>\n\n\n\n</details>`.length + 20;
+    const share = Math.floor(room / left) - wrap;
+    if (share < MIN_DETAIL) break;
+    const block = ["", `<details><summary>${d.title}</summary>`, "", fence(tail(d.body, share)), "", "</details>"];
+    lines.push(...block);
+    room -= block.join("\n").length + 1;
+    left--;
+  }
+  if (left) lines.push("", `${left} more ${left === 1 ? "output was" : "outputs were"} left out to fit GitHub's comment limit; see the runs' logs.`);
+  lines.push(...footer);
+  const body = lines.join("\n");
+  // Only a very long table can still be too long.
+  return body.length <= COMMENT_MAX ? body : `${body.slice(0, COMMENT_MAX - 100)}\n\n(cut to fit GitHub's comment limit)`;
 }
 
 export interface CommitStatus {

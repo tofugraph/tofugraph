@@ -66,8 +66,9 @@ program
   .option("--account-id <id>", "Cloudflare account ID (default: CLOUDFLARE_ACCOUNT_ID, or the only account the token can see)")
   .option("--rotate-root-key", "replace the root key; the old one stops working")
   .option("--no-encryption", "on the first deploy, do not create an encryption key for stored state")
-  .action(async (o: { name: string; accountId?: string; rotateRootKey?: boolean; encryption: boolean }) => {
-    const r = await deploy({ name: o.name, accountId: o.accountId, rotateRootKey: !!o.rotateRootKey, encryption: o.encryption, log: err });
+  .option("--no-logs", "turn Workers Logs off (each deploy turns them on otherwise)")
+  .action(async (o: { name: string; accountId?: string; rotateRootKey?: boolean; encryption: boolean; logs: boolean }) => {
+    const r = await deploy({ name: o.name, accountId: o.accountId, rotateRootKey: !!o.rotateRootKey, encryption: o.encryption, logs: o.logs, log: err });
     if (r.migrations.length) err(`Applied Durable Object migrations: ${r.migrations.join(", ")}`);
     out(r.url ? `Deployed: ${r.url}` : "Deployed.");
     if (r.rootKey) {
@@ -101,7 +102,11 @@ program
     if (rest.length && !rest[0]!.startsWith("-")) {
       const planPath = rest[0]!;
       const pf = readPlanFile(planPath);
-      const c = connect(refString(pf.state), true);
+      // The plan's transaction lives on the server it was planned against.
+      const set = (process.env.TOFUGRAPH_URL ?? "").replace(/\/+$/, "");
+      const planned = pf.url.replace(/\/+$/, "");
+      if (set && set !== planned) throw new UsageError(`${planPath} was planned on ${planned}, but TOFUGRAPH_URL is ${set}`);
+      const c = connect(refString(pf.state), true, { ...process.env, TOFUGRAPH_URL: planned });
       await new Runner(c, tfCommand(), err).apply(planPath, pf.tx_id, rest.slice(1));
       return;
     }

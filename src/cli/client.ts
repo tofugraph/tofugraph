@@ -97,6 +97,18 @@ export function parseStateName(s: string, env = process.env): StateRef {
  * Returns the http backend address configured for a working directory:
  * the address recorded by init, or TF_HTTP_ADDRESS.
  */
+/** The backend that init recorded in the working directory's data directory, if any. */
+export function backendConfig(dir: string, env = process.env): { type: string; address: string } {
+  let dataDir = env.TF_DATA_DIR || ".terraform";
+  if (!isAbsolute(dataDir)) dataDir = join(dir, dataDir);
+  try {
+    const cfg = JSON.parse(readFileSync(join(dataDir, "terraform.tfstate"), "utf8")) as { backend?: { type?: string; config?: { address?: string | null } } };
+    return { type: cfg.backend?.type ?? "", address: cfg.backend?.config?.address ?? "" };
+  } catch {
+    return { type: "", address: "" };
+  }
+}
+
 export function backendAddress(dir: string, env = process.env): { address: string; hasPassword: boolean } {
   let address = "";
   let hasPassword = false;

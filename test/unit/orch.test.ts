@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { parseCommand } from "../../src/lib/orch/commands";
 import { ConfigError, DEFAULT_CENTRAL, parseCentral, parseRepoConfig, projectMatches, repoStateGlobs } from "../../src/lib/orch/config";
+import { checksProblem } from "../../src/lib/orch/checks";
 import { renderComment, statuses, tail, type ProjectView } from "../../src/lib/orch/render";
 
 describe("repository config", () => {
@@ -90,8 +91,9 @@ describe("comment commands", () => {
     expect(parseCommand("\n  Tofugraph apply -p a --project b --project=c\nthanks")).toEqual({ command: { name: "apply", projects: ["a", "b", "c"] } });
     expect(parseCommand("tofugraph")).toEqual({ command: { name: "help", projects: [] } });
     expect(parseCommand("looks good, tofugraph apply")).toBeNull();
-    expect(parseCommand("tofugraph destroy")).toEqual({ error: 'unknown command "destroy"' });
-    expect(parseCommand("tofugraph apply -p")).toEqual({ error: "-p needs a project name" });
+    expect(parseCommand("tofugraph destroy")).toEqual({ error: "unknown command `destroy`" });
+    expect(parseCommand("tofugraph apply -p")).toEqual({ error: "`-p` needs a project name" });
+    expect(parseCommand("tofugraph plan @someone`x`")).toEqual({ error: "unexpected argument `@someonex`" });
     expect(parseCommand("tofugraph unlock -p a")).toEqual({ error: "unlock takes no projects" });
   });
 });
@@ -129,5 +131,33 @@ describe("rendering", () => {
     const body = renderComment({ sha: "abc", apply: "before_merge", projects, note: null, configError: null });
     expect(body.length).toBeLessThan(65_536);
     expect(tail("one\ntwo\nthree", 8)).toBe("... (8 characters cut)\nthree");
+  });
+
+  it("stays under GitHub's limit with many outputs, leaving out the ones that do not fit", () => {
+    const projects = Array.from({ length: 200 }, (_, i) => ({ ...view({ output: "y".repeat(5_000) }), name: `project-${i}` }));
+    const body = renderComment({ sha: "abc", apply: "before_merge", projects, note: null, configError: null });
+    expect(body.length).toBeLessThanOrEqual(65_536);
+    expect(body).toMatch(/\d+ more outputs were left out to fit GitHub's comment limit/);
+    expect(body).toContain("| project-199 |");
+    // Every output that is shown is complete markdown.
+    expect(body.split("<details>").length).toBe(body.split("</details>").length);
+    const huge = Array.from({ length: 2_000 }, (_, i) => ({ ...view(null), name: `p${"x".repeat(40)}${i}` }));
+    expect(renderComment({ sha: "abc", apply: "before_merge", projects: huge, note: null, configError: null }).length).toBeLessThanOrEqual(65_536);
+  });
+});
+
+describe("checks requirement", () => {
+  const ok = { name: "ci", status: "completed", conclusion: "success" };
+  it("needs at least one other check, and every one passed", () => {
+    expect(checksProblem([], [])).toMatch(/No checks have reported/);
+    expect(checksProblem([{ context: "tofugraph/plan", state: "success" }], [{ name: "tofugraph plan", status: "completed", conclusion: "success" }])).toMatch(/No checks/);
+    expect(checksProblem([], [ok])).toBeNull();
+    expect(checksProblem([{ context: "lint", state: "success" }], [])).toBeNull();
+    expect(checksProblem([{ context: "lint", state: "pending" }], [ok, { name: "test", status: "in_progress", conclusion: null }])).toBe("These checks have not passed: lint, test.");
+    expect(checksProblem([], [{ name: "e2e", status: "completed", conclusion: "failure" }])).toBe("These checks have not passed: e2e.");
+  });
+
+  it("does not pass when there are more checks than it reads", () => {
+    expect(checksProblem([], Array.from({ length: 1000 }, () => ok))).toMatch(/more than 1000/);
   });
 });
