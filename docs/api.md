@@ -91,13 +91,14 @@ It cannot create agent keys.
 | `POST /states/{t}/{s}/{w}/transactions/{id}/commit` | applier | commit; committing a committed transaction again returns it unchanged |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/abort` `{reason, discard_state}` | owner or applier | abort; see below |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/freeze` `{plan_sha256, intent_sha256}` | admin | freeze the plan and intent; the orchestrator calls this when a plan run reports |
+| `POST /states/{t}/{s}/{w}/transactions/{id}/fence` `{principal}` | admin | say whether run `principal` (`run:ID`) started the apply, and if no apply started, stop that run from starting one; the orchestrator calls this when an apply run stops reporting |
 | `GET, PUT /tenants/{t}/orchestration` | viewer, admin | the tenant's pull request settings. If the saved settings can no longer be read, GET answers 409 with `error` and the `stored` text, and pull request runs stop until an admin sets them again |
 | `GET /tenants/{t}/github` | admin | the GitHub App and the tenant's installations |
 | `POST /tenants/{t}/github/install` `{account}` | admin | a link that installs the App on a GitHub account for the tenant |
 | `GET /tenants/{t}/github/workflow` | admin | the workflow file for repositories |
 | `GET /tenants/{t}/runs[?repo=&pr=&limit=]`, `GET /tenants/{t}/runs/{id}` | viewer | pull request runs, newest first, with the `state` and `workspace` each runs on |
 | `GET, HEAD /runner.js` | none | the runner that pull request jobs run with `node`, as JavaScript with its dependencies bundled; the `x-tofugraph-sha256` header gives its SHA-256 and `x-tofugraph-version` the server version |
-| `POST /tenants/{t}/runs/{id}/claim` | GitHub OIDC token or agent key | claim a run; returns a run token, and for an agent a read-only GitHub token and tarball URL for the run's commit |
+| `POST /tenants/{t}/runs/{id}/claim` `{protocol, log_url}` | GitHub OIDC token or agent key | claim a run; returns a run token, how often to send heartbeats (`heartbeat_seconds`), and for an agent a read-only GitHub token and tarball URL for the run's commit; a runner whose `protocol` is older than the server's gets 426 |
 | `GET /agent/runs` | agent key | the runs waiting for this agent |
 | `GET /agent/connect` | agent key | a WebSocket on which the server sends `{"type": "runs", "runs": [...]}` as runs are queued; send `ping` to keep it open |
 | `GET /tenants/{t}/agents` | viewer | the tenant's agents: open connections, runs in progress, last seen |
@@ -127,17 +128,22 @@ request planned before plans were frozen must be planned again.
 `applying` is called right before `tofu apply`. It refuses with 409 when a
 commit since the transaction's base changed a planned instance, when the
 state was deleted since the transaction began (`"deleted": true`), even if
-it was written again since, or when an apply of the transaction already
+it was written again since, when the state now has another lineage than
+the transaction's base, or when an apply of the transaction already
 started (`"applied"`), so a plan is applied once. Otherwise it marks the
-apply as started and moves the expiry out. An applier or admin that writes
-state to a transaction marks its apply as started too.
+apply as started, records who started it (`apply_started_by`) and moves the
+expiry out. An applier or admin that writes state to a transaction marks
+its apply as started too. A run token writes state only to an apply it
+started itself. A run that `fence` stopped cannot start the apply either
+way.
 
 A transaction that holds state written by an apply, or whose apply
 started, may stand for resources that now exist. `abort` refuses it with
 409 and `"applied": "state"` or `"applied": "apply"`, unless
 `discard_state` is true and the caller is an applier or admin. `commit`
 refuses one whose apply started but wrote no state with 409 and
-`"applied": "apply"`: check what exists, then discard it. Discarded state
+`"applied": "apply"`, even while the state is locked: check what exists,
+then discard it. Discarded state
 stays readable for 30 days; after that the state endpoint answers 410. Such
 a transaction never expires either: once its time is up it is kept open,
 with its reservations, and its `attention` field says why. A finished

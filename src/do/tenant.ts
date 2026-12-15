@@ -141,7 +141,8 @@ export class TenantDO extends DurableObject<Env> {
         this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
       }
     }
-    migrateOrchestration(this.sql);
+    // Applies that were running when the server learned to fence them are listed until they are confirmed.
+    if (migrateOrchestration(this.sql).has("runs.protocol")) this.orch.adoptLegacyRuns();
     this.sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS audit_by_ref ON audit (ref)");
   }
 
@@ -401,15 +402,15 @@ export class TenantDO extends DurableObject<Env> {
     }
   }
 
-  async claimRun(id: string, claims: ActionsClaims, logUrl: string | null): Promise<ClaimedRun | { status: number; error: string }> {
+  async claimRun(id: string, claims: ActionsClaims, logUrl: string | null, protocol: number | null): Promise<ClaimedRun | { status: number; error: string }> {
     // Any GitHub Actions job can ask, for any tenant name.
     if (this.fresh) return { status: 404, error: "no such run" };
-    return this.wrap(() => this.orch.claim(id, claims, logUrl));
+    return this.wrap(() => this.orch.claim(id, claims, logUrl, protocol));
   }
 
-  async claimRunForAgent(id: string, agent: AgentInfo): Promise<ClaimedRun | { status: number; error: string }> {
+  async claimRunForAgent(id: string, agent: AgentInfo, protocol: number | null): Promise<ClaimedRun | { status: number; error: string }> {
     this.ready();
-    return this.wrap(() => this.orch.claimForAgent(id, agent));
+    return this.wrap(() => this.orch.claimForAgent(id, agent, protocol));
   }
 
   async queuedForAgent(agent: AgentInfo) {

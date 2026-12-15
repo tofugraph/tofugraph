@@ -273,7 +273,7 @@ describe.skipIf(!BIN)("pull requests", () => {
     const claim = (q: string) =>
       fetch(`${gh.url}/oidc-token?audience=${encodeURIComponent(url)}&${q}`)
         .then((r) => r.json() as Promise<{ value: string }>)
-        .then((t) => fetch(`${url}/api/v1/tenants/${tenant}/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${t.value}` }, body: "{}" }));
+        .then((t) => fetch(`${url}/api/v1/tenants/${tenant}/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${t.value}` }, body: JSON.stringify({ protocol: 2 }) }));
     expect((await claim("repo=evil/repo&repo_id=666")).status).toBe(403);
     expect((await claim("workflow=other.yml")).status).toBe(403);
     // So is the right workflow file started on another branch, such as one a pusher made with their own copy.
@@ -437,7 +437,7 @@ describe.skipIf(!BIN)("pull requests", () => {
     const [, id] = queued.run.split("/");
     expect((await api("POST", `/api/v1/tenants/acme/runs/${id}/claim`, otherKey)).status).toBe(403);
     const oidc = await fetch(`${gh.url}/oidc-token?audience=${encodeURIComponent(url)}`).then((r) => r.json() as Promise<{ value: string }>);
-    const viaWorkflow = await fetch(`${url}/api/v1/tenants/acme/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${oidc.value}` }, body: "{}" });
+    const viaWorkflow = await fetch(`${url}/api/v1/tenants/acme/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${oidc.value}` }, body: JSON.stringify({ protocol: 2 }) });
     expect(viaWorkflow.status).toBe(409);
     expect(((await viaWorkflow.json()) as { error: string }).error).toContain("self-hosted agent");
     // A failed workflow run whose title names the run does not fail it.

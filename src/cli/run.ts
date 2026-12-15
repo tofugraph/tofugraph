@@ -233,14 +233,14 @@ export class Runner {
     if (applyErr && isNewFile(ERRORED_STATE, started)) await this.keepUnsaved(txId, (applyErr as Error).message);
     // Commit even when apply failed part way: the state it wrote describes what now exists.
     let tx: Tx;
-    const kept = `The applied state is kept in the transaction until it is committed or discarded: tofugraph tx commit ${txId}, or tofugraph tx abort ${txId} --discard-state. Download it with: tofugraph tx state ${txId}`;
     try {
       tx = await this.commit(txId);
     } catch (e) {
       // An apply that wrote no state left nothing to commit; the server's message says what to check.
       if (e instanceof ApiError && e.status === 409 && e.applied === "apply") throw new Error(`could not commit transaction ${txId}:\n${e.message}`);
-      if (e instanceof ApiError && e.status === 409) throw new Error(`could not commit transaction ${txId}:\n${e.message}\n${kept}`);
-      throw new Error(`committing transaction ${txId}: ${(e as Error).message}\n${kept}`);
+      const what = await this.recovery(txId);
+      if (e instanceof ApiError && e.status === 409) throw new Error(`could not commit transaction ${txId}:\n${e.message}\n${what}`);
+      throw new Error(`committing transaction ${txId}: ${(e as Error).message}\n${what}`);
     }
     for (const l of tx.log) if (l.level === "warn") this.log(`tofugraph: warning: ${l.message}`);
     if (tx.revision) this.log(`tofugraph: committed transaction ${txId} as revision ${tx.revision} (${tx.changes.length} instances changed).`);
@@ -252,6 +252,19 @@ export class Runner {
     }
     if (applyErr) throw new Error(`apply failed: ${(applyErr as Error).message}`);
     return tx;
+  }
+
+  /** What a transaction whose commit failed holds, as the server says, and how to finish it. */
+  private async recovery(txId: string): Promise<string> {
+    const finish = `tofugraph tx commit ${txId}, or tofugraph tx abort ${txId} --discard-state`;
+    try {
+      const t = await this.client.json<Tx & { applied?: string | null }>("GET", this.txPath(txId));
+      if (t.status !== "open") return `Transaction ${txId} is ${t.status}.`;
+      if (t.applied === "state") return `The applied state is kept in the transaction until it is committed or discarded: ${finish}. Download it with: tofugraph tx state ${txId}`;
+      return `The apply wrote no state to transaction ${txId}, so resources it changed may not be recorded: check what exists, then ${finish}.`;
+    } catch {
+      return `Whatever state the apply wrote is kept in transaction ${txId} until it is committed or discarded: ${finish}. tofugraph tx show ${txId} tells whether it holds state.`;
+    }
   }
 
   /**

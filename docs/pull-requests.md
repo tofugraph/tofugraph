@@ -68,7 +68,9 @@ Both run the same code, and a run is claimed by exactly one of them.
 
    After upgrading the server, print the workflow again, copy your login
    steps into it, and commit it. Until then, jobs stop at the download
-   because the server's runner no longer matches. A workflow printed by an
+   because the server's runner no longer matches; the server also refuses
+   runners older than itself. Upgrade self-hosted agents with the server
+   too. A workflow printed by an
    earlier version that runs `npx tofugraph@...` must be replaced: no
    package of that name is published by this project, so whoever
    registers it would run code in your jobs.
@@ -203,11 +205,26 @@ second time. The comment lists it under **Needs attention**, and the
 `tofugraph/apply` status fails, until someone looks at the job and runs
 `tofugraph tx commit ID`, or, if the apply changed nothing,
 `tofugraph tx abort ID --discard-state` with an applier key. The comment
-and the status are updated as soon as that happens. An apply that reported
-success but whose transaction is still open is listed the same way.
+and the status are updated as soon as that happens. An apply counts as
+successful only when its transaction was committed as a new revision: one
+whose runner reported success but whose transaction is still open, was
+discarded or cannot be read fails, and is listed the same way while its
+transaction is open.
+
+An apply that stops reporting before it told the server that its apply
+started cannot start it any more: the server settles that with the state
+object at once, so nothing is listed, its token stops working, and
+`tofugraph apply` can try again. Applies that were running when the server
+was upgraded to this check are listed until the state object says how
+they ended.
+
+A plan that reports no changes must reserve none; its transaction is then
+closed. A plan whose transaction reserves changes fails instead.
 
 When an update to the comment or the statuses fails, it is tried again
-with growing pauses, up to 10 times.
+with growing pauses, up to 10 times. The statuses are sent even when the
+comment cannot be. While the server cannot read a listed transaction, it
+asks again every few minutes, up to an hour apart, until it can.
 
 When a plan run reports, its plan is frozen: the plan file and the
 reserved changes can no longer be replaced, and the apply run checks that
@@ -227,10 +244,12 @@ request's repository, and that it comes from the configured workflow file.
 A run can be claimed once. The claim returns a run token (`tgr_...`) that
 reaches only the run's own transaction on the project's state and
 workspace, with planner rights for a plan and applier rights for an apply,
-and stops working when the run ends. An apply that stopped sending
-heartbeats may still be running, so its token keeps working for its own
-transaction for 24 hours after the run failed, or until GitHub reports that
-the job's workflow run completed.
+and stops working when the run ends. The runner sends a heartbeat four
+times per heartbeat timeout, at most every two minutes, as the claim says.
+An apply that stopped sending heartbeats after it started its apply may
+still be running, so its token keeps working for its own transaction for
+24 hours after the run failed, or until GitHub reports that the job's
+workflow run completed, successfully or not.
 
 ## Self-hosted agents
 

@@ -19,17 +19,71 @@ interface Claimed {
   /** The GitHub Actions run id the job's OIDC token carries. */
   ghRun: string;
   run: { tx_id: string; plan_sha256?: string | null };
+  heartbeat_seconds: number;
 }
 
-/** Claims a dispatched run as its job would. */
-async function claim(d: Dispatch): Promise<Claimed> {
+/** Claims a dispatched run as its job would, with a runner that speaks the given protocol. */
+async function claimAs(d: Dispatch, body: unknown): Promise<{ id: string; ghRun: string; res: Response }> {
   const oidc = (await (await fetch(`${h.gh.url}/oidc-token?audience=${encodeURIComponent(h.url)}`)).json()) as { value: string };
   const ghRun = (JSON.parse(Buffer.from(oidc.value.split(".")[1]!, "base64url").toString()) as { run_id: string }).run_id;
   const id = d.inputs.run!.split("/")[1]!;
-  const r = await fetch(`${h.url}/api/v1/tenants/acme/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${oidc.value}` }, body: "{}" });
-  expect(r.status).toBe(201);
-  return { id, ghRun, ...((await r.json()) as { token: string; run: Claimed["run"] }) };
+  const res = await fetch(`${h.url}/api/v1/tenants/acme/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${oidc.value}` }, body: JSON.stringify(body) });
+  return { id, ghRun, res };
 }
+
+async function claim(d: Dispatch): Promise<Claimed> {
+  const { id, ghRun, res } = await claimAs(d, { protocol: 2 });
+  expect(res.status).toBe(201);
+  return { id, ghRun, ...((await res.json()) as Omit<Claimed, "id" | "ghRun">) };
+}
+
+/** Says, as GitHub would, that a run's workflow run completed. */
+const completed = (c: Pick<Claimed, "id" | "ghRun">, conclusion: string) =>
+  h.gh.webhook(h.url, "workflow_run", {
+    action: "completed",
+    workflow_run: {
+      id: Number(c.ghRun),
+      event: "workflow_dispatch",
+      head_branch: "main",
+      head_repository: { full_name: "acme/infra" },
+      path: ".github/workflows/tofugraph.yml",
+      display_title: `tofugraph acme/${c.id}`,
+      conclusion,
+      html_url: `${h.gh.url}/runs/${c.ghRun}`,
+    },
+  });
+
+/** Plans pull request n at commit sha as its plan job would, and returns the plan's transaction. */
+async function planned(n: number, sha: string, a: string): Promise<{ tx: string; planSha: string }> {
+  h.commit(sha, a, "b1");
+  h.gh.pulls.set(n, { number: n, sha, ref: `pr${n}`, files: ["infra/app/main.tf"], mergeable: true, reviews: [{ user: "alice", state: "APPROVED" }] });
+  const seen = h.gh.dispatches.length;
+  await h.gh.webhook(h.url, "pull_request", h.gh.pullEvent("opened", n));
+  const plan = await claim(await until("the plan's dispatch", async () => h.gh.dispatches[seen]));
+  const tx = plan.run.tx_id;
+  const reserved = await h.api<{ intent: string[] }>("PUT", T(tx, "/intent"), plan.token, { addresses: ["terraform_data.a"] });
+  expect(reserved.status).toBe(200);
+  const saved = await fetch(h.url + T(tx, "/plan"), { method: "PUT", headers: { authorization: `Bearer ${plan.token}` }, body: `PLAN ${n}` });
+  const planSha = ((await saved.json()) as { plan_sha256: string }).plan_sha256;
+  const reported = await h.api<{ status: string }>("POST", `/api/v1/tenants/acme/runs/${plan.id}/report`, plan.token, {
+    ok: true,
+    summary: { add: 0, change: 1, destroy: 0, instances: 1 },
+    plan_sha256: planSha,
+    intent_sha256: sha256(JSON.stringify(reserved.body.intent)),
+  });
+  expect(reported.body.status).toBe("succeeded");
+  return { tx, planSha };
+}
+
+/** Comments tofugraph apply on pull request n and claims the apply as its job would. */
+async function applyJob(n: number): Promise<Claimed> {
+  const seen = h.gh.dispatches.length;
+  await h.gh.webhook(h.url, "issue_comment", h.gh.commentEvent(n, "alice", "tofugraph apply"));
+  return claim(await until("the apply's dispatch", async () => h.gh.dispatches[seen]));
+}
+
+const beat = (c: Claimed) => h.api("POST", `/api/v1/tenants/acme/runs/${c.id}/heartbeat`, c.token, {});
+const runOf = async (n: number, id: string) => (await h.runsOf(n)).find((r) => r.id === id)!;
 
 /** The backend with a run token, as OpenTofu would call it. */
 const backend = (method: string, password: string, body?: unknown) =>
@@ -90,6 +144,8 @@ describe("an apply that stops sending heartbeats", () => {
     await h.gh.webhook(h.url, "issue_comment", h.gh.commentEvent(1, "alice", "tofugraph apply"));
     const apply = await claim(await until("the apply's dispatch", async () => h.gh.dispatches[seen]));
     expect(apply.run).toMatchObject({ tx_id: tx, plan_sha256: planSha });
+    // The server says how often to send heartbeats: four times per timeout.
+    expect(apply.heartbeat_seconds).toBe(1);
 
     // An apply's token reaches its own transaction, never the live state.
     expect((await backend("GET", apply.token)).status).toBe(403);
@@ -102,6 +158,11 @@ describe("an apply that stops sending heartbeats", () => {
     expect((await fetch(h.url + T(theirs, "/abort"), { method: "POST", headers: forged, body: "{}" })).status).toBe(403);
     expect((await fetch(`${h.url}/acme/app`, { method: "POST", headers: forged, body: JSON.stringify(stateFile(2, "evil")) })).status).toBe(403);
     expect((await h.api("POST", T(theirs, "/abort"), h.adminKey, {})).status).toBe(200);
+    // Nor does it reach the same transaction id on another workspace.
+    const other = "/api/v1/states/acme/app/other";
+    expect((await h.api("GET", `${other}/transactions/${tx}`, apply.token)).status).toBe(403);
+    expect((await h.api("POST", `${other}/transactions/${tx}/applying`, apply.token, {})).status).toBe(403);
+    expect((await fetch(`${h.url}/acme/app/other`, { method: "POST", headers: { authorization: `Basic ${btoa(`tofugraph:${apply.token}#${tx}`)}` }, body: JSON.stringify(stateFile(1, "x")) })).status).toBe(403);
     // The apply starts once.
     expect((await h.api("POST", T(tx, "/applying"), apply.token, {})).status).toBe(200);
     const again = await h.api<{ applied: string }>("POST", T(tx, "/applying"), apply.token, {});
@@ -127,19 +188,7 @@ describe("an apply that stops sending heartbeats", () => {
     expect((await h.runsOf(1)).filter((r) => r.command === "apply")).toHaveLength(1);
 
     // Once GitHub says the job ended, the token stops working.
-    await h.gh.webhook(h.url, "workflow_run", {
-      action: "completed",
-      workflow_run: {
-        id: Number(apply.ghRun),
-        event: "workflow_dispatch",
-        head_branch: "main",
-        head_repository: { full_name: "acme/infra" },
-        path: ".github/workflows/tofugraph.yml",
-        display_title: `tofugraph acme/${apply.id}`,
-        conclusion: "failure",
-        html_url: `${h.gh.url}/runs/${apply.ghRun}`,
-      },
-    });
+    await completed(apply, "failure");
     expect((await h.api("GET", T(tx), apply.token)).status).toBe(401);
     expect((await backend("POST", `${apply.token}#${tx}`, stateFile(4, "late"))).status).toBe(401);
     expect((await h.api("POST", `/api/v1/tenants/acme/runs/${apply.id}/report`, apply.token, { ok: true })).status).toBe(401);
@@ -150,6 +199,83 @@ describe("an apply that stops sending heartbeats", () => {
     expect(committed.body.status).toBe("committed");
     await until("the comment to drop the transaction", async () => !h.gh.comment(1).includes("Needs attention"), 10_000);
     expect((await h.state())["terraform_data.a"]).toBe("a2");
+  });
+
+  it("may no longer start its apply once it timed out before starting it", async () => {
+    const { tx } = await planned(2, "r2", "a3");
+    const first = await applyJob(2);
+    // The server settles whether the run started its apply; from then on it cannot start one.
+    const fenced = await h.api<{ status: string; applied: string | null; started_by_run: boolean }>("POST", T(tx, "/fence"), h.adminKey, { principal: `run:${first.id}` });
+    expect(fenced.body).toEqual({ status: "open", applied: null, started_by_run: false });
+    expect((await h.api("POST", T(tx, "/fence"), first.token, { principal: `run:${first.id}` })).status).toBe(403);
+    const late = await h.api<{ error: string }>("POST", T(tx, "/applying"), first.token, {});
+    expect(late.status).toBe(409);
+    expect(late.body.error).toContain("timed out before it started the apply");
+    expect((await backend("POST", `${first.token}#${tx}`, stateFile(2, "late"))).status).toBe(409);
+
+    // It times out: it never started, so its token stops working, and nothing is listed.
+    const failed = await until("the apply to time out", async () => {
+      const r = await runOf(2, first.id);
+      return r.status === "failed" && r;
+    });
+    expect(failed.error).toContain("The apply never started, so the plan in transaction");
+    expect((await h.api("GET", T(tx), first.token)).status).toBe(401);
+    await until("the comment to show the failed apply", async () => h.gh.comment(2).includes("**failed**"));
+    expect(h.gh.comment(2)).not.toContain("Needs attention");
+
+    // The plan can be applied again. A job that ends, even successfully, without reporting fails its run, and its token stops working.
+    const second = await applyJob(2);
+    await completed(second, "success");
+    const ended = await runOf(2, second.id);
+    expect(ended).toMatchObject({ status: "failed" });
+    expect(ended.error).toContain("the workflow run ended (success) before the run reported back");
+    expect((await h.api("GET", T(tx), second.token)).status).toBe(401);
+
+    // An apply whose transaction was discarded did not succeed, whatever its runner says.
+    const third = await applyJob(2);
+    expect((await h.api("POST", T(tx, "/applying"), third.token, {})).status).toBe(200);
+    expect((await backend("POST", `${third.token}#${tx}`, stateFile(2, "a3"))).status).toBe(200);
+    await beat(third);
+    expect((await h.api("POST", T(tx, "/abort"), h.adminKey, { discard_state: true })).status).toBe(200);
+    const said = await h.api<{ status: string }>("POST", `/api/v1/tenants/acme/runs/${third.id}/report`, third.token, { ok: true });
+    expect(said.body.status).toBe("failed");
+    expect((await runOf(2, third.id)).error).toContain(`the run reported success, but transaction ${tx} was discarded`);
+    await until("a failed apply status", async () => h.gh.latestStatuses("r2").some((s) => s.context === "tofugraph/apply" && s.state === "failure"));
+  });
+
+  it("refuses runners older than the server, failing the run with what to do", async () => {
+    h.commit("r3", "a4", "b1");
+    h.gh.pulls.set(3, { number: 3, sha: "r3", ref: "pr3", files: ["infra/app/main.tf"], mergeable: true, reviews: [] });
+    const seen = h.gh.dispatches.length;
+    await h.gh.webhook(h.url, "pull_request", h.gh.pullEvent("opened", 3));
+    const old = await claimAs(await until("the plan's dispatch", async () => h.gh.dispatches[seen]), {});
+    expect(old.res.status).toBe(426);
+    const r = await runOf(3, old.id);
+    expect(r.status).toBe("failed");
+    expect(r.error).toContain("update .github/workflows/tofugraph.yml with tofugraph github workflow");
+  });
+
+  it("does not take a plan with no changes when its transaction reserves changes", async () => {
+    h.commit("r4", "a5", "b1");
+    h.gh.pulls.set(4, { number: 4, sha: "r4", ref: "pr4", files: ["infra/app/main.tf"], mergeable: true, reviews: [] });
+    let seen = h.gh.dispatches.length;
+    await h.gh.webhook(h.url, "pull_request", h.gh.pullEvent("opened", 4));
+    const plan = await claim(await until("the plan's dispatch", async () => h.gh.dispatches[seen]));
+    // b, which no other test here reserves.
+    expect((await h.api("PUT", T(plan.run.tx_id, "/intent"), plan.token, { addresses: ["terraform_data.b"] })).status).toBe(200);
+    const said = await h.api<{ status: string }>("POST", `/api/v1/tenants/acme/runs/${plan.id}/report`, plan.token, { ok: true, summary: { add: 0, change: 0, destroy: 0, instances: 0 } });
+    expect(said.body.status).toBe("failed");
+    expect((await runOf(4, plan.id)).error).toContain(`reserves 1 changes`);
+    // Its transaction is aborted with the failed plan.
+    expect((await h.api<{ status: string }>("GET", T(plan.run.tx_id), h.adminKey)).body.status).toBe("aborted");
+
+    // A plan that really has no changes closes its transaction.
+    seen = h.gh.dispatches.length;
+    await h.gh.webhook(h.url, "issue_comment", h.gh.commentEvent(4, "alice", "tofugraph plan"));
+    const empty = await claim(await until("the second plan's dispatch", async () => h.gh.dispatches[seen]));
+    const none = await h.api<{ status: string }>("POST", `/api/v1/tenants/acme/runs/${empty.id}/report`, empty.token, { ok: true, summary: null });
+    expect(none.body.status).toBe("succeeded");
+    expect((await h.api<{ status: string }>("GET", T(empty.run.tx_id), h.adminKey)).body.status).toBe("aborted");
   });
 });
 

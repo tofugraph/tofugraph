@@ -87,8 +87,14 @@ export function tail(text: string, max: number): string {
   return `... (${text.length - t.length} characters cut)\n${t}`;
 }
 
+/** Breaks up runs of three backticks, which would end a code block, with a zero-width space. */
+function escapeFence(text: string): string {
+  return text.replace(/```/g, "`\u200b``");
+}
+
+/** A code block. The text is escaped before it is cut to size, so escaping does not make it longer; cutting can only join a new run at the start. */
 function fence(text: string): string {
-  return "```\n" + text.replace(/```/g, "`​``").replace(/\s+$/, "") + "\n```";
+  return "```\n" + escapeFence(text).replace(/\s+$/, "") + "\n```";
 }
 
 function summaryText(s: PlanSummary | null): string {
@@ -240,7 +246,7 @@ export function renderComment(c: CommentInput): string {
     const wrap = `\n\n<details><summary>${d.title}</summary>\n\n\n\n</details>`.length + 20;
     const share = Math.floor(room / left) - wrap;
     if (share < MIN_DETAIL) break;
-    const block = ["", `<details><summary>${d.title}</summary>`, "", fence(tail(d.body, share)), "", "</details>"];
+    const block = ["", `<details><summary>${d.title}</summary>`, "", fence(tail(escapeFence(d.body), share)), "", "</details>"];
     lines.push(...block);
     room -= block.join("\n").length + 1;
     left--;

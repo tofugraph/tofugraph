@@ -176,6 +176,18 @@ describe("rendering", () => {
     expect(cut).toContain("(cut to fit GitHub's comment limit)");
     expect(cut).toMatch(/2000 more outputs were left out to fit GitHub's comment limit; see the runs' logs\.\n\nComment `tofugraph apply` to apply these plans, or `tofugraph help` for more\.$/);
   });
+
+  it("budgets outputs after escaping their code fences", () => {
+    // Escaping makes every run of three backticks one character longer; outputs made of them must still fit whole.
+    const projects = Array.from({ length: 3 }, (_, i) => ({ ...view({ output: "```".repeat(40_000) }), name: `p${i}` }));
+    const body = renderComment({ sha: "abc", apply: "before_merge", projects, note: null, configError: null });
+    expect(body.length).toBeLessThanOrEqual(65_536);
+    expect(body).not.toContain("(cut to fit GitHub's comment limit)");
+    expect(body.split("<details>").length).toBe(4);
+    expect(body.split("</details>").length).toBe(4);
+    // No run of three backticks is left inside an output.
+    for (const block of body.split("<details>").slice(1)) expect(block.slice(block.indexOf("```\n") + 4, block.lastIndexOf("\n```"))).not.toContain("```");
+  });
 });
 
 describe("checks requirement", () => {
