@@ -50,11 +50,8 @@ Conflicts name the other transaction's label, so `tofugraph plan` reports
 
 ## How a commit is merged
 
-If nothing was committed since the base, the transaction's state becomes the
-next revision as written.
-
-Otherwise the server compares the transaction's state with its base and
-merges each changed instance into the latest revision:
+The server compares the transaction's state with its base and merges each
+changed instance into the latest revision:
 
 - An instance in the intent that another commit also changed since the base
   is a conflict. The commit is refused with 409 and a list of the
@@ -62,13 +59,25 @@ merges each changed instance into the latest revision:
   be downloaded with `tofugraph tx state ID`.
 - Other instances in the intent take the transaction's version.
 - Instances changed outside the intent (refresh drift) take the
-  transaction's version, unless another commit changed them, in which case
-  the committed version is kept and a warning is logged on the transaction.
+  transaction's version, unless another commit changed them or another open
+  transaction reserved them. Then the current version is kept and a warning
+  is logged on the transaction.
+- A transaction without an intent counts every instance it changed as
+  planned, so changing one that another open transaction reserved is a
+  conflict too.
 - Root outputs are merged three ways: outputs the transaction changed take
   its version, all others keep the latest.
 
-The merged state gets a serial one higher than both inputs. Commits are
+If nothing was committed since the base and nothing was kept back, the
+transaction's state becomes the next revision as written. Otherwise the
+merged state gets a serial one higher than both inputs. Commits are
 serialised per state, so each one sees the result of the one before.
+
+A transaction that began on an empty state takes the lineage of whatever
+was committed since, so two runs that create the first resources of a state
+can both commit. A transaction that began before the state was deleted
+cannot apply or commit, even once the state is written again; a
+transaction that begins after the delete starts from an empty state.
 
 ## Interplay with plain runs
 

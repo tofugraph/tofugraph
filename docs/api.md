@@ -108,8 +108,9 @@ checks that the plan file it downloads has the frozen plan's SHA-256.
 
 `applying` is called right before `tofu apply`. It refuses with 409 when a
 commit since the transaction's base changed a planned instance, or the
-state was deleted, so nothing is applied that could not be committed. It
-then marks the apply as started and moves the expiry out.
+state was deleted after the transaction began, so nothing is applied that
+could not be committed. It then marks the apply as started and moves the
+expiry out.
 
 A transaction that holds state written by an apply, or whose apply
 started, may stand for resources that now exist. `abort` refuses it with
