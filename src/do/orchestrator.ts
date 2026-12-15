@@ -828,8 +828,8 @@ export class Orchestrator {
     return this.env.STATE.getByName(`${ref.tenant}/${ref.state}/${ref.workspace}`).fetch(
       new Request(`https://state/api/${path}`, {
         method,
-        // The orchestrator acts for the tenant itself.
-        headers: { "x-tg-ref": JSON.stringify(ref), "x-tg-actor": "tofugraph", "x-tg-role": "admin", "content-type": "application/json" },
+        // Opening and aborting transactions needs no more than a planner.
+        headers: { "x-tg-ref": JSON.stringify(ref), "x-tg-actor": "tofugraph", "x-tg-role": "planner", "content-type": "application/json" },
         body: body === undefined ? null : JSON.stringify(body),
       }),
     );

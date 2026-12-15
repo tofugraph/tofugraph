@@ -5,7 +5,7 @@ import { sha256Hex, timingSafeEqual } from "./lib/crypto";
 import { error, HttpError, intParam, json } from "./lib/http";
 import { DEFAULT_WORKSPACE, globMatch, validRef, validTenant, type StateRef } from "./lib/names";
 import { allows, type Permission, type Principal } from "./lib/roles";
-import { backendPermission, pathSegment, pathSegments, stateRoute, type BackendOp } from "./lib/access";
+import { backendPermission, pathSegment, pathSegments, stateRoute, validTxId, type BackendOp } from "./lib/access";
 import type { SearchItem } from "./lib/search";
 import { handleGitHub } from "./github";
 import { githubUrls, TokenError, verifyActionsToken } from "./lib/github";
@@ -30,7 +30,8 @@ interface Credentials {
  * Reads the API key from the basic-auth password (what the HTTP backend
  * sends) or an "Authorization: Bearer" header. A secret of the form
  * KEY#TXID also names a transaction: reads and writes then go to that
- * transaction instead of the live state.
+ * transaction instead of the live state. A '#' followed by anything but a
+ * transaction id, an empty one included, is refused rather than ignored.
  */
 function credentials(req: Request): Credentials | null {
   const h = req.headers.get("authorization") ?? "";
@@ -47,7 +48,10 @@ function credentials(req: Request): Credentials | null {
   }
   if (!secret) return null;
   const i = secret.indexOf("#");
-  return i >= 0 ? { secret: secret.slice(0, i), txId: secret.slice(i + 1) || null } : { secret, txId: null };
+  if (i < 0) return { secret, txId: null };
+  const txId = secret.slice(i + 1);
+  if (!validTxId(txId)) throw new HttpError(400, "the transaction id after '#' in the password must be 1 to 64 letters, digits, '-' and '_'");
+  return { secret: secret.slice(0, i), txId };
 }
 
 /** The tenant named in a tgk_ or tgr_ secret, which is <prefix>_<tenant>_<43 characters>. */
@@ -243,7 +247,7 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
   const root = env.ROOT.getByName("root");
   const actor = actorOf(p);
 
-  if (parts[0] === "whoami" && m === "GET") return json({ id: p.id, name: p.name, tenant: p.tenant, role: p.role, states: p.states ?? null });
+  if (parts[0] === "whoami" && parts.length === 1 && m === "GET") return json({ id: p.id, name: p.name, tenant: p.tenant, role: p.role, states: p.states ?? null });
 
   // Tenants and admin keys.
   if (parts[0] === "tenants" && parts.length === 1) {
@@ -360,7 +364,7 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
         return "error" in r ? error(r.status as number, r.error) : json(r);
       }
     }
-    if (what === "retention") {
+    if (what === "retention" && parts.length === 3) {
       if (m === "GET") {
         need(p, "read", tenant);
         return json({ policy: await t.retention() });
@@ -377,7 +381,7 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
       const states = (await t.listStates(q.get("deleted") === "true")).filter((s) => canReach(p, tenant, s.state));
       return json({ states });
     }
-    if (what === "audit" && m === "GET") {
+    if (what === "audit" && parts.length === 3 && m === "GET") {
       need(p, "admin", tenant);
       return json(await t.listAudit(Math.min(intParam(q.get("limit"), "limit", 100)!, 1000), intParam(q.get("before"), "before")));
     }
@@ -386,7 +390,7 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
       if (q.get("show_sensitive") === "true") need(p, "apply", tenant);
       return json(await tenantSearch(env, p, tenant, q));
     }
-    if (what === "resources" && parts[3] === "summary" && m === "GET") {
+    if (what === "resources" && parts[3] === "summary" && parts.length === 4 && m === "GET") {
       need(p, "read", tenant);
       return json(await tenantSummary(env, p, tenant, q));
     }

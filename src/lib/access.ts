@@ -29,6 +29,13 @@ export function pathSegments(path: string): string[] {
   return raw.map(pathSegment);
 }
 
+/** A transaction id, as sent after the # of a KEY#TXID password. */
+const TX_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+export function validTxId(s: string): boolean {
+  return TX_ID.test(s);
+}
+
 /** HTTP backend operations of a state object. */
 export type BackendOp = "get" | "put" | "delete" | "lock" | "unlock" | "getlock";
 

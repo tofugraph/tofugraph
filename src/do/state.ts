@@ -28,7 +28,7 @@ import { gunzip, gzip, md5Base64, randomId, Sealer, sha256Hex } from "../lib/cry
 import { error, HttpError, intParam, json } from "../lib/http";
 import { refString, type StateRef } from "../lib/names";
 import { allows, isRole, type Role } from "../lib/roles";
-import { backendMethods, backendPermission, stateRoute, type BackendOp, type StateOp } from "../lib/access";
+import { backendMethods, backendPermission, stateRoute, validTxId, type BackendOp, type StateOp } from "../lib/access";
 import { effectivePolicy, revisionsToDelete, validatePolicy, type RetentionPolicy } from "../lib/retention";
 import { compileFilter, maskSensitive, type SearchItem } from "../lib/search";
 
@@ -203,7 +203,9 @@ export class StateDO extends DurableObject<Env> {
 
   private async backend(req: Request, url: URL, ref: StateRef, actor: string, role: Role, op: string): Promise<Response> {
     const txId = req.headers.get("x-tg-tx");
-    const perm = backendPermission(op, !!txId);
+    // A present but invalid transaction id is refused, so it cannot fall back to the live state.
+    if (txId !== null && !validTxId(txId)) return error(400, "invalid transaction id");
+    const perm = backendPermission(op, txId !== null);
     if (!perm) return error(txId ? 405 : 404, txId ? "method not allowed in a transaction" : "not found");
     if (!backendMethods(op as BackendOp).includes(req.method)) return error(405, "method not allowed");
     if (!allows(role, perm)) return error(403, `role ${role} does not allow this`);
