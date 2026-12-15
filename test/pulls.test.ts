@@ -83,8 +83,9 @@ describe.skipIf(!BIN)("pull requests", () => {
     commit("sha3", "a3", "b1");
     gh.pulls.set(1, { number: 1, sha: "sha1", ref: "one", files: ["infra/app/main.tf"], mergeable: true, reviews: [{ user: "carol", state: "APPROVED" }] });
     // None of these approvals count: a reader's, a writer's on an earlier commit, and one from an account
-    // GitHub does not list as a collaborator, whose permission is not even looked up.
-    gh.permissions.set("dave", "write");
+    // that is not a collaborator, whose permission is not even looked up.
+    // erin can write, but GitHub calls her a contributor, as it does organization members whose membership is private.
+    gh.permissions.set("erin", "write");
     gh.pulls.set(2, {
       number: 2,
       sha: "sha2",
@@ -134,10 +135,15 @@ describe.skipIf(!BIN)("pull requests", () => {
     await until("refusal on #1", async () => gh.comment(1).includes("@bob: `tofugraph apply` refused: it needs write access"));
     await gh.webhook(url, "issue_comment", gh.commentEvent(2, "alice", "tofugraph apply"));
     await until("refusal on #2", async () => gh.comment(2).includes("The pull request is not approved by anyone with write access."));
-    expect(gh.requests).not.toContain("GET /repos/acme/infra/collaborators/dave/permission");
+    expect(gh.requests.filter((r) => r.includes("/permission")).some((r) => r.includes("/dave/"))).toBe(false);
+
+    // A change request from a writer blocks a writer's approval, whatever GitHub calls the reviewer.
+    gh.pulls.get(2)!.reviews.push({ user: "erin", state: "CHANGES_REQUESTED", association: "CONTRIBUTOR" }, { user: "carol", state: "APPROVED" });
+    await gh.webhook(url, "issue_comment", gh.commentEvent(2, "alice", "tofugraph apply"));
+    await until("change request on #2", async () => gh.comment(2).includes("A reviewer requested changes."));
 
     // Both applies merge into the same state, one after the other, with no lock held.
-    gh.pulls.get(2)!.reviews.push({ user: "carol", state: "APPROVED" });
+    gh.pulls.get(2)!.reviews.push({ user: "erin", state: "APPROVED", association: "CONTRIBUTOR" });
     await gh.webhook(url, "issue_comment", gh.commentEvent(1, "alice", "tofugraph apply"));
     await gh.webhook(url, "issue_comment", gh.commentEvent(2, "alice", "tofugraph apply"));
     const [a1] = await finished(1, "apply");
@@ -211,13 +217,18 @@ describe.skipIf(!BIN)("pull requests", () => {
     // A copy of the workflow on another branch, with the same title, does not end the run.
     await gh.webhook(url, "workflow_run", {
       action: "completed",
-      workflow_run: { id: 76, head_branch: "own-base", path: ".github/workflows/tofugraph.yml", display_title: `tofugraph ${d.inputs.run}`, conclusion: "failure", html_url: `${gh.url}/runs/76` },
+      workflow_run: { id: 76, event: "workflow_dispatch", head_branch: "own-base", head_repository: { full_name: "acme/infra" }, path: ".github/workflows/tofugraph.yml", display_title: `tofugraph ${d.inputs.run}`, conclusion: "failure", html_url: `${gh.url}/runs/76` },
+    });
+    // Nor does one from a fork's pull request whose branch is also called main.
+    await gh.webhook(url, "workflow_run", {
+      action: "completed",
+      workflow_run: { id: 75, event: "pull_request", head_branch: "main", head_repository: { full_name: "mallory/infra" }, path: ".github/workflows/tofugraph.yml", display_title: `tofugraph ${d.inputs.run}`, conclusion: "failure", html_url: `${gh.url}/runs/75` },
     });
     await new Promise((r) => setTimeout(r, 500));
     expect((await runsOf(6))[0]!.status).toBe("dispatched");
     await gh.webhook(url, "workflow_run", {
       action: "completed",
-      workflow_run: { id: 77, head_branch: "main", path: ".github/workflows/tofugraph.yml", display_title: `tofugraph ${d.inputs.run}`, conclusion: "cancelled", html_url: `${gh.url}/runs/77` },
+      workflow_run: { id: 77, event: "workflow_dispatch", head_branch: "main", head_repository: { full_name: "acme/infra" }, path: ".github/workflows/tofugraph.yml", display_title: `tofugraph ${d.inputs.run}`, conclusion: "cancelled", html_url: `${gh.url}/runs/77` },
     });
     const [p6] = await finished(6, "plan");
     expect(p6).toMatchObject({ status: "failed", error: "the workflow run ended (cancelled) before the run reported back" });

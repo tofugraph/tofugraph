@@ -76,8 +76,8 @@ export const agentServes = (a: Pick<AgentInfo, "repos">, repo: string) => a.repo
 const LAST_SEEN_EVERY = 5 * 60_000;
 /** An agent that polled this recently counts as available. */
 const AGENT_ALIVE = 2 * LAST_SEEN_EVERY;
-/** Review author associations that can come with write access to a repository. */
-const WRITER_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+/** Pages of a repository's collaborators read to find who can write; beyond that, users are looked up one by one. */
+const COLLABORATOR_PAGES = 5;
 /** A WebSocket counts as an agent's only while it pings; agents ping every 30 seconds. */
 const SOCKET_ALIVE = 90_000;
 /** How soon a run whose agent looked free is checked again, before it fails. */
@@ -185,7 +185,9 @@ interface Repo {
 
 interface WorkflowRun {
   id: number;
+  event?: string;
   head_branch?: string | null;
+  head_repository?: { full_name: string } | null;
   path?: string;
   display_title?: string;
   conclusion: string;
@@ -571,6 +573,26 @@ export class Orchestrator {
     return { projects: cfg.projects.filter((p) => names.has(p.name)) };
   }
 
+  /**
+   * Which of the users can write to the repository. The collaborators list
+   * covers outside collaborators and organization members with access, and
+   * costs one request per 100 of them however many reviews there are.
+   */
+  private async writers(gh: GitHub, repo: string, users: string[]): Promise<Set<string>> {
+    const collaborators = await gh.list<{ login: string; permissions?: { admin?: boolean; maintain?: boolean; push?: boolean } }>(
+      `/repos/${repo}/collaborators`,
+      COLLABORATOR_PAGES,
+    );
+    const canWrite = new Map(collaborators.map((c) => [c.login.toLowerCase(), !!(c.permissions?.admin || c.permissions?.maintain || c.permissions?.push)]));
+    const complete = collaborators.length < COLLABORATOR_PAGES * 100;
+    const out = new Set<string>();
+    for (const user of users) {
+      const known = canWrite.get(user.toLowerCase());
+      if (known ?? (!complete && ["admin", "write"].includes(await this.permission(gh, repo, user)))) out.add(user);
+    }
+    return out;
+  }
+
   private async permission(gh: GitHub, repo: string, user: string): Promise<string> {
     try {
       const r = await gh.json<{ permission: string }>("GET", `/repos/${repo}/collaborators/${encodeURIComponent(user)}/permission`);
@@ -599,22 +621,17 @@ export class Orchestrator {
   private async requirements(gh: GitHub, pull: PullRow, cfg: RepoConfig, mergeable: boolean | null): Promise<string[]> {
     const out: string[] = [];
     if (cfg.require.includes("approved")) {
-      const reviews = await gh.list<{ user: { login: string } | null; state: string; commit_id?: string; author_association?: string }>(
+      const reviews = await gh.list<{ user: { login: string } | null; state: string; commit_id?: string }>(
         `/repos/${pull.repo}/pulls/${pull.number}/reviews`,
       );
       const latest = new Map<string, (typeof reviews)[number]>();
       for (const r of reviews) if (r.user && ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(r.state)) latest.set(r.user.login, r);
+      // An approval counts only for the commit it was given on: what is applied is the head.
+      const counted = [...latest].filter(([, r]) => r.state === "CHANGES_REQUESTED" || (r.state === "APPROVED" && r.commit_id === pull.head_sha));
       // Only reviewers who can write to the repository count: GitHub accepts reviews from readers, and on a
-      // public repository from anyone. Accounts GitHub does not list as collaborators or members are skipped
-      // without a lookup, so outsiders' reviews cost no requests.
-      const states: string[] = [];
-      for (const [user, r] of latest) {
-        if (r.state === "DISMISSED" || !WRITER_ASSOCIATIONS.has(r.author_association ?? "")) continue;
-        // An approval counts only for the commit it was given on: what is applied is the head.
-        if (r.state === "APPROVED" && r.commit_id !== pull.head_sha) continue;
-        const perm = await this.permission(gh, pull.repo, user);
-        if (perm === "admin" || perm === "write") states.push(r.state);
-      }
+      // public repository from anyone.
+      const writers = counted.length ? await this.writers(gh, pull.repo, counted.map(([user]) => user)) : new Set<string>();
+      const states = counted.filter(([user]) => writers.has(user)).map(([, r]) => r.state);
       if (states.includes("CHANGES_REQUESTED")) out.push("A reviewer requested changes.");
       else if (!states.includes("APPROVED")) out.push("The pull request is not approved by anyone with write access.");
     }
@@ -1073,9 +1090,14 @@ export class Orchestrator {
       if (r.executor !== "actions" || r.repo !== repo.full_name) continue;
       if (r.status !== "dispatched" && r.status !== "running") continue;
       // A claimed run is ended only by its own workflow run. Before the claim, only a workflow
-      // run on the default branch can be the one dispatched for it: a copy on another branch
-      // could carry the same title.
-      if (r.gh_run_id !== null ? r.gh_run_id !== String(w.id) : w.head_branch !== (this.pull(r.repo, r.number)?.default_branch ?? repo.default_branch)) continue;
+      // run dispatched on this repository's default branch can be the one started for it: a copy
+      // on another branch, or in a fork whose branch has the same name, could carry the same title.
+      if (r.gh_run_id !== null) {
+        if (r.gh_run_id !== String(w.id)) continue;
+      } else {
+        const branch = this.pull(r.repo, r.number)?.default_branch ?? repo.default_branch;
+        if (w.event !== "workflow_dispatch" || w.head_repository?.full_name !== repo.full_name || w.head_branch !== branch) continue;
+      }
       await this.fail(r, `the workflow run ended (${w.conclusion}) before the run reported back`, w.html_url);
     }
   }

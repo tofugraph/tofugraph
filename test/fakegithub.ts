@@ -180,6 +180,10 @@ export class FakeGitHub {
       if (r[2] === "/reviews") return this.send(res, 200, page > 1 ? [] : p.reviews.map((x) => ({ user: { login: x.user }, state: x.state, commit_id: x.commit ?? p.sha, author_association: x.association ?? "COLLABORATOR" })));
       return this.send(res, 200, this.pullJson(p));
     }
+    if (rest === "/collaborators") {
+      const perm = (p: string) => ({ admin: p === "admin", maintain: p === "maintain", push: ["admin", "maintain", "write"].includes(p), pull: true });
+      return this.send(res, 200, page > 1 ? [] : [...this.permissions].map(([login, p]) => ({ login, permissions: perm(p) })));
+    }
     if ((r = /^\/collaborators\/([^/]+)\/permission$/.exec(rest))) return this.send(res, 200, { permission: this.permissions.get(r[1]!) ?? "read" });
     if ((r = /^\/commits\/([^/]+)\/status$/.exec(rest))) return this.send(res, 200, { statuses: this.latestStatuses(r[1]!) });
     if ((r = /^\/commits\/([^/]+)\/check-runs$/.exec(rest))) return this.send(res, 200, { check_runs: [] });
