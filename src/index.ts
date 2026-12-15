@@ -526,7 +526,7 @@ const MAX_STATES_PER_PAGE = 40;
  * last instance key returned from it.
  */
 async function tenantSearch(env: Env, p: Principal, tenant: string, q: URLSearchParams) {
-  const limit = Math.min(intParam(q.get("limit"), "limit", 100)!, 1000);
+  const limit = Math.max(1, Math.min(intParam(q.get("limit"), "limit", 100)!, 1000));
   const stateGlob = q.get("state");
   const ws = q.get("workspace");
   let states = (await env.TENANT.getByName(tenant).listStates()).filter(
@@ -544,8 +544,11 @@ async function tenantSearch(env: Env, p: Principal, tenant: string, q: URLSearch
   const candidates = states;
   states = states.slice(0, MAX_STATES_PER_PAGE);
   const out: SearchItem[] = [];
+  const name = (s: { state: string; workspace: string }) => `${s.state}/${s.workspace}`;
   let next: string | undefined;
-  for (let i = 0; i < states.length && out.length < limit; i += FANOUT) {
+  // states[0..read) were read to their end.
+  let read = 0;
+  pages: for (let i = 0; i < states.length && out.length < limit; i += FANOUT) {
     const batch = states.slice(i, i + FANOUT);
     const results = await Promise.all(
       batch.map(async (s, j) => {
@@ -564,28 +567,23 @@ async function tenantSearch(env: Env, p: Principal, tenant: string, q: URLSearch
       const s = batch[j]!;
       const r = results[j]!;
       const room = limit - out.length;
-      if (room <= 0) {
-        next ??= `${s.state}/${s.workspace}`;
-        break;
-      }
+      if (room <= 0) break pages;
       if (r.resources.length > room) {
         out.push(...r.resources.slice(0, room));
-        next = `${s.state}/${s.workspace}\n${r.resources[room - 1]!.key}`;
-        break;
+        next = `${name(s)}\n${r.resources[room - 1]!.key}`;
+        break pages;
       }
       out.push(...r.resources);
-      if (r.next && out.length >= limit) {
-        next = `${s.state}/${s.workspace}\n${r.next}`;
-        break;
+      if (r.next) {
+        // The state has more than it returned: continue inside it.
+        next = `${name(s)}\n${r.next}`;
+        break pages;
       }
+      read = i + j + 1;
     }
-    if (next) break;
   }
-  if (!next && states.length < candidates.length) {
-    // The page covered as many states as it may; continue with the next one.
-    const after = candidates[states.length]!;
-    next = `${after.state}/${after.workspace}`;
-  }
+  // Stopped with states left, whether the page is full or covered as many states as it may: continue with the next one.
+  if (!next && read < candidates.length) next = name(candidates[read]!);
   return next ? { resources: out, next } : { resources: out };
 }
 

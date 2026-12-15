@@ -1,0 +1,64 @@
+// Searching a whole tenant page by page returns every resource exactly once,
+// whatever the page size.
+
+import type { Miniflare } from "miniflare";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { ROOT_KEY, startServer } from "./server";
+
+function stateFile(names: string[]) {
+  return {
+    version: 4,
+    terraform_version: "1.13.11",
+    serial: 1,
+    lineage: "L",
+    outputs: {},
+    resources: names.map((name) => ({
+      mode: "managed",
+      type: "terraform_data",
+      name,
+      provider: 'provider["terraform.io/builtin/terraform"]',
+      instances: [{ schema_version: 0, attributes: { input: name } }],
+    })),
+  };
+}
+
+describe("tenant search paging", () => {
+  let mf: Miniflare;
+  let url = "";
+  const expected: string[] = [];
+
+  const get = async (path: string) => {
+    const r = await fetch(url + path, { headers: { authorization: `Bearer ${ROOT_KEY}` } });
+    expect(r.status, await r.clone().text()).toBe(200);
+    return (await r.json()) as { resources: { state: string; address: string }[]; next?: string };
+  };
+
+  beforeAll(async () => {
+    ({ mf, url } = await startServer());
+    expect((await fetch(url + "/api/v1/tenants", { method: "POST", headers: { authorization: `Bearer ${ROOT_KEY}` }, body: JSON.stringify({ name: "acme" }) })).status).toBe(201);
+    // Eight states with one resource each, then one with three. Six states are read at a time.
+    const sizes = [1, 1, 1, 1, 1, 1, 1, 1, 3];
+    for (const [i, n] of sizes.entries()) {
+      const names = Array.from({ length: n }, (_, k) => `r${k}`);
+      const r = await fetch(`${url}/acme/s${i}`, { method: "POST", headers: { authorization: `Bearer ${ROOT_KEY}` }, body: JSON.stringify(stateFile(names)) });
+      expect(r.status).toBe(200);
+      for (const name of names) expected.push(`s${i} terraform_data.${name}`);
+    }
+  });
+
+  afterAll(() => mf?.dispose());
+
+  it.each([1, 2, 3, 5, 6, 7, 11, 12, 100])("returns every resource once with limit %i", async (limit) => {
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < 50; page++) {
+      const r = await get(`/api/v1/tenants/acme/resources?limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
+      expect(r.resources.length).toBeLessThanOrEqual(limit);
+      seen.push(...r.resources.map((x) => `${x.state} ${x.address}`));
+      cursor = r.next;
+      if (!cursor) break;
+    }
+    expect(cursor).toBeUndefined();
+    expect(seen.sort()).toEqual([...expected].sort());
+  });
+});
