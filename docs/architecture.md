@@ -97,8 +97,9 @@ App setup and install links.
 [`cloudflare`](https://www.npmjs.com/package/cloudflare) TypeScript SDK. It
 uploads the bundled Worker as an ES module, binds the three Durable Object
 classes, applies any new Durable Object migrations listed in
-`src/manifest.ts`, keeps existing secrets, and turns on the `workers.dev`
-route.
+`src/manifest.ts`, keeps existing secrets and the variables set in the
+Cloudflare dashboard (such as `TOFUGRAPH_GITHUB_URL`), and turns on the
+`workers.dev` route.
 
 ## Limits on the Workers Free plan
 

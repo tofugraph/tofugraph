@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parseStateName, stateFromAddress } from "../../src/cli/client";
-import { pendingMigrations } from "../../src/cli/deploy";
+import { pendingMigrations, scriptMetadata } from "../../src/cli/deploy";
 import { plannedChanges } from "../../src/cli/run";
 import { planSummary } from "../../src/cli/runner";
 import { planCell, planHasChanges } from "../../src/lib/orch/render";
@@ -56,6 +56,15 @@ describe("planSummary", () => {
     // A summary from a runner that does not report changes is judged by its instances.
     expect(planHasChanges({ add: 1, change: 0, destroy: 0, instances: 1 })).toBe(true);
     expect(planHasChanges({ add: 0, change: 0, destroy: 0, instances: 0 })).toBe(false);
+  });
+});
+
+describe("scriptMetadata", () => {
+  it("keeps the deployed Worker's secrets and variables", () => {
+    const m = scriptMetadata([], "v1", []);
+    expect(m.keep_bindings).toEqual(expect.arrayContaining(["secret_text", "plain_text", "json"]));
+    expect("migrations" in m).toBe(false);
+    expect(scriptMetadata([], undefined, MIGRATIONS).migrations?.new_tag).toBe(MIGRATIONS[MIGRATIONS.length - 1]!.tag);
   });
 });
 

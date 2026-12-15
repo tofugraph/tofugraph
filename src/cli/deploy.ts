@@ -89,23 +89,7 @@ export async function deploy(opts: DeployOptions, env = process.env): Promise<De
   const workerPath = opts.workerPath ?? fileURLToPath(new URL("./worker.js", import.meta.url));
   const code = readFileSync(workerPath);
   opts.log(`Uploading ${opts.name} (${Math.round(code.length / 1024)} KiB) to account ${account_id}...`);
-  const metadata = {
-    main_module: MAIN_MODULE,
-    compatibility_date: COMPATIBILITY_DATE,
-    compatibility_flags: [...COMPATIBILITY_FLAGS],
-    bindings,
-    keep_bindings: ["secret_text"],
-    ...(steps.length
-      ? {
-          migrations: {
-            old_tag: existing?.migration_tag ?? undefined,
-            new_tag: steps[steps.length - 1]!.tag,
-            steps: steps.map((m) => ({ new_sqlite_classes: [...m.new_sqlite_classes] })),
-          },
-        }
-      : {}),
-  };
-  await uploadScript(apiToken, account_id, opts.name, metadata, code);
+  await uploadScript(apiToken, account_id, opts.name, scriptMetadata(bindings, existing?.migration_tag, steps), code);
 
   // Serve it on workers.dev.
   let url: string | null = null;
@@ -117,6 +101,32 @@ export async function deploy(opts: DeployOptions, env = process.env): Promise<De
     opts.log(`Could not enable the workers.dev URL (${(e as Error).message}). Set up a workers.dev subdomain or a custom domain in the Cloudflare dashboard.`);
   }
   return { url, rootKey, encryptionKey, migrations: steps.map((m) => m.tag) };
+}
+
+/**
+ * Binding types the upload keeps from the deployed Worker: its secrets, and the variables set in the dashboard, such
+ * as TOFUGRAPH_GITHUB_URL or TOFUGRAPH_TX_TTL_HOURS.
+ */
+export const KEPT_BINDINGS = ["secret_text", "plain_text", "json"];
+
+/** The metadata of a Worker upload. */
+export function scriptMetadata(bindings: unknown[], migrationTag: string | undefined, steps: typeof MIGRATIONS) {
+  return {
+    main_module: MAIN_MODULE,
+    compatibility_date: COMPATIBILITY_DATE,
+    compatibility_flags: [...COMPATIBILITY_FLAGS],
+    bindings,
+    keep_bindings: [...KEPT_BINDINGS],
+    ...(steps.length
+      ? {
+          migrations: {
+            old_tag: migrationTag ?? undefined,
+            new_tag: steps[steps.length - 1]!.tag,
+            steps: steps.map((m) => ({ new_sqlite_classes: [...m.new_sqlite_classes] })),
+          },
+        }
+      : {}),
+  };
 }
 
 const API_BASE = "https://api.cloudflare.com/client/v4";
