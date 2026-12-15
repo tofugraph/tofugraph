@@ -340,6 +340,11 @@ export class TenantDO extends DurableObject<Env> {
     return this.wrap(() => this.orch.report(id, r));
   }
 
+  /** Called by a state when a transaction that started applying commits or is discarded. */
+  async txResolved(state: string, workspace: string, txId: string): Promise<void> {
+    await this.orch.txResolved(state, workspace, txId);
+  }
+
   async listRuns(q: { repo?: string | null; number?: number; limit: number }) {
     return this.orch.listRuns(q).map(runView);
   }
