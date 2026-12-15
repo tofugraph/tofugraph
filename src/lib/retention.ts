@@ -63,15 +63,14 @@ export function floorError(tenant: RetentionPolicy, p: RetentionPolicy): string 
 /**
  * Merges a per-state override over the tenant policy, field by field; a field the override leaves out or sets to
  * null follows the tenant. The tenant's keep_days stays a floor even for an override set before the tenant raised
- * it: keep_days is never less, and max_days never less than keep_days.
+ * it, and keep_days wins over max_days wherever each comes from: max_days is never less than keep_days, so that no
+ * revision younger than keep_days is deleted, whichever of the two policies changed last.
  */
 export function effectivePolicy(tenant: RetentionPolicy, override: RetentionPolicy | null): RetentionPolicy {
   const p = { ...given(tenant), ...given(override ?? {}) };
   const floor = tenant.keep_days;
-  if (floor) {
-    if (!p.keep_days || p.keep_days < floor) p.keep_days = floor;
-    if (p.max_days && p.max_days < p.keep_days) p.max_days = p.keep_days;
-  }
+  if (floor && (!p.keep_days || p.keep_days < floor)) p.keep_days = floor;
+  if (p.keep_days && p.max_days && p.max_days < p.keep_days) p.max_days = p.keep_days;
   return p;
 }
 

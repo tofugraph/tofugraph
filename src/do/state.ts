@@ -29,7 +29,7 @@ import { error, HttpError, intParam, json } from "../lib/http";
 import { refString, type StateRef } from "../lib/names";
 import { allows, isRole, type Role } from "../lib/roles";
 import { backendMethods, backendPermission, stateRoute, validTxId, type BackendOp, type StateOp } from "../lib/access";
-import { effectivePolicy, floorError, parsePolicy, revisionsToDelete, validatePolicy, type RetentionPolicy } from "../lib/retention";
+import { effectivePolicy, floorError, parsePolicy, revisionsToDelete, type RetentionPolicy } from "../lib/retention";
 import { compileFilter, maskSensitive, type SearchItem } from "../lib/search";
 
 const CHUNK = 1024 * 1024; // revision blobs are stored in 1 MiB chunks
@@ -357,6 +357,8 @@ export class StateDO extends DurableObject<Env> {
       this.sql.exec("DELETE FROM instances");
       this.sql.exec("DELETE FROM edges");
       this.sql.exec("DELETE FROM outputs");
+      // Nor can their reservations stand in the way of transactions on the new state.
+      this.sql.exec("DELETE FROM reservations");
       const id = randomId();
       this.sql.exec(
         "INSERT INTO transactions (id, kind, status, base_revision, revision, changes, actor, created_at, committed_at, log) VALUES (?, 'delete', 'committed', ?, NULL, '[]', ?, ?, ?, '[]')",
@@ -541,7 +543,8 @@ export class StateDO extends DurableObject<Env> {
     tx.revision = rev;
     tx.committed_at = now;
     tx.changes = JSON.stringify(changes);
-    tx.base_revision = tx.base_revision || (live ? m!.revision : 0);
+    // A backend write is based on what was there; a native transaction keeps the revision it began on, 0 included.
+    if (tx.kind === "backend") tx.base_revision = live ? m!.revision : 0;
     this.putTx(tx);
 
     this.putMeta({
@@ -738,7 +741,12 @@ export class StateDO extends DurableObject<Env> {
 
   /** The instances that other open transactions reserved, by address, and the transaction holding each. */
   private reservedByOthers(id: string): Map<string, string> {
-    const rows = this.sql.exec<{ address: string; tx_id: string }>("SELECT address, tx_id FROM reservations WHERE tx_id != ?", id).toArray();
+    const rows = this.sql
+      .exec<{ address: string; tx_id: string }>(
+        "SELECT r.address, r.tx_id FROM reservations r JOIN transactions t ON t.id = r.tx_id WHERE r.tx_id != ? AND t.generation = ?",
+        id, this.meta()?.generation ?? 0,
+      )
+      .toArray();
     return new Map(rows.map((r) => [r.address, r.tx_id]));
   }
 
@@ -770,12 +778,16 @@ export class StateDO extends DurableObject<Env> {
           conflicts.push({ address: a, tx_id: c, reason: "committed" });
           continue;
         }
-        const r = this.sql.exec<{ tx_id: string }>("SELECT tx_id FROM reservations WHERE address = ?", a).toArray()[0];
+        // Reservations of transactions that began before the state was deleted do not count: those cannot commit.
+        const r = this.sql
+          .exec<{ tx_id: string }>("SELECT r.tx_id FROM reservations r JOIN transactions t ON t.id = r.tx_id WHERE r.address = ? AND t.generation = ?", a, t.generation)
+          .toArray()[0];
         if (r && r.tx_id !== id) conflicts.push({ address: a, tx_id: r.tx_id, reason: "open" });
       }
       if (conflicts.length) throw new ConflictError("the plan changes resources that other transactions changed or reserved", this.labelled(conflicts));
       this.sql.exec("DELETE FROM reservations WHERE tx_id = ?", id);
-      for (const a of addrs) this.sql.exec("INSERT INTO reservations (address, tx_id) VALUES (?, ?)", a, id);
+      // What is left on these addresses belongs to transactions from before a delete.
+      for (const a of addrs) this.sql.exec("INSERT INTO reservations (address, tx_id) VALUES (?, ?) ON CONFLICT (address) DO UPDATE SET tx_id = excluded.tx_id", a, id);
       t.intent = JSON.stringify(addrs);
       this.log(t, "info", `plan will change ${addrs.length} instances`);
       this.putTx(t);
@@ -976,6 +988,25 @@ export class StateDO extends DurableObject<Env> {
       for (const k of Object.keys(merged)) if (!["version", "terraform_version", "serial", "lineage", "outputs", "resources"].includes(k)) delete merged[k];
       for (const [k, v] of Object.entries(pending)) if (!(k in merged)) merged[k] = v;
       merged.serial = Math.max(pending.serial, head?.serial ?? 0) + 1;
+      // A resource's provider and for_each mode are shared by its instances, so taking one instance may change
+      // others: refuse when that would change one this transaction did not take.
+      const after = instances(merged);
+      const mine = new Set(take);
+      const shared: Conflict[] = [];
+      for (const [k, e] of instances(head)) {
+        const next = after.get(k);
+        if (mine.has(k) || !next || entryFingerprint(next) === entryFingerprint(e)) continue;
+        const addr = keyAddress(k);
+        const other = committed.get(addr);
+        shared.push({ address: addr, tx_id: other ?? reserved.get(addr) ?? "", reason: other || !reserved.has(addr) ? "committed" : "open" });
+      }
+      if (shared.length) {
+        shared.sort((a, b) => (a.address < b.address ? -1 : 1));
+        throw new ConflictError(
+          "this transaction changes the provider or for_each mode of resources whose other instances it does not hold; plan them together, or after the other transactions finish",
+          this.labelled(shared),
+        );
+      }
       text = encodeState(merged);
       if (adopt) this.log(t, "info", `the state was created after this transaction began; took its lineage ${head!.lineage}`);
       if (moved) this.log(t, "info", `merged with ${new Set(committed.values()).size} transactions committed since revision ${t.base_revision}`);
@@ -1419,7 +1450,7 @@ export class StateDO extends DurableObject<Env> {
       if ("error" in r) throw new HttpError(400, r.error);
       p = r.policy;
       const tenant = await this.tenantPolicy();
-      const msg = floorError(tenant, p) ?? validatePolicy(effectivePolicy(tenant, p));
+      const msg = floorError(tenant, p);
       if (msg) throw new HttpError(400, msg);
     }
     // Read again: the tenant call above may have let another request in.
@@ -1438,8 +1469,16 @@ export class StateDO extends DurableObject<Env> {
   }
 
   /**
+   * The policy this state's revisions are pruned by: the tenant's, with the state's override and then extra over
+   * it. The daily prune and a prune someone asks for both use it.
+   */
+  private statePolicy(tenant: RetentionPolicy, extra: RetentionPolicy = {}): RetentionPolicy {
+    return effectivePolicy(tenant, { ...(this.meta()?.retention ?? {}), ...extra });
+  }
+
+  /**
    * Prunes now. The fields given replace those of the state's policy for this run only; the tenant's keep_days
-   * stays a floor.
+   * stays a floor, and a max_days given may not be less than the keep_days that applies.
    */
   private async pruneNow(body: unknown, by: { ref: StateRef; c: Caller }): Promise<{ policy: RetentionPolicy; deleted: number[] }> {
     const r = parsePolicy(body ?? {});
@@ -1447,9 +1486,10 @@ export class StateDO extends DurableObject<Env> {
     const tenant = await this.tenantPolicy();
     const msg = floorError(tenant, r.policy);
     if (msg) throw new HttpError(400, msg);
-    const policy = effectivePolicy(tenant, { ...(this.meta()?.retention ?? {}), ...r.policy });
-    const invalid = validatePolicy(policy);
-    if (invalid) throw new HttpError(400, invalid);
+    const policy = this.statePolicy(tenant, r.policy);
+    if (r.policy.max_days != null && policy.max_days !== r.policy.max_days) {
+      throw new HttpError(400, `max_days must not be less than keep_days (${policy.keep_days})`);
+    }
     return { policy, ...(await this.prune(policy, by)) };
   }
 
@@ -1528,7 +1568,7 @@ export class StateDO extends DurableObject<Env> {
     if (m) {
       try {
         const tenantPolicy = await this.env.TENANT.getByName(m.tenant).retention();
-        await this.serialize(() => this.prune(effectivePolicy(tenantPolicy, m.retention)));
+        await this.serialize(() => this.prune(this.statePolicy(tenantPolicy)));
       } catch (e) {
         console.error("retention", e);
       }

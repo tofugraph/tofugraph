@@ -71,8 +71,8 @@ It cannot create agent keys.
 | `GET /states/{t}/{s}/{w}/diff?from=&to=` | viewer | instances that changed between two revisions |
 | `GET /states/{t}/{s}/{w}/blast-radius?address=` | viewer | resources that depend on a resource, directly or not |
 | `GET /states/{t}/{s}/{w}/lock` | viewer | the lock holder, or 404 |
-| `GET, PUT /states/{t}/{s}/{w}/retention` | viewer, admin | the state's retention override, or null; fields left out or null follow the tenant, and `keep_days` and `max_days` may not be lower than the tenant's `keep_days` |
-| `POST /states/{t}/{s}/{w}/prune` `{policy}` | admin | apply the state's retention policy now, with the fields given replaced for this run; returns the policy used and the deleted revisions |
+| `GET, PUT /states/{t}/{s}/{w}/retention` | viewer, admin | the state's retention override, or null; a PUT needs a JSON body, and `null` removes the override; fields left out or null follow the tenant, and `keep_days` and `max_days` may not be lower than the tenant's `keep_days` |
+| `POST /states/{t}/{s}/{w}/prune` `{keep_days, keep_versions, max_days}` | admin | apply the state's retention policy now, with the fields given replaced for this run; returns the policy used and the deleted revisions |
 | `GET /states/{t}/{s}/{w}/transactions[?status=]` | viewer | transactions, newest first |
 | `POST /states/{t}/{s}/{w}/transactions` `{label}` | planner | open a transaction owned by the calling key, with an optional label shown in conflicts |
 | `GET /states/{t}/{s}/{w}/transactions/{id}` | viewer | a transaction with its log; `applied` says whether an apply may have changed it (see below) |

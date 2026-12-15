@@ -83,6 +83,8 @@ export class FakeGitHub {
   requests: string[] = [];
   /** While set, every API request gets 503, as during a GitHub outage. */
   outage = false;
+  /** How many of the next workflow dispatches get 503. */
+  failDispatches = 0;
 
   async start(): Promise<void> {
     this.server = createServer((req, res) => {
@@ -271,6 +273,10 @@ export class FakeGitHub {
       return this.send(res, 200, { id: c.id });
     }
     if ((r = /^\/actions\/workflows\/([^/]+)\/dispatches$/.exec(rest)) && m === "POST") {
+      if (this.failDispatches > 0) {
+        this.failDispatches--;
+        return this.send(res, 503, { message: "Service Unavailable" });
+      }
       const b = JSON.parse(body) as { ref: string; inputs: Record<string, string> };
       const d = { repo: repo.full_name, workflow: r[1]!, ref: b.ref, inputs: b.inputs };
       this.dispatches.push(d);

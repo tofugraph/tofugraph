@@ -500,7 +500,8 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
     if (m === "GET") return stateApi(env, ref, p, m, rest, q);
     // Plan files are raw bytes; every other body is JSON.
     if (route.op === "tx.plan.put") return stateApi(env, ref, p, m, rest, q, { raw: req.body });
-    return stateApi(env, ref, p, m, rest, q, { json: await readJsonOrEmpty(req) });
+    // Setting a retention override needs a body: null removes it, so an empty one must not stand for {}.
+    return stateApi(env, ref, p, m, rest, q, { json: route.op === "retention.set" ? await readJson(req) : await readJsonOrEmpty(req) });
   }
 
   return error(404, "not found");

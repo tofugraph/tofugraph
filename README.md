@@ -168,7 +168,9 @@ revision is never deleted. With no policy, everything is kept.
 `retention set --tenant` replaces the tenant's policy with the options
 given. `retention set --state` overrides only the options given; the others
 follow the tenant. The tenant's `keep_days` is a floor: a state's
-`keep_days` or `max_days` cannot be lower.
+`keep_days` or `max_days` cannot be lower. `keep_days` also wins over
+`max_days`: when the state's `keep_days` is longer than the tenant's
+`max_days`, its revisions are kept for `keep_days`.
 
 ## Documentation
 

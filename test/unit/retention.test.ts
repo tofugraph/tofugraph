@@ -63,6 +63,18 @@ describe("policies", () => {
     expect(del.every((n) => now - r[n - 1]!.created_at > 90 * DAY)).toBe(true);
   });
 
+  it("never lets max_days delete inside keep_days, whichever policy sets each", () => {
+    // The tenant caps revisions at 30 days, and the state's override, set before that, keeps 90.
+    const p = effectivePolicy({ max_days: 30 }, { keep_days: 90, max_days: null });
+    expect(p).toEqual({ keep_days: 90, max_days: 90 });
+    const r = revs(200);
+    const del = revisionsToDelete(r, p, 200, new Set(), now);
+    expect(del.length).toBeGreaterThan(0);
+    expect(del.every((n) => now - r[n - 1]!.created_at > 90 * DAY)).toBe(true);
+    // And the other way round: the tenant keeps 90 days, an override caps at 30.
+    expect(effectivePolicy({ keep_days: 90 }, { max_days: 30 })).toEqual({ keep_days: 90, max_days: 90 });
+  });
+
   it("reads a policy from a request body", () => {
     expect(parsePolicy({ keep_days: 90, keep_versions: null })).toEqual({ policy: { keep_days: 90 } });
     expect(parsePolicy({})).toEqual({ policy: {} });

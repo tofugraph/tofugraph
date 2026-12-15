@@ -54,6 +54,17 @@ export const sidecar = (plan: string) => plan + ".tofugraph.json";
  * Returns the instance keys a plan (as "show -json") will change, including the ones it imports or moves. Reads of
  * data sources are refreshes and are left out.
  */
+/** Plan flags that tofugraph sets itself: it reads the plan's exit code and the file it saved. */
+const OWN_PLAN_FLAGS = ["detailed-exitcode", "out"];
+
+/** Refuses arguments that would change one of OWN_PLAN_FLAGS, so that a plan's changes cannot go unnoticed. */
+export function checkPlanArgs(extra: string[]): void {
+  for (const a of extra) {
+    const m = /^--?([A-Za-z-]+)(=|$)/.exec(a);
+    if (m && OWN_PLAN_FLAGS.includes(m[1]!.toLowerCase())) throw new UsageError(`tofugraph sets -${m[1]} for the plan itself; leave out ${a}`);
+  }
+}
+
 export function plannedChanges(showJson: string): string[] {
   const p = JSON.parse(showJson) as {
     resource_changes?: { address: string; previous_address?: string; deposed?: string; change: { actions: string[]; importing?: unknown } }[];
@@ -146,6 +157,7 @@ export class Runner {
    * binary's exit code tells.
    */
   async plan(planPath: string, extra: string[], txId?: string, tee?: (s: string) => void): Promise<Tx & { showJson: string; hasChanges: boolean }> {
+    checkPlanArgs(extra);
     if (backendAddress(".").hasPassword) {
       throw new UsageError(
         "the backend configuration sets a password; remove it and pass the API key in TOFUGRAPH_API_KEY or TF_HTTP_PASSWORD, so that tofugraph can route the run to its transaction",

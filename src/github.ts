@@ -5,6 +5,7 @@ import type { Env } from "./env";
 import { randomSecret, sha256Hex } from "./lib/crypto";
 import { appJwt, GitHub, GitHubError, githubUrls, importPrivateKey, verifyWebhook, type GitHubUrls } from "./lib/github";
 import { error, json } from "./lib/http";
+import { slimPayload } from "./lib/orch/events";
 import type { GitHubApp, TicketKind } from "./do/root";
 
 const EVENTS = ["pull_request", "issue_comment", "workflow_run"];
@@ -120,7 +121,8 @@ export async function handleGitHub(req: Request, url: URL, env: Env): Promise<Re
     }
     const tenant = await root.installationTenant(installation);
     if (!tenant) return json({ ok: true, ignored: "this installation is not linked to a tenant" }, 202);
-    await env.TENANT.getByName(tenant).githubEvent(delivery, { name, payload });
+    // Only the fields that are read go on, however large GitHub's payload was.
+    await env.TENANT.getByName(tenant).githubEvent(delivery, { name, payload: slimPayload(payload) });
     return json({ ok: true }, 202);
   }
 

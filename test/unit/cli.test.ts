@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { parseStateName, stateFromAddress } from "../../src/cli/client";
 import { pendingMigrations } from "../../src/cli/deploy";
-import { plannedChanges } from "../../src/cli/run";
+import { checkPlanArgs, plannedChanges } from "../../src/cli/run";
 import { planSummary } from "../../src/cli/runner";
 import { planCell, planHasChanges } from "../../src/lib/orch/render";
 import { MIGRATIONS } from "../../src/manifest";
@@ -30,6 +30,13 @@ describe("plannedChanges", () => {
       ],
     };
     expect(plannedChanges(JSON.stringify(plan))).toEqual(["a.new", "a.old", "a.w (deposed 00ab)", "a.y", "a.z"]);
+  });
+
+  it("refuses plan arguments that would hide the plan's changes", () => {
+    for (const a of ["-detailed-exitcode=false", "--detailed-exitcode", "-out=other.tfplan", "-out", "-Detailed-Exitcode=false"]) {
+      expect(() => checkPlanArgs(["-var", "x=1", a]), a).toThrow(/tofugraph sets/);
+    }
+    expect(() => checkPlanArgs(["-var", "out=1", "-var-file=prod.tfvars", "-target=a.b", "-refresh=false", "-outputs"])).not.toThrow();
   });
 
   it("lists an instance that is only imported", () => {
