@@ -157,8 +157,9 @@ runs. A run fails when:
   within 15 minutes (the Worker variable `TOFUGRAPH_CLAIM_TIMEOUT_SECONDS`
   changes this). While every slot of such an agent is taken by runs in
   progress, a run waits for a free slot for up to 6 hours instead;
-- its runner sends no heartbeat for 10 minutes, or it runs longer than 6
-  hours;
+- its runner sends no heartbeat for 10 minutes (the Worker variable
+  `TOFUGRAPH_HEARTBEAT_TIMEOUT_SECONDS` changes this), or it runs longer
+  than 6 hours;
 - its workflow run ends without reporting.
 
 A failed plan's transaction is aborted. If an apply fails before any
@@ -167,14 +168,22 @@ again, or, once the pull request is merged or closed, drop the plan with
 the `tofugraph tx abort` command in the message. Once an apply started,
 its transaction is kept open on failure, because the apply may have changed
 resources. A new push, `tofugraph unlock`, closing or merging the pull
-request does not end it either. The comment lists it under **Needs
-attention**, and the `tofugraph/apply` status fails, until someone looks at
-the job and runs `tofugraph tx commit ID`, or, if the apply changed
-nothing, `tofugraph tx abort ID --discard-state` with an applier key.
+request does not end it either, and `tofugraph apply` does not start it a
+second time. The comment lists it under **Needs attention**, and the
+`tofugraph/apply` status fails, until someone looks at the job and runs
+`tofugraph tx commit ID`, or, if the apply changed nothing,
+`tofugraph tx abort ID --discard-state` with an applier key. The comment
+and the status are updated as soon as that happens. An apply that reported
+success but whose transaction is still open is listed the same way.
+
+When an update to the comment or the statuses fails, it is tried again
+with growing pauses, up to 10 times.
 
 When a plan run reports, its plan is frozen: the plan file and the
 reserved changes can no longer be replaced, and the apply run checks that
-the plan file it downloads is the one that was planned and approved.
+the plan file it downloads is the one that was planned and approved. A plan
+made before an upgrade that added this check is refused at apply: comment
+`tofugraph plan` to plan it again.
 
 Transactions expire after `TOFUGRAPH_TX_TTL_HOURS` (24 by default), so a
 plan that waits longer must be made again with `tofugraph plan`.
@@ -190,7 +199,8 @@ reaches only the run's own transaction on the project's state and
 workspace, with planner rights for a plan and applier rights for an apply,
 and stops working when the run ends. An apply that stopped sending
 heartbeats may still be running, so its token keeps working for its own
-transaction for 24 hours after the run failed.
+transaction for 24 hours after the run failed, or until GitHub reports that
+the job's workflow run completed.
 
 ## Self-hosted agents
 
