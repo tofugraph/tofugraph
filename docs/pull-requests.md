@@ -27,6 +27,12 @@ Both run the same code, and a run is claimed by exactly one of them.
    tofugraph github setup --name tofugraph-acme [--org acme] [--public]
    ```
 
+   A server has one App. Running setup again with `--replace` replaces it:
+   the new App has none of the old one's installations, so each must be
+   installed and linked again. An App made before Tofugraph kept its OAuth
+   client cannot confirm who links an installation, and must be replaced
+   before new installations can be linked.
+
    The App's private key, webhook secret and OAuth client secret are
    stored in the deployment's Durable Objects, encrypted when
    `TOFUGRAPH_ENCRYPTION_KEY` is set. Use
@@ -39,11 +45,13 @@ Both run the same code, and a run is claimed by exactly one of them.
    tofugraph github install --tenant acme --account acme
    ```
 
-   After the installation, GitHub asks you to sign in with the App. The
-   installation is linked only if it is on the named account and you
-   administer that account: it is your own, or you are an owner of the
-   organization. Each installation belongs to one tenant. `tofugraph github
-   status` shows them.
+   After the installation, GitHub asks you to sign in with the App, and
+   Tofugraph shows the account and the tenant and asks you to confirm the
+   link. The installation is linked only if it is on the named account and
+   you administer that account: it is your own, or you are an owner of the
+   organization. The sign-in and the confirmation must happen in the
+   browser that opened the link, within 10 minutes. Each installation
+   belongs to one tenant. `tofugraph github status` shows them.
 
 3. **Add the workflow** to each repository's default branch, or set up an
    [agent](#self-hosted-agents) instead:
@@ -55,8 +63,15 @@ Both run the same code, and a run is claimed by exactly one of them.
    Add steps that log in to your cloud before the step that runs the
    runner. The job downloads the runner from your server and runs it only
    if its SHA-256 matches the one in the file, which is the runner of the
-   server version that printed it. After upgrading the server, print the
-   workflow again and commit it.
+   server version that printed it; it checks the file again right before
+   running it.
+
+   After upgrading the server, print the workflow again, copy your login
+   steps into it, and commit it. Until then, jobs stop at the download
+   because the server's runner no longer matches. A workflow printed by an
+   earlier version that runs `npx tofugraph@...` must be replaced: no
+   package of that name is published by this project, so whoever
+   registers it would run code in your jobs.
 
    The workflow always runs from the default branch, whatever the pull
    request's base, and the server accepts claims only from that workflow
@@ -100,7 +115,14 @@ projects:
   a pull request cannot change how its own runs execute, or when and under
   what conditions they apply. The file at the pull request's head may only
   add requirements. A change to these settings takes effect once it is
-  merged into the default branch. Projects are read from the head.
+  merged into the default branch. Projects are read from the head. While
+  the file on the default branch is invalid, nothing is planned or applied.
+- What a pull request was planned with is checked again against the
+  tenant's settings when it applies, by comment or on merge: the apply mode
+  must still be allowed, the tenant's current `require` is added to the
+  repository's, and its projects must still be on states that `states` and
+  `repo_states` allow. Each run is checked against `repos`, `states` and
+  `repo_states` again when it is dispatched and when a runner claims it.
 - A repository without `.tofugraph.yml` is ignored.
 
 ## Commands
@@ -160,8 +182,9 @@ runs. A run fails when:
   within 15 minutes (the Worker variable `TOFUGRAPH_CLAIM_TIMEOUT_SECONDS`
   changes this). While every slot of such an agent is taken by runs in
   progress, a run waits for a free slot for up to 6 hours instead;
-- its runner sends no heartbeat for 10 minutes, or it runs longer than 6
-  hours;
+- its runner sends no heartbeat for 10 minutes (the Worker variable
+  `TOFUGRAPH_HEARTBEAT_TIMEOUT_SECONDS` changes this), or it runs longer
+  than 6 hours;
 - its workflow run ends without reporting.
 
 A failed plan's transaction is aborted. If an apply fails before any
@@ -170,14 +193,22 @@ again, or, once the pull request is merged or closed, drop the plan with
 the `tofugraph tx abort` command in the message. Once an apply started,
 its transaction is kept open on failure, because the apply may have changed
 resources. A new push, `tofugraph unlock`, closing or merging the pull
-request does not end it either. The comment lists it under **Needs
-attention**, and the `tofugraph/apply` status fails, until someone looks at
-the job and runs `tofugraph tx commit ID`, or, if the apply changed
-nothing, `tofugraph tx abort ID --discard-state` with an applier key.
+request does not end it either, and `tofugraph apply` does not start it a
+second time. The comment lists it under **Needs attention**, and the
+`tofugraph/apply` status fails, until someone looks at the job and runs
+`tofugraph tx commit ID`, or, if the apply changed nothing,
+`tofugraph tx abort ID --discard-state` with an applier key. The comment
+and the status are updated as soon as that happens. An apply that reported
+success but whose transaction is still open is listed the same way.
+
+When an update to the comment or the statuses fails, it is tried again
+with growing pauses, up to 10 times.
 
 When a plan run reports, its plan is frozen: the plan file and the
 reserved changes can no longer be replaced, and the apply run checks that
-the plan file it downloads is the one that was planned and approved.
+the plan file it downloads is the one that was planned and approved. A plan
+made before an upgrade that added this check is refused at apply: comment
+`tofugraph plan` to plan it again.
 
 Transactions expire after `TOFUGRAPH_TX_TTL_HOURS` (24 by default), so a
 plan that waits longer must be made again with `tofugraph plan`.
@@ -193,7 +224,8 @@ reaches only the run's own transaction on the project's state and
 workspace, with planner rights for a plan and applier rights for an apply,
 and stops working when the run ends. An apply that stopped sending
 heartbeats may still be running, so its token keeps working for its own
-transaction for 24 hours after the run failed.
+transaction for 24 hours after the run failed, or until GitHub reports that
+the job's workflow run completed.
 
 ## Self-hosted agents
 
@@ -307,11 +339,13 @@ replace a tenant's settings, as JSON:
 `repo_states` maps repository globs to the state globs their projects may
 use, such as `{"acme/network": ["network-*"], "acme/app-*": ["app-*"]}`.
 A repository matched by an entry may use only the states its entries allow.
-A repository with no entry may use any state the tenant allows only while
-it is the only repository with pull requests in the tenant. Once a second
-one has opened a pull request, each repository needs an entry, so that
-write access to one repository does not give access to the states of the
-others.
+Once `repo_states` has any entry, a repository that no entry matches may
+use no state. With no entries, a repository may use any state the tenant
+allows only while it is the only repository with pull requests in the
+tenant. Once a second one has opened a pull request, each repository needs
+an entry, so that write access to one repository does not give access to
+the states of the others; a pull request that was planned before can then
+no longer apply.
 
 ## GitHub Enterprise Server
 

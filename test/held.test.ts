@@ -113,9 +113,8 @@ describe.skipIf(!BIN)("an apply that cannot commit", () => {
     expect((await lock("UNLOCK", "held-by-test")).status).toBe(200);
     ok(await run(process.execPath, [CLI, "tx", "commit", tx.id, "--state", "acme/app/default"], process.cwd(), { TOFUGRAPH_URL: h.url, TOFUGRAPH_API_KEY: h.adminKey }));
     expect((await h.state())["terraform_data.a"]).toBe("a3");
-    // The next update of the pull request drops it.
-    await h.gh.webhook(h.url, "issue_comment", h.gh.commentEvent(2, "alice", "tofugraph plan"));
-    await until("the comment to drop the transaction", async () => !h.gh.comment(2).includes("Needs attention"));
+    // The pull request drops it without waiting for another event.
+    await until("the comment to drop the transaction", async () => !h.gh.comment(2).includes("Needs attention"), 10_000);
   });
 
   it("does not list an apply that stopped before changing anything", async () => {

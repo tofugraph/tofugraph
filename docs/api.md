@@ -1,8 +1,9 @@
 # HTTP API
 
 All endpoints are under `/api/v1` and take an API key as
-`Authorization: Bearer <key>` (or as the password of Basic authentication).
-Responses are JSON. Errors look like `{"error": "..."}`, and conflicts add a
+`Authorization: Bearer <key>` (or as the password of Basic authentication),
+except `GET /runner.js`, which needs none; the run claim also takes a
+GitHub Actions OIDC token. Responses are JSON, except the runner. Errors look like `{"error": "..."}`, and conflicts add a
 `conflicts` list of `{address, tx_id, reason, label}`, where `label` is the
 other transaction's label when it has one.
 
@@ -40,9 +41,9 @@ Keys are stored as SHA-256 hashes. A deleted key may keep working for up to
 a minute, because lookups are cached.
 
 A tenant key limited to some states reaches only those states, and only
-their pull request runs. It cannot change the tenant's retention or pull
-request settings, install the GitHub App or read the audit log, because
-those cover every state. An admin key limited to some states sees, creates
+their pull request runs. It cannot read or change the tenant's retention or
+pull request settings, list its agents, install the GitHub App or read the
+audit log, because those cover every state. An admin key limited to some states sees, creates
 and deletes only keys limited to states within its own: each of their globs
 must be one of its globs, or a plain state name that one of them matches.
 It cannot create agent keys.
@@ -77,17 +78,17 @@ It cannot create agent keys.
 | `GET /states/{t}/{s}/{w}/transactions/{id}` | viewer | a transaction with its log; `applied` says whether an apply may have changed it (see below) |
 | `PUT /states/{t}/{s}/{w}/transactions/{id}/intent` `{addresses}` | owner or applier | reserve planned changes |
 | `PUT, GET /states/{t}/{s}/{w}/transactions/{id}/plan` | owner or applier | save or download the transaction's plan file (raw bytes, up to 64 MiB) |
-| `GET /states/{t}/{s}/{w}/transactions/{id}/state` | owner or applier | the state the transaction holds, also after it was discarded |
+| `GET /states/{t}/{s}/{w}/transactions/{id}/state` | owner or applier | the state the transaction holds: what was written to it, else its base revision, or once committed the revision it committed; 410 once that is gone |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/applying` | applier | check that the plan can still be committed, and mark the apply as started; see below |
-| `POST /states/{t}/{s}/{w}/transactions/{id}/commit` | applier | commit |
+| `POST /states/{t}/{s}/{w}/transactions/{id}/commit` | applier | commit; committing a committed transaction again returns it unchanged |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/abort` `{reason, discard_state}` | owner or applier | abort; see below |
-| `POST /states/{t}/{s}/{w}/transactions/{id}/freeze` `{plan_sha256}` | admin | freeze the plan and intent; the orchestrator calls this when a plan run reports |
+| `POST /states/{t}/{s}/{w}/transactions/{id}/freeze` `{plan_sha256, intent_sha256}` | admin | freeze the plan and intent; the orchestrator calls this when a plan run reports |
 | `GET, PUT /tenants/{t}/orchestration` | viewer, admin | the tenant's pull request settings |
 | `GET /tenants/{t}/github` | admin | the GitHub App and the tenant's installations |
 | `POST /tenants/{t}/github/install` `{account}` | admin | a link that installs the App on a GitHub account for the tenant |
 | `GET /tenants/{t}/github/workflow` | admin | the workflow file for repositories |
 | `GET /tenants/{t}/runs[?repo=&pr=&limit=]`, `GET /tenants/{t}/runs/{id}` | viewer | pull request runs, newest first, with the `state` and `workspace` each runs on |
-| `GET /runner.js` | none | the runner that pull request jobs run with `node`, with its dependencies bundled; the `x-tofugraph-sha256` header gives its SHA-256 |
+| `GET, HEAD /runner.js` | none | the runner that pull request jobs run with `node`, as JavaScript with its dependencies bundled; the `x-tofugraph-sha256` header gives its SHA-256 and `x-tofugraph-version` the server version |
 | `POST /tenants/{t}/runs/{id}/claim` | GitHub OIDC token or agent key | claim a run; returns a run token, and for an agent a read-only GitHub token and tarball URL for the run's commit |
 | `GET /agent/runs` | agent key | the runs waiting for this agent |
 | `GET /agent/connect` | agent key | a WebSocket on which the server sends `{"type": "runs", "runs": [...]}` as runs are queued; send `ping` to keep it open |
@@ -97,28 +98,42 @@ It cannot create agent keys.
 
 ### Transaction owners
 
-A transaction belongs to the key that opened it. Its intent, plan and
-pending state can be written and read, and it can be aborted, only by that
-key or by an applier or admin key. A pull request run's token (`tgr_...`)
+A transaction belongs to the key that opened it. Its plan and pending
+state can be written and read, its intent changed, and it can be aborted,
+only by that key or by an applier or admin key. Its metadata, the intent
+(the instance addresses it reserves) and its log included, can be read by
+any key of the tenant, viewers too. A pull request run's token (`tgr_...`)
 is bound to its run's state, workspace and transaction, and can use nothing
 else. A transaction opened before owners were recorded has none, so only
-applier and admin keys can use it. When a plan run reports, its plan and
-intent are frozen: from then on neither can change, and the apply run
-checks that the plan file it downloads has the frozen plan's SHA-256.
+applier and admin keys can use it.
+
+When a plan run reports, its plan and intent are frozen: from then on
+neither can change, and its owner can no longer change the transaction. The
+freeze needs the SHA-256 of the plan file and of the intent as the run saw
+it (the JSON list the intent endpoint returned), so a plan or intent that
+someone changed in between is refused. A transaction that holds state
+written before its apply started cannot be frozen or applied. The apply run
+checks that the plan file it downloads has the frozen plan's SHA-256; a pull
+request planned before plans were frozen must be planned again.
 
 `applying` is called right before `tofu apply`. It refuses with 409 when a
-commit since the transaction's base changed a planned instance, or the
-state was deleted after the transaction began, so nothing is applied that
-could not be committed. It then marks the apply as started and moves the
-expiry out.
+commit since the transaction's base changed a planned instance, when the
+state was deleted since the transaction began (`"deleted": true`), even if
+it was written again since, or when an apply of the transaction already
+started (`"applied"`), so a plan is applied once. Otherwise it marks the
+apply as started and moves the expiry out. An applier or admin that writes
+state to a transaction marks its apply as started too.
 
 A transaction that holds state written by an apply, or whose apply
 started, may stand for resources that now exist. `abort` refuses it with
 409 and `"applied": "state"` or `"applied": "apply"`, unless
-`discard_state` is true and the caller is an applier or admin. The
-discarded state stays readable for 30 days. Such a transaction never
-expires either: once its time is up it is kept open, with its reservations,
-and its `attention` field says why.
+`discard_state` is true and the caller is an applier or admin. `commit`
+refuses one whose apply started but wrote no state with 409 and
+`"applied": "apply"`: check what exists, then discard it. Discarded state
+stays readable for 30 days; after that the state endpoint answers 410. Such
+a transaction never expires either: once its time is up it is kept open,
+with its reservations, and its `attention` field says why. A finished
+transaction's record is removed 400 days after it ended.
 
 ### Audit log
 
@@ -127,7 +142,14 @@ request settings, GitHub installations, `tofugraph unlock` and `tofugraph
 apply` comments) and these actions on its states, with the state and
 workspace as the target: `state.delete`, `state.prune`, `state.retention`,
 `state.force_unlock` (a lock released by a key that did not take it) and `tx.abort` (a transaction aborted by a key other
-than its owner, or with what an apply left discarded).
+than its owner, or with what an apply left discarded). A revision deleted by
+the daily retention run is recorded as `state.prune` by `retention`.
+
+A state object records each of these actions in its own outbox, in the same
+transaction as the change, and sends the outbox to the tenant's log before
+it answers. When the tenant cannot be reached, the change still succeeds and
+the state object sends the events again every minute until the tenant has
+them; each is recorded once. Its time is the time of the change.
 
 ## Searching resources
 

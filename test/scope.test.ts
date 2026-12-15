@@ -117,11 +117,17 @@ describe("keys limited to some states", () => {
       ["PUT", "/api/v1/tenants/acme/orchestration", {}],
       ["POST", "/api/v1/tenants/acme/github/install", { account: "someone" }],
       ["GET", "/api/v1/tenants/acme/audit"],
+      // Reading them is refused too: the pull request settings name the states each repository may use.
+      ["GET", "/api/v1/tenants/acme/retention"],
+      ["GET", "/api/v1/tenants/acme/orchestration"],
+      ["GET", "/api/v1/tenants/acme/agents"],
     ] as [string, string, unknown?][]) {
       const r = await call(method, path, k, body);
       expect(r.status, `${method} ${path}: ${r.text}`).toBe(403);
     }
-    expect((await call("GET", "/api/v1/tenants/acme/retention", k)).status).toBe(200);
+    for (const path of ["/api/v1/tenants/acme/retention", "/api/v1/tenants/acme/orchestration", "/api/v1/tenants/acme/agents"]) {
+      expect((await call("GET", path, keys.planner!)).status, path).toBe(200);
+    }
     expect((await call("GET", "/api/v1/states/acme/team-b-1/default", k)).status).toBe(403);
     expect((await call("GET", "/api/v1/states/acme/team-a-1/default", k)).status).toBe(200);
   });
@@ -205,6 +211,23 @@ describe("locks", () => {
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({ actor: `admin (${ids.admin})`, target: "team-a-2/default" });
     expect(events[0]!.detail).toContain("lock L3 held by applier");
+  });
+
+  it("treats a lock without a recorded holder as another key's", async () => {
+    // A lock taken before holders were recorded, written straight to the state object.
+    const ns = await mf.getDurableObjectNamespace("STATE");
+    const stub = ns.get(ns.idFromName("acme/team-a-1/default"));
+    const headers = { "x-tg-ref": JSON.stringify({ tenant: "acme", state: "team-a-1", workspace: "default" }), "x-tg-actor": "old", "x-tg-role": "planner" };
+    const taken = await stub.fetch("https://state/backend/lock", { method: "POST", headers, body: JSON.stringify(info("OLD")) });
+    expect(taken.status).toBe(200);
+    await taken.arrayBuffer();
+    // Its lock info is not enough to release it.
+    const held = await call("GET", "/acme/team-a-1/lock", keys.planner!);
+    expect(held.json.ID).toBe("OLD");
+    expect((await call("UNLOCK", "/acme/team-a-1/lock", keys.planner!, held.text)).status).toBe(403);
+    const before = (await audit()).filter((e) => e.action === "state.force_unlock").length;
+    expect((await call("UNLOCK", "/acme/team-a-1/lock", keys.applier!, held.text)).status).toBe(200);
+    expect((await audit()).filter((e) => e.action === "state.force_unlock")).toHaveLength(before + 1);
   });
 });
 

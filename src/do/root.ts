@@ -30,8 +30,12 @@ export interface GitHubApp {
   client_secret: string | null;
 }
 
-/** The kinds of single-use ticket: creating the App, installing it for a tenant, and confirming who links an installation. */
-export type TicketKind = "setup" | "install" | "authorize";
+/**
+ * The kinds of single-use ticket: creating the App, installing it for a
+ * tenant, signing in to show who links an installation, and confirming the
+ * link once they have.
+ */
+export type TicketKind = "setup" | "install" | "authorize" | "confirm";
 
 export interface Installation {
   id: number;
@@ -117,6 +121,12 @@ export class RootDO extends DurableObject<Env> {
     return secret;
   }
 
+  /** Returns the data (JSON) of a valid ticket by the SHA-256 of its secret, without using it up. */
+  async ticketByHash(hash: string, kind: TicketKind): Promise<string | null> {
+    const t = this.sql.exec<{ data: string; expires_at: number }>("SELECT data, expires_at FROM tickets WHERE hash = ? AND kind = ?", hash, kind).toArray()[0];
+    return t && t.expires_at >= Date.now() ? t.data : null;
+  }
+
   /** Returns a ticket's data (JSON) if it is valid, and deletes it when consume is set. */
   async takeTicket(secret: string, kind: TicketKind, consume: boolean): Promise<string | null> {
     const hash = await sha256Hex(secret);
@@ -126,10 +136,17 @@ export class RootDO extends DurableObject<Env> {
     return t.data;
   }
 
-  async saveGitHubApp(app: GitHubApp, actor: string): Promise<void> {
+  /**
+   * Saves the App that GitHub created. replace is the id of the App it
+   * replaces, as it was when the setup link was made, or null: an App that
+   * is not the one the person agreed to replace is kept.
+   */
+  async saveGitHubApp(app: GitHubApp, actor: string, replace: number | null): Promise<{ ok: true } | { error: string }> {
     const key = await this.sealer.sealText(app.private_key);
     const secret = await this.sealer.sealText(app.webhook_secret);
     const clientSecret = app.client_secret === null ? null : await this.sealer.sealText(app.client_secret);
+    const cur = this.sql.exec<{ app_id: number }>("SELECT app_id FROM github_app WHERE id = 1").toArray()[0];
+    if (cur && cur.app_id !== replace) return { error: "a GitHub App was set up since this link was made" };
     this.sql.exec(
       `INSERT INTO github_app (id, app_id, slug, owner, html_url, public_url, private_key, webhook_secret, client_id, client_secret, created_at, created_by)
        VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -140,6 +157,7 @@ export class RootDO extends DurableObject<Env> {
     );
     // Installations belong to the App; a new App starts without any.
     this.sql.exec("DELETE FROM installations");
+    return { ok: true };
   }
 
   async gitHubApp(): Promise<GitHubApp | null> {
@@ -170,12 +188,39 @@ export class RootDO extends DurableObject<Env> {
     };
   }
 
-  /** Links an installation to a tenant. Refuses an installation that another tenant already has. */
-  async linkInstallation(id: number, tenant: string, account: string): Promise<{ ok: true } | { error: string }> {
-    const cur = this.sql.exec<{ tenant: string }>("SELECT tenant FROM installations WHERE id = ?", id).toArray()[0];
-    if (cur && cur.tenant !== tenant) return { error: `this installation already belongs to tenant ${cur.tenant}` };
-    if (!cur) this.sql.exec("INSERT INTO installations (id, tenant, account, created_at) VALUES (?, ?, ?, ?)", id, tenant, account, Date.now());
-    return { ok: true };
+  /**
+   * Links the installation that a confirm ticket names to the tenant of its
+   * install ticket, and uses up both, in one step: of two requests with the
+   * same tickets, one links and the other is refused. bind is the SHA-256 of
+   * the browser's link cookie, which must be the one that started the
+   * sign-in; app_id the App that signed the person in, which must still be
+   * this server's.
+   */
+  async completeLink(
+    confirm: string,
+    bind: string,
+  ): Promise<{ tenant: string; account: string; user: string; actor: string; installation_id: number } | { error: string; status: number }> {
+    const hash = await sha256Hex(confirm);
+    const now = Date.now();
+    let out!: { tenant: string; account: string; user: string; actor: string; installation_id: number } | { error: string; status: number };
+    this.ctx.storage.transactionSync(() => {
+      const c = this.sql.exec<{ data: string; expires_at: number }>("SELECT data, expires_at FROM tickets WHERE hash = ? AND kind = 'confirm'", hash).toArray()[0];
+      if (!c || c.expires_at < now) return void (out = { error: "this link has expired", status: 400 });
+      const d = JSON.parse(c.data) as { install: string; installation_id: number; account: string; user: string; bind: string; app_id: number };
+      if (d.bind !== bind) return void (out = { error: "this link was opened in another browser", status: 403 });
+      const app = this.sql.exec<{ app_id: number }>("SELECT app_id FROM github_app WHERE id = 1").toArray()[0];
+      if (!app || app.app_id !== d.app_id) return void (out = { error: "the GitHub App was replaced since you signed in", status: 409 });
+      const i = this.sql.exec<{ data: string; expires_at: number }>("SELECT data, expires_at FROM tickets WHERE hash = ? AND kind = 'install'", d.install).toArray()[0];
+      if (!i || i.expires_at < now) return void (out = { error: "this link has expired", status: 400 });
+      const t = JSON.parse(i.data) as { tenant: string; actor: string; account: string };
+      if (t.account.toLowerCase() !== d.account.toLowerCase()) return void (out = { error: "this link is for another account", status: 403 });
+      const cur = this.sql.exec<{ tenant: string }>("SELECT tenant FROM installations WHERE id = ?", d.installation_id).toArray()[0];
+      if (cur && cur.tenant !== t.tenant) return void (out = { error: `this installation already belongs to tenant ${cur.tenant}`, status: 409 });
+      if (!cur) this.sql.exec("INSERT INTO installations (id, tenant, account, created_at) VALUES (?, ?, ?, ?)", d.installation_id, t.tenant, d.account, now);
+      this.sql.exec("DELETE FROM tickets WHERE hash IN (?, ?)", hash, d.install);
+      out = { tenant: t.tenant, account: d.account, user: d.user, actor: t.actor, installation_id: d.installation_id };
+    });
+    return out;
   }
 
   async installationTenant(id: number): Promise<string | null> {

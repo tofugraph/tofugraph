@@ -143,6 +143,15 @@ function link(text: string, url: string | null): string {
   return url ? `[${text}](${url})` : text;
 }
 
+/**
+ * Shows text that came from a run, such as an error, as inline code, so that
+ * it cannot add links, mentions or formatting to the comment.
+ */
+function inlineCode(text: string, max: number): string {
+  const t = text.replace(/`/g, "'").replace(/\s+/g, " ").trim().slice(0, max);
+  return t ? `\` ${t} \`` : "(no reason given)";
+}
+
 function heldLines(held: HeldTx[]): string[] {
   if (!held.length) return [];
   const lines = [
@@ -152,7 +161,7 @@ function heldLines(held: HeldTx[]): string[] {
   for (const h of held) {
     const ref = `${h.tenant}/${h.state}/${h.workspace}`;
     lines.push(
-      `- ${h.project} (${h.state}/${h.workspace}), transaction \`${h.tx_id}\`: ${h.why.replace(/\s+/g, " ").slice(0, 400)}. ` +
+      `- ${h.project} (${h.state}/${h.workspace}), transaction \`${h.tx_id}\`: ${inlineCode(h.why, 400)}. ` +
         `Commit: \`tofugraph tx commit ${h.tx_id} --state ${ref}\`. Discard: \`tofugraph tx abort ${h.tx_id} --state ${ref} --discard-state\`.`,
     );
   }

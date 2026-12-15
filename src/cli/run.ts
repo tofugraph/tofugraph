@@ -200,6 +200,8 @@ export class Runner {
     try {
       tx = await this.commit(txId);
     } catch (e) {
+      // An apply that wrote no state left nothing to commit; the server's message says what to check.
+      if (e instanceof ApiError && e.status === 409 && e.applied === "apply") throw new Error(`could not commit transaction ${txId}:\n${e.message}`);
       if (e instanceof ApiError && e.status === 409) throw new Error(`could not commit transaction ${txId}:\n${e.message}\n${kept}`);
       throw new Error(`committing transaction ${txId}: ${(e as Error).message}\n${kept}`);
     }

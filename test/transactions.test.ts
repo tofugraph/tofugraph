@@ -3,6 +3,7 @@
 
 import type { Miniflare } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
 import { ROOT_KEY, startServer } from "./server";
 import { until } from "./harness";
 
@@ -13,10 +14,10 @@ interface Res {
 }
 
 function client(url: () => string) {
-  return async (method: string, path: string, key: string, body?: unknown): Promise<Res> => {
+  return async (method: string, path: string, key: string, body?: unknown, headers: Record<string, string> = {}): Promise<Res> => {
     const r = await fetch(url() + path, {
       method,
-      headers: { authorization: `Bearer ${key}` },
+      headers: { authorization: `Bearer ${key}`, ...headers },
       body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
     });
     const text = await r.text();
@@ -29,6 +30,8 @@ function client(url: () => string) {
     return { status: r.status, text, json };
   };
 }
+
+const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 
 function stateFile(serial: number, values: Record<string, string>) {
   return {
@@ -131,18 +134,54 @@ describe("transaction owners", () => {
     expect((await call("POST", T(t.json.id, "/abort"), keys.admin!, {})).status).toBe(200);
   });
 
+  it("cannot be reached from another workspace, another tenant or with internal headers", async () => {
+    // The same id names no transaction in another workspace of the state.
+    expect((await call("GET", `/api/v1/states/acme/s/w2/transactions/${tx}`, keys.admin!)).status).toBe(404);
+    expect((await call("GET", "/acme/s/w2", `${keys.applier!}#${tx}`)).status).toBe(404);
+    expect((await call("GET", `/api/v1/states/acme/s/w2/transactions/${tx}/plan`, keys.admin!)).status).toBe(404);
+    // A key of another tenant, even its admin, reaches nothing in this one.
+    expect((await call("POST", "/api/v1/tenants", ROOT_KEY, { name: "other" })).status).toBe(201);
+    const foreign = (await call("POST", "/api/v1/tenants/other/keys", ROOT_KEY, { name: "admin", role: "admin" })).json.secret;
+    for (const [method, path, body] of [
+      ["GET", T(tx)],
+      ["GET", T(tx, "/plan")],
+      ["PUT", T(tx, "/plan"), "REPLACED"],
+      ["POST", T(tx, "/abort"), {}],
+      ["POST", T(tx, "/commit"), {}],
+      ["GET", "/acme/s"],
+    ] as [string, string, unknown?][]) {
+      expect((await call(method, path, foreign, body)).status, `${method} ${path}`).toBe(403);
+    }
+    expect((await call("GET", "/acme/s", `${foreign}#${tx}`)).status).toBe(403);
+    // Internal headers a client sends do not make another key the owner, or raise its role.
+    const owner = (await call("GET", "/api/v1/whoami", keys.planner!)).json.id;
+    const forged = { "x-tg-principal": owner, "x-tg-role": "admin", "x-tg-bound-tx": tx };
+    expect((await call("GET", T(tx, "/plan"), keys.planner2!, undefined, forged)).status).toBe(403);
+    expect((await call("PUT", T(tx, "/plan"), keys.planner2!, "REPLACED", forged)).status).toBe(403);
+    expect((await call("GET", "/acme/s", `${keys.planner2!}#${tx}`, undefined, forged)).status).toBe(403);
+    // Nor do they bind a key to a transaction: an applier still reaches the live state.
+    expect((await call("GET", "/acme/s", keys.applier!, undefined, { "x-tg-bound-tx": tx })).status).toBe(200);
+    expect((await call("GET", T(tx, "/plan"), keys.applier!)).text).toBe("PLAN-1");
+  });
+
   it("freezes the plan and the intent", async () => {
     const t = await call("POST", S("/transactions"), keys.planner!, {});
     const id = t.json.id;
-    expect((await call("POST", T(id, "/freeze"), keys.admin!, {})).status).toBe(409); // no plan yet
+    const intentSha = sha256(JSON.stringify(["terraform_data.b"]));
+    // Both digests are required.
+    expect((await call("POST", T(id, "/freeze"), keys.admin!, {})).status).toBe(400);
+    expect((await call("POST", T(id, "/freeze"), keys.admin!, { plan_sha256: "0".repeat(64) })).status).toBe(400);
+    expect((await call("POST", T(id, "/freeze"), keys.admin!, { plan_sha256: "0".repeat(64), intent_sha256: intentSha })).status).toBe(409); // no plan yet
     expect((await call("PUT", T(id, "/intent"), keys.planner!, { addresses: ["terraform_data.b"] })).status).toBe(200);
     const saved = await call("PUT", T(id, "/plan"), keys.planner!, "PLAN-2");
     const sha = saved.json.plan_sha256;
     expect(sha).toMatch(/^[0-9a-f]{64}$/);
-    expect((await call("POST", T(id, "/freeze"), keys.applier!, {})).status).toBe(403);
-    expect((await call("POST", T(id, "/freeze"), keys.admin!, { plan_sha256: "0".repeat(64) })).status).toBe(409);
-    const frozen = await call("POST", T(id, "/freeze"), keys.admin!, { plan_sha256: sha });
-    expect(frozen.status).toBe(200);
+    expect((await call("POST", T(id, "/freeze"), keys.applier!, { plan_sha256: sha, intent_sha256: intentSha })).status).toBe(403);
+    expect((await call("POST", T(id, "/freeze"), keys.admin!, { plan_sha256: "0".repeat(64), intent_sha256: intentSha })).status).toBe(409);
+    // The intent must be the one the run planned: here someone else's change to it is refused.
+    expect((await call("POST", T(id, "/freeze"), keys.admin!, { plan_sha256: sha, intent_sha256: sha256(JSON.stringify(["terraform_data.a"])) })).status).toBe(409);
+    const frozen = await call("POST", T(id, "/freeze"), keys.admin!, { plan_sha256: sha, intent_sha256: intentSha });
+    expect(frozen.status, frozen.text).toBe(200);
     expect(frozen.json.frozen).toBe(true);
     // Nobody can replace the plan or the intent now, and the owner can no longer change the transaction.
     for (const key of [keys.planner!, keys.applier!, keys.admin!]) {
@@ -182,8 +221,11 @@ describe("a transaction that an apply may have changed", () => {
     const id = await open(["terraform_data.a", "terraform_data.n"]);
     // The apply writes a state with a new resource n.
     expect((await call("POST", "/acme/s", `${keys.applier!}#${id}`, stateFile(2, { a: "a2", b: "b1", n: "new" }))).status).toBe(200);
-    // The owner (a planner), an applier and an admin are all refused: the apply may have changed resources.
-    for (const key of [keys.planner!, keys.applier!, keys.admin!]) {
+    // An applier's write starts the apply and freezes the transaction, so its owner, a planner, can no longer change it.
+    expect((await call("POST", T(id, "/abort"), keys.planner!, { reason: "a newer commit was pushed" })).status).toBe(403);
+    expect((await call("GET", T(id), keys.viewer!)).json.apply_started_at).not.toBeNull();
+    // An applier and an admin are refused too: the apply may have changed resources.
+    for (const key of [keys.applier!, keys.admin!]) {
       const r = await call("POST", T(id, "/abort"), key, { reason: "a newer commit was pushed" });
       expect(r.status, r.text).toBe(409);
     }
@@ -234,6 +276,71 @@ describe("a transaction that an apply may have changed", () => {
     expect(c.status, c.text).toBe(200);
     expect(c.json.status).toBe("committed");
   });
+
+  it("starts an apply once", async () => {
+    const id = await open(["terraform_data.b"]);
+    expect((await call("POST", T(id, "/applying"), keys.applier!, {})).status).toBe(200);
+    const again = await call("POST", T(id, "/applying"), keys.applier!, {});
+    expect(again.status).toBe(409);
+    expect(again.json.applied).toBe("apply");
+    // An apply that wrote no state is not committed: what it changed would be lost.
+    const c = await call("POST", T(id, "/commit"), keys.applier!, {});
+    expect(c.status).toBe(409);
+    expect(c.json.applied).toBe("apply");
+    const t = (await call("GET", T(id), keys.viewer!)).json;
+    expect(t).toMatchObject({ status: "open", applied: "apply", intent: ["terraform_data.b"] });
+    // Once someone made sure it changed nothing, an applier discards it; there is no state to read.
+    expect((await call("POST", T(id, "/abort"), keys.applier!, { discard_state: true })).status).toBe(200);
+    expect((await call("GET", T(id, "/state"), keys.applier!)).status).toBe(410);
+  });
+
+  it("does not take state written before its apply as the apply's", async () => {
+    const id = await open(["terraform_data.b"]);
+    // Its owner, a planner, writes a state of its own into the transaction.
+    expect((await call("POST", "/acme/s", `${keys.planner!}#${id}`, stateFile(5, { a: "a4", b: "planner" }))).status).toBe(200);
+    expect((await call("GET", T(id), keys.viewer!)).json).toMatchObject({ apply_started_at: null, applied: null });
+    // Such a transaction is neither frozen for an apply nor applied.
+    const saved = await call("PUT", T(id, "/plan"), keys.planner!, "PLAN-3");
+    const digests = { plan_sha256: saved.json.plan_sha256, intent_sha256: sha256(JSON.stringify(["terraform_data.b"])) };
+    expect((await call("POST", T(id, "/freeze"), keys.admin!, digests)).status).toBe(409);
+    expect((await call("POST", T(id, "/applying"), keys.applier!, {})).status).toBe(409);
+    expect((await call("GET", T(id), keys.viewer!)).json).toMatchObject({ apply_started_at: null, frozen: false });
+    // Its owner may still drop it.
+    expect((await call("POST", T(id, "/abort"), keys.planner!, {})).status).toBe(200);
+    expect((await call("GET", S(), keys.viewer!)).json.revision).toBe(3);
+  });
+
+  it("answers a repeated commit with the committed transaction", async () => {
+    const id = await open(["terraform_data.b"]);
+    expect((await call("POST", T(id, "/applying"), keys.applier!, {})).status).toBe(200);
+    expect((await call("POST", "/acme/s", `${keys.applier!}#${id}`, stateFile(6, { a: "a4", b: "b6" }))).status).toBe(200);
+    const first = await call("POST", T(id, "/commit"), keys.applier!, {});
+    expect(first.status, first.text).toBe(200);
+    const second = await call("POST", T(id, "/commit"), keys.applier!, {});
+    expect(second.status, second.text).toBe(200);
+    expect(second.json).toMatchObject({ status: "committed", revision: first.json.revision });
+    expect((await call("GET", T(id, "/state"), keys.applier!)).text).toContain('"b6"');
+  });
+
+  it("refuses a transaction that began before its state was deleted and written again", async () => {
+    const G = (rest = "") => `/api/v1/states/acme/gen/default${rest}`;
+    expect((await call("POST", "/acme/gen", keys.applier!, stateFile(1, { a: "a1" }))).status).toBe(200);
+    const id = (await call("POST", G("/transactions"), keys.planner!, {})).json.id;
+    expect((await call("PUT", G(`/transactions/${id}/intent`), keys.planner!, { addresses: ["terraform_data.n"] })).status).toBe(200);
+    expect((await call("DELETE", "/acme/gen", keys.admin!)).status).toBe(200);
+    // Written again, with another lineage, past the revision the transaction began at.
+    for (const serial of [1, 2]) {
+      const r = await call("POST", "/acme/gen", keys.applier!, { ...stateFile(serial, { x: `x${serial}` }), lineage: "L2" });
+      expect(r.status, r.text).toBe(200);
+    }
+    const start = await call("POST", G(`/transactions/${id}/applying`), keys.applier!, {});
+    expect(start.status, start.text).toBe(409);
+    expect(start.json.deleted).toBe(true);
+    expect((await call("PUT", G(`/transactions/${id}/intent`), keys.planner!, { addresses: ["terraform_data.n"] })).status).toBe(409);
+    expect((await call("POST", "/acme/gen", `${keys.applier!}#${id}`, { ...stateFile(3, { x: "x2", n: "new" }), lineage: "L2" })).status).toBe(200);
+    expect((await call("POST", G(`/transactions/${id}/commit`), keys.applier!, {})).status).toBe(409);
+    expect(JSON.parse((await call("GET", "/acme/gen", keys.admin!)).text).resources.map((r: { name: string }) => r.name)).toEqual(["x"]);
+  });
 });
 
 describe("expiry", () => {
@@ -271,5 +378,18 @@ describe("expiry", () => {
     const c = await call("POST", T(applied, "/commit"), keys.applier!, {});
     expect(c.status, c.text).toBe(200);
     expect((await call("GET", S(), keys.viewer!)).json.revision).toBe(2);
+  });
+
+  it("records what the alarm prunes in the tenant's audit log", async () => {
+    for (const serial of [3, 4]) expect((await call("POST", "/acme/s", keys.applier!, stateFile(serial, { a: `a${serial}`, b: "b1" }))).status).toBe(200);
+    expect((await call("PUT", "/api/v1/tenants/acme/retention", keys.admin!, { keep_versions: 1 })).status).toBe(200);
+    // A transaction that expires sets the alarm, which also applies the retention policy.
+    expect((await call("POST", S("/transactions"), keys.planner!, {})).status).toBe(201);
+    const event = await until(
+      "the prune in the audit log",
+      async () => ((await call("GET", "/api/v1/tenants/acme/audit", keys.admin!)).json.events as { actor: string; action: string; target: string; detail: string }[]).find((e) => e.action === "state.prune"),
+      20_000,
+    );
+    expect(event).toMatchObject({ actor: "retention", target: "s/default", detail: '{"keep_versions":1}; deleted 3 revisions' });
   });
 });

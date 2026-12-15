@@ -18,6 +18,8 @@ export interface Env {
   TOFUGRAPH_CLAIM_TIMEOUT_SECONDS?: string;
   /** Seconds before a webhook delivery that failed is tried again; doubles with each attempt. Default 60. */
   TOFUGRAPH_EVENT_RETRY_SECONDS?: string;
+  /** Seconds a running pull request run may go without a heartbeat before it fails. Default 600. */
+  TOFUGRAPH_HEARTBEAT_TIMEOUT_SECONDS?: string;
   /** GitHub web URL, for GitHub Enterprise Server. Default https://github.com. */
   TOFUGRAPH_GITHUB_URL?: string;
   /** GitHub REST API URL. Default https://api.github.com. */

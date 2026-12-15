@@ -52,9 +52,22 @@ You need Node.js 22.19 or later, git and a Cloudflare account.
    ```
 
    `deploy` uploads the Worker, creates its Durable Objects, turns on its
-   `workers.dev` URL, and prints a root key once. Run it again to upgrade; the
-   root key and encryption key are kept. Set `CLOUDFLARE_ACCOUNT_ID` if the
-   token can see more than one account.
+   `workers.dev` URL, and prints a root key once. Set `CLOUDFLARE_ACCOUNT_ID`
+   if the token can see more than one account.
+
+   To upgrade, update the clone and build it again before deploying, since
+   `deploy` uploads what the last build left in `dist/`:
+
+   ```sh
+   git pull
+   npm ci
+   npm run build
+   tofugraph deploy
+   ```
+
+   The root key and encryption key are kept. Then print the pull request
+   workflow again for each repository that uses it (see
+   [docs/pull-requests.md](docs/pull-requests.md)).
 
 3. Create a tenant and an API key:
 

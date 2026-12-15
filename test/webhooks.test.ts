@@ -47,13 +47,17 @@ describe.skipIf(!BIN)("webhook deliveries", () => {
     Object.assign(gh.pulls.get(1)!, { state: "closed" });
     await gh.webhook(h.url, "pull_request", gh.pullEvent("closed", 1));
     await sleep(1500);
+    const from = gh.requests.length;
     gh.outage = false;
     await until("the push and the close handled", async () => {
       const runs = await h.runsOf(1);
       const open = await h.api<{ transactions: unknown[] }>("GET", "/api/v1/states/acme/app/default/transactions?status=open", h.adminKey);
-      // The push planned w2, then the close discarded that plan.
-      return runs.some((r) => r.sha === "w2") && runs.every((r) => !["waiting", "dispatched", "running"].includes(r.status)) && open.body.transactions.length === 0;
+      // The push is handled first: it finds the pull request closed by now, so it plans nothing, and the close
+      // discards what was left.
+      const asked = gh.requests.slice(from).includes("GET /repos/acme/infra/pulls/1");
+      return asked && runs.every((r) => !["waiting", "dispatched", "running"].includes(r.status)) && open.body.transactions.length === 0;
     });
+    expect((await h.runsOf(1)).filter((r) => r.sha === "w2")).toEqual([]);
     const later = await h.runsOf(1);
     await sleep(2500);
     // Nothing reopened the pull request afterwards.
