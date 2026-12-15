@@ -17,8 +17,10 @@ running the unmodified `tofu` or `terraform` binary.
    writes are kept in the transaction instead of the state. A password
    with a `#` that is not followed by a transaction id gets 400.
 3. **Reserve.** The CLI reads the plan with `tofu show -json` and sends the
-   addresses of the instances it creates, updates, deletes, replaces or moves
-   (its *intent*). Data source reads are left out. The server refuses the
+   addresses of the instances it creates, updates, deletes, replaces, moves
+   or imports (its *intent*). Data source reads are left out. Whether the
+   plan changes anything at all comes from the plan's exit code, so a plan
+   that only changes root outputs is applied too, with an empty intent. The server refuses the
    intent with 409 if another open transaction has reserved one of these
    addresses, or if a commit since the base changed one of them. Otherwise
    the addresses are reserved for this transaction.

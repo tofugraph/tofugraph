@@ -12,8 +12,20 @@ export interface PlanSummary {
   add: number;
   change: number;
   destroy: number;
-  /** Instance addresses the plan reserved; 0 means no changes. */
+  /** Instances the plan imports. */
+  import?: number;
+  /** Root outputs the plan changes. */
+  outputs?: number;
+  /** Instance addresses the plan reserved. */
   instances: number;
+  /** Whether the plan changes anything. Runners that do not say are judged by instances. */
+  changes?: boolean;
+}
+
+/** Whether a reported plan has anything to apply. */
+export function planHasChanges(s: PlanSummary | null | undefined): boolean {
+  if (!s) return false;
+  return typeof s.changes === "boolean" ? s.changes : s.instances > 0;
 }
 
 export interface RunView {
@@ -77,8 +89,11 @@ function fence(text: string): string {
 
 function summaryText(s: PlanSummary | null): string {
   if (!s) return "";
-  if (!s.instances) return "no changes";
-  return `+${s.add} ~${s.change} -${s.destroy}`;
+  if (!planHasChanges(s)) return "no changes";
+  let t = `+${s.add} ~${s.change} -${s.destroy}`;
+  if (s.import) t += `, ${s.import} to import`;
+  if (s.outputs) t += `, ${s.outputs} ${s.outputs === 1 ? "output" : "outputs"} changed`;
+  return t;
 }
 
 export function planCell(r: RunView | null): string {
@@ -100,7 +115,7 @@ export function planCell(r: RunView | null): string {
 }
 
 export function hasChanges(p: ProjectView): boolean {
-  return p.plan?.status === "succeeded" && !!p.plan.summary?.instances;
+  return p.plan?.status === "succeeded" && planHasChanges(p.plan.summary);
 }
 
 export function applyCell(p: ProjectView, mode: ApplyMode): string {

@@ -27,7 +27,7 @@ import {
   type RepoConfig,
   type RunnerKind,
 } from "../lib/orch/config";
-import { renderComment, statuses, tail, type CommentInput, type HeldTx, type PlanSummary, type ProjectView, type RunStatus, type RunView } from "../lib/orch/render";
+import { planHasChanges, renderComment, statuses, tail, type CommentInput, type HeldTx, type PlanSummary, type ProjectView, type RunStatus, type RunView } from "../lib/orch/render";
 import type { GitHubApp } from "./root";
 
 export const ORCH_SCHEMA = `
@@ -627,7 +627,7 @@ export class Orchestrator {
     const { pull } = this.upsertPull(installation, repo, pr);
     const cfg = this.config(pull);
     if (pr.merged && cfg?.apply === "on_merge") {
-      const ready = this.views(pull).filter((v) => v.plan?.status === "succeeded" && v.plan.summary?.instances && !v.apply);
+      const ready = this.views(pull).filter((v) => v.plan?.status === "succeeded" && planHasChanges(v.plan.summary) && !v.apply);
       this.savePull(pull);
       if (ready.length) {
         // A merge applies only what a comment could have: the person who merged must be allowed to apply, and the requirements met.
@@ -714,7 +714,7 @@ export class Orchestrator {
     const views = this.views(pull).filter((v) => selected.projects.some((p) => p.name === v.name));
     const notPlanned = views.filter((v) => v.plan?.status !== "succeeded").map((v) => v.name);
     if (notPlanned.length) return refuse(`these projects have no successful plan at ${pull.head_sha.slice(0, 7)}: ${notPlanned.join(", ")}.`);
-    const todo = views.filter((v) => v.plan!.summary?.instances && v.apply?.status !== "succeeded");
+    const todo = views.filter((v) => planHasChanges(v.plan!.summary) && v.apply?.status !== "succeeded");
     if (!todo.length) return refuse("there is nothing to apply.");
     const teams = this.central().apply_teams;
     if (teams.length && !(await this.inTeams(gh, teams, user))) return refuse(`it needs membership of ${teams.join(" or ")}.`);
@@ -970,7 +970,7 @@ export class Orchestrator {
       if (r.command !== "plan" || (names && !names.has(r.project))) continue;
       if (r.tx_id && (applying.has(r.tx_id) || applied.has(r.tx_id))) continue;
       // Only unfinished plans and plans with changes can hold an open transaction.
-      const holds = ACTIVE.includes(r.status) || (r.status === "succeeded" && !!r.summary && (JSON.parse(r.summary) as PlanSummary).instances > 0);
+      const holds = ACTIVE.includes(r.status) || (r.status === "succeeded" && !!r.summary && planHasChanges(JSON.parse(r.summary) as PlanSummary));
       if (!holds) continue;
       r.status = "cancelled";
       r.error = why;
@@ -1302,7 +1302,7 @@ export class Orchestrator {
         if (r.command === "plan" && r.tx_id) await this.abortTx(pull, r, r.tx_id, "the run was cancelled");
         return { status: r.status };
       }
-      if (r.command === "plan" && rep.ok && rep.summary?.instances && r.tx_id) {
+      if (r.command === "plan" && rep.ok && planHasChanges(rep.summary) && r.tx_id) {
         // Freeze the plan the run saved, so that what is approved is what is applied.
         const sha = typeof rep.plan_sha256 === "string" ? rep.plan_sha256 : null;
         const res = await this.stateCall(this.stateRef(JSON.parse(r.project_json) as Project), "POST", `transactions/${encodeURIComponent(r.tx_id)}/freeze`, { plan_sha256: sha });

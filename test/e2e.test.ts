@@ -233,6 +233,26 @@ for (const { name, bin } of BINARIES) {
       const live = await fetch(`${url}/acme/${state}`, { headers: { authorization: `Bearer ${keys.applier!}` } });
       expect(await live.text()).toContain("theirs");
     });
+
+    it("applies plans that only import or only change outputs", async () => {
+      const state = `${name}-tx3`;
+      const cli = { TOFUGRAPH_URL: url, TOFUGRAPH_API_KEY: keys.applier!, TF_CMD: tf };
+      const w = await workdir(tf, state);
+      ok(await run(process.execPath, [CLI, "apply", "--auto-approve", "--state", `acme/${state}`], w.dir, cli));
+      // Only an import: no instance is created, changed or deleted.
+      writeFileSync(join(w.dir, "main.tf"), CONFIG + 'resource "terraform_data" "z" {}\nimport {\n  to = terraform_data.z\n  id = "abc"\n}\n');
+      const imported = ok(await run(process.execPath, [CLI, "apply", "--auto-approve", "--state", `acme/${state}`], w.dir, cli));
+      expect(imported.stderr).toMatch(/reserves 1 planned changes/);
+      expect(imported.stderr).toMatch(/committed transaction \S+ as revision 2/);
+      expect(ok(await run(tf, ["state", "list"], w.dir, w.env)).stdout).toContain("terraform_data.z");
+      // Only a new output.
+      writeFileSync(join(w.dir, "main.tf"), CONFIG + 'resource "terraform_data" "z" {}\noutput "extra" { value = "x" }\n');
+      const output = ok(await run(process.execPath, [CLI, "apply", "--auto-approve", "--state", `acme/${state}`], w.dir, cli));
+      expect(output.stderr).toMatch(/committed transaction \S+ as revision 3/);
+      expect(JSON.parse(ok(await run(tf, ["output", "-json"], w.dir, w.env)).stdout).extra.value).toBe("x");
+      const again = ok(await run(process.execPath, [CLI, "apply", "--auto-approve", "--state", `acme/${state}`], w.dir, cli));
+      expect(again.stderr).toContain("no changes to apply");
+    });
   });
 }
 
