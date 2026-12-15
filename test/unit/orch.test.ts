@@ -129,4 +129,47 @@ describe("rendering", () => {
     expect(body.length).toBeLessThan(65_536);
     expect(tail("one\ntwo\nthree", 8)).toBe("... (8 characters cut)\nthree");
   });
+
+  it("stays under GitHub's limit with many outputs, leaving out the ones that do not fit", () => {
+    const projects = Array.from({ length: 200 }, (_, i) => ({ ...view({ output: "y".repeat(5_000) }), name: `project-${i}` }));
+    const body = renderComment({ sha: "abc", apply: "before_merge", projects, note: null, configError: null });
+    expect(body.length).toBeLessThanOrEqual(65_536);
+    expect(body).toMatch(/\d+ more outputs were left out to fit GitHub's comment limit/);
+    expect(body).toContain("| project-199 |");
+    // Every output that is shown is complete markdown.
+    expect(body.split("<details>").length).toBe(body.split("</details>").length);
+    const huge = Array.from({ length: 2_000 }, (_, i) => ({ ...view(null), name: `p${"x".repeat(40)}${i}` }));
+    expect(renderComment({ sha: "abc", apply: "before_merge", projects: huge, note: null, configError: null }).length).toBeLessThanOrEqual(65_536);
+  });
+
+  it("stays under the limit on every branch, keeping the closing notes whole", () => {
+    const base = { sha: "abc", apply: "before_merge" as const, projects: [] as ProjectView[], note: null, configError: null };
+    const configError = renderComment({ ...base, configError: "unknown key @org/team [x](https://example.com) " + "k".repeat(100_000) });
+    expect(configError.length).toBeLessThanOrEqual(65_536);
+    expect(configError).toContain("The configuration could not be read: ` unknown key @org/team [x](https://example.com) kkk");
+    const held = Array.from({ length: 500 }, (_, i) => ({ tx_id: `tx${i}`, project: `p${i}`, tenant: "acme", state: "s".repeat(60), workspace: "default", why: "w".repeat(1_000) }));
+    const many = renderComment({ ...base, held, note: "n".repeat(70_000) });
+    expect(many.length).toBeLessThanOrEqual(65_536);
+    expect(many).toContain("- and 490 more transactions;");
+    expect(many).toContain("(note cut to fit)");
+    expect(many).toContain("No project changed at abc.");
+    // A table too long to fit is cut, but the notes after it are kept.
+    const huge = Array.from({ length: 2_000 }, (_, i) => ({ ...view({ output: "y".repeat(5_000), summary: { add: 1, change: 0, destroy: 0, instances: 1 } }), name: `p${"x".repeat(100)}${i}` }));
+    const cut = renderComment({ ...base, projects: huge });
+    expect(cut.length).toBeLessThanOrEqual(65_536);
+    expect(cut).toContain("(cut to fit GitHub's comment limit)");
+    expect(cut).toMatch(/2000 more outputs were left out to fit GitHub's comment limit; see the runs' logs\.\n\nComment `tofugraph apply` to apply these plans, or `tofugraph help` for more\.$/);
+  });
+
+  it("budgets outputs after escaping their code fences", () => {
+    // Escaping makes every run of three backticks one character longer; outputs made of them must still fit whole.
+    const projects = Array.from({ length: 3 }, (_, i) => ({ ...view({ output: "```".repeat(40_000) }), name: `p${i}` }));
+    const body = renderComment({ sha: "abc", apply: "before_merge", projects, note: null, configError: null });
+    expect(body.length).toBeLessThanOrEqual(65_536);
+    expect(body).not.toContain("(cut to fit GitHub's comment limit)");
+    expect(body.split("<details>").length).toBe(4);
+    expect(body.split("</details>").length).toBe(4);
+    // No run of three backticks is left inside an output.
+    for (const block of body.split("<details>").slice(1)) expect(block.slice(block.indexOf("```\n") + 4, block.lastIndexOf("\n```"))).not.toContain("```");
+  });
 });
