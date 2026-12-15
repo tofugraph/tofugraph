@@ -35,7 +35,7 @@ export class FakeGitHub {
   readonly appKey = generateKeyPairSync("rsa", { modulusLength: 2048 });
   private readonly oidcKey = generateKeyPairSync("rsa", { modulusLength: 2048 });
   readonly webhookSecret = randomBytes(16).toString("hex");
-  readonly repo = { full_name: "acme/infra", id: 100 };
+  readonly repo = { full_name: "acme/infra", id: 100, default_branch: "main" };
   readonly installation = 7;
   /** .tofugraph.yml by commit. */
   configs = new Map<string, string>();
@@ -125,7 +125,7 @@ export class FakeGitHub {
         repository_id: u.searchParams.get("repo_id") ?? String(this.repo.id),
         repository_owner: "acme",
         run_id: String(this.nextRun++),
-        workflow_ref: `${this.repo.full_name}/.github/workflows/${u.searchParams.get("workflow") ?? "tofugraph.yml"}@refs/heads/main`,
+        workflow_ref: `${this.repo.full_name}/.github/workflows/${u.searchParams.get("workflow") ?? "tofugraph.yml"}@refs/heads/${u.searchParams.get("ref") ?? "main"}`,
         event_name: "workflow_dispatch",
       };
       return this.send(res, 200, { value: this.jwt(claims) });
@@ -153,7 +153,7 @@ export class FakeGitHub {
       }
       return this.send(res, 200, { id: this.installation, account: { login: "acme" } });
     }
-    if (!path.startsWith(`/repos/${this.repo.full_name}/`)) return this.send(res, 404, { message: "Not Found" });
+    if (path !== `/repos/${this.repo.full_name}` && !path.startsWith(`/repos/${this.repo.full_name}/`)) return this.send(res, 404, { message: "Not Found" });
     const rest = path.slice(`/repos/${this.repo.full_name}`.length);
     if ((r = /^\/tarball\/([^/]+)$/.exec(rest))) {
       if (!this.tokenAuth(req, true)) return this.send(res, 401, { message: "Bad credentials" });
@@ -165,6 +165,7 @@ export class FakeGitHub {
     }
     if (!this.tokenAuth(req)) return this.send(res, 401, { message: "Bad credentials" });
     const page = Number(u.searchParams.get("page") ?? "1");
+    if (rest === "" && m === "GET") return this.send(res, 200, this.repo);
     if (rest === "/contents/.tofugraph.yml") {
       const text = this.configs.get(u.searchParams.get("ref") ?? "main");
       if (text === undefined) return this.send(res, 404, { message: "Not Found" });

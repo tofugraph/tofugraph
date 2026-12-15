@@ -50,8 +50,11 @@ Both run the same code, and a run is claimed by exactly one of them.
    ```
 
    Add steps that log in to your cloud before the `tofugraph runner` step.
-   The workflow always runs from the default branch, so a pull request
-   cannot change what its own plan or apply runs with.
+   The workflow always runs from the default branch, whatever the pull
+   request's base, and the server accepts claims only from that workflow
+   file on that branch. So a pull request cannot change what its own plan
+   or apply runs with, and a workflow started on another branch cannot
+   claim runs.
 
 4. **Describe the projects** in `.tofugraph.yml` at the repository root.
 
@@ -104,7 +107,8 @@ Planning needs write access to the repository. Applying needs write access,
 membership of one of the tenant's `apply_teams` when it has any, and the
 apply requirements:
 
-- `approved`: an approving review and no outstanding change request.
+- `approved`: an approving review and no outstanding change request, both
+  counted only from reviewers with write access to the repository.
 - `mergeable`: no merge conflicts.
 - `checks`: every other commit status and check run passed. Tofugraph's own
   statuses are left out.
@@ -207,7 +211,8 @@ Runs beyond that wait for a free slot, for up to 6 hours, while the agents
 that cover the repository have all their slots busy. If such an agent has a
 free slot but does not claim the run, for example because its work
 directory is unusable, the run fails after the claim timeout, and the
-message says to check the agent's log. `tofugraph agents --tenant acme`
+message says to check the agent's log. A free slot is checked twice, so an
+agent that is between two runs is not taken for one that cannot run it. `tofugraph agents --tenant acme`
 lists the agents with their open connections, the runs they are working on
 and when they were last seen. When its key is deleted, an agent finishes
 the runs in progress and exits with an error.

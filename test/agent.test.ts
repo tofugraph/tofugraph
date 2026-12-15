@@ -24,6 +24,7 @@ beforeAll(async () => {
   await h.applyBase("a1", "b1");
   gh.configs.set("main", AGENT_YML);
   gh.permissions.set("alice", "write");
+  gh.permissions.set("carol", "write");
   slowTf = join(mkdtempSync(join(tmpdir(), "tofugraph-slow-")), "tf");
   writeFileSync(slowTf, `#!/bin/sh\ncase "$1" in plan) sleep 3;; esac\nexec "${BIN}" "$@"\n`);
   chmodSync(slowTf, 0o755);
@@ -58,7 +59,10 @@ describe.skipIf(!BIN)("self-hosted agents", () => {
   it("keeps runs queued while a busy agent can take them, and stops when its key is deleted", async () => {
     const key = await agentKey("busy");
     const logs: string[] = [];
-    const a = agent(key.secret, logs, { env: { ...baseEnv(), TF_CMD: slowTf } });
+    // The runner stays a moment after it reports, as when a large checkout is being deleted:
+    // the agent's slot looks free then, but it is not.
+    const lingering = ["sh", "-c", `"${process.execPath}" "${CLI}" "$@"; s=$?; sleep 2.5; exit $s`, "sh"];
+    const a = agent(key.secret, logs, { env: { ...baseEnv(), TF_CMD: slowTf }, runnerCommand: lingering });
     await a.start();
     // Each plan takes over 3 seconds and the agent takes one run at a time, so the
     // second run waits longer than the 2-second claim timeout.

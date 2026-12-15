@@ -75,13 +75,15 @@ describe.skipIf(!BIN)("pull requests", () => {
 
     gh.permissions.set("alice", "write");
     gh.permissions.set("bob", "read");
+    gh.permissions.set("carol", "write");
 
     // #1 changes a (and c, which depends on it); #2 changes b.
     commit("sha1", "a2", "b1");
     commit("sha2", "a1", "b2");
     commit("sha3", "a3", "b1");
     gh.pulls.set(1, { number: 1, sha: "sha1", ref: "one", files: ["infra/app/main.tf"], mergeable: true, reviews: [{ user: "carol", state: "APPROVED" }] });
-    gh.pulls.set(2, { number: 2, sha: "sha2", ref: "two", files: ["infra/app/main.tf"], mergeable: true, reviews: [] });
+    // A reader's approval does not count.
+    gh.pulls.set(2, { number: 2, sha: "sha2", ref: "two", files: ["infra/app/main.tf"], mergeable: true, reviews: [{ user: "bob", state: "APPROVED" }] });
     gh.pulls.set(3, { number: 3, sha: "sha3", ref: "three", files: ["infra/app/main.tf"], mergeable: true, reviews: [] });
     gh.pulls.set(4, { number: 4, sha: "sha1", ref: "four", files: ["README.md"], mergeable: true, reviews: [] });
 
@@ -91,7 +93,7 @@ describe.skipIf(!BIN)("pull requests", () => {
     const [p2] = await finished(2, "plan");
     expect(p1!.status, JSON.stringify({ p1, runner: runnerResults.map((r) => r.stderr) })).toBe("succeeded");
     expect(p2!.status, p2!.error ?? "").toBe("succeeded");
-    // Plans run on the base branch's workflow, with the pull request's commit as input.
+    // Plans run on the default branch's workflow, with the pull request's commit as input.
     expect(gh.dispatches[0]).toMatchObject({ workflow: "tofugraph.yml", ref: "main", inputs: { sha: "sha1" } });
     expect(gh.comment(1)).toContain("| app | app/default | +0 ~2 -0 |");
     expect(gh.comment(1)).toContain("waiting for `tofugraph apply`");
@@ -118,7 +120,7 @@ describe.skipIf(!BIN)("pull requests", () => {
     await gh.webhook(url, "issue_comment", gh.commentEvent(1, "bob", "tofugraph apply"));
     await until("refusal on #1", async () => gh.comment(1).includes("@bob: `tofugraph apply` refused: it needs write access"));
     await gh.webhook(url, "issue_comment", gh.commentEvent(2, "alice", "tofugraph apply"));
-    await until("refusal on #2", async () => gh.comment(2).includes("The pull request is not approved."));
+    await until("refusal on #2", async () => gh.comment(2).includes("The pull request is not approved by anyone with write access."));
 
     // Both applies merge into the same state, one after the other, with no lock held.
     gh.pulls.get(2)!.reviews.push({ user: "carol", state: "APPROVED" });
@@ -165,6 +167,10 @@ describe.skipIf(!BIN)("pull requests", () => {
         .then((t) => fetch(`${url}/api/v1/tenants/${tenant}/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${t.value}` }, body: "{}" }));
     expect((await claim("repo=evil/repo&repo_id=666")).status).toBe(403);
     expect((await claim("workflow=other.yml")).status).toBe(403);
+    // So is the right workflow file started on another branch, such as one a pusher made with their own copy.
+    const otherBranch = await claim("ref=own-base");
+    expect(otherBranch.status).toBe(403);
+    expect(((await otherBranch.json()) as { error: string }).error).toBe("runs must be claimed from .github/workflows/tofugraph.yml on main");
     // A token for another audience is refused.
     const wrongAud = await fetch(`${gh.url}/oidc-token?audience=https://example.com`).then((r) => r.json() as Promise<{ value: string }>);
     expect((await fetch(`${url}/api/v1/tenants/${tenant}/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${wrongAud.value}` } })).status).toBe(401);
@@ -220,6 +226,8 @@ describe.skipIf(!BIN)("pull requests", () => {
     await gh.webhook(url, "pull_request", gh.pullEvent("opened", 9));
     const [viaBase] = await finished(9, "plan");
     expect(viaBase!.executor).toBe("actions");
+    // The workflow runs from the default branch, not from the base the pull request chose.
+    expect(gh.dispatches.at(-1)).toMatchObject({ ref: "main", inputs: { sha: "sha9" } });
     gh.configs.delete("own-base");
 
     // Once the default branch says runner: agent, runs go to the agent.
