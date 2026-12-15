@@ -10,8 +10,9 @@ Path segments are names and ids of letters, digits, `.`, `-` and `_`. The
 path is checked as the URL parser leaves it, after it has resolved `.` and
 `..` segments: a path with any other segment, including an encoded `/`,
 `\`, `?` or `#`, or with malformed percent-encoding, gets 400. A path must
-match an endpoint below exactly, apart from one trailing slash; a longer or
-shorter one gets 404. `GET /states/{t}/{s}/{w}/meta` is the same as
+match an endpoint below exactly; a longer or shorter one gets 404. One
+trailing slash is allowed, except on the run claim and the agent
+endpoints. `GET /states/{t}/{s}/{w}/meta` is the same as
 `GET /states/{t}/{s}/{w}`.
 
 ## Keys and roles
