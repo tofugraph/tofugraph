@@ -34,6 +34,11 @@ import { effectivePolicy, floorError, parsePolicy, revisionsToDelete, type Reten
 import { compileFilter, maskSensitive, type SearchItem } from "../lib/search";
 
 const CHUNK = 1024 * 1024; // revision blobs are stored in 1 MiB chunks
+/**
+ * How much of a refused body is still read and dropped, so that the client finishes sending and reads the 413
+ * instead of finding the connection closed under it. A body with more left than this is cut off.
+ */
+const DRAIN_BYTES = 32 * 1024 * 1024;
 /** Durable Object SQLite refuses rows, strings and BLOBs over 8 MB; one instance's or output's row stays below this. */
 const MAX_ROW_BYTES = 7.5 * 1024 * 1024;
 const DAY = 86_400_000;
@@ -320,9 +325,25 @@ export class StateDO extends DurableObject<Env> {
   private async readBody(req: Request): Promise<string> {
     const max = maxStateBytes(this.env);
     const declared = Number(req.headers.get("content-length"));
-    if (declared > max) throw new HttpError(413, `state is larger than ${max} bytes`);
-    const buf = new Uint8Array(await req.arrayBuffer());
-    if (buf.length > max) throw new HttpError(413, `state is larger than ${max} bytes`);
+    const reader = req.body?.getReader();
+    if (declared > max) {
+      await drainRefused(reader, declared - max);
+      throw new HttpError(413, `state is larger than ${max} bytes`);
+    }
+    // Read a piece at a time, so that a body without a declared length is never held past the limit.
+    const parts: Uint8Array[] = [];
+    let size = 0;
+    for (;;) {
+      const r = reader ? await reader.read() : { done: true as const, value: undefined };
+      if (r.done) break;
+      size += r.value.length;
+      if (size > max) {
+        await drainRefused(reader, null);
+        throw new HttpError(413, `state is larger than ${max} bytes`);
+      }
+      parts.push(r.value);
+    }
+    const buf = concat(parts);
     const want = req.headers.get("content-md5");
     if (want && (await md5Base64(buf)) !== want) throw new HttpError(400, "Content-MD5 does not match the request body");
     return new TextDecoder().decode(buf);
@@ -858,7 +879,10 @@ export class StateDO extends DurableObject<Env> {
    */
   private async receive(req: Request, max: number, what: string): Promise<{ upload: string; size: number; parts: number; sha256: string }> {
     const declared = Number(req.headers.get("content-length"));
-    if (declared > max) throw new HttpError(413, `${what} are limited to ${max} bytes`);
+    if (declared > max) {
+      await drainRefused(req.body?.getReader(), declared - max);
+      throw new HttpError(413, `${what} are limited to ${max} bytes`);
+    }
     const upload = randomId();
     const began = Date.now();
     const digest = new crypto.DigestStream("SHA-256");
@@ -882,7 +906,10 @@ export class StateDO extends DurableObject<Env> {
         if (r.done) break;
         let v = r.value;
         size += v.length;
-        if (size > max) throw new HttpError(413, `${what} are limited to ${max} bytes`);
+        if (size > max) {
+          await drainRefused(reader, null);
+          throw new HttpError(413, `${what} are limited to ${max} bytes`);
+        }
         while (v.length) {
           const n = Math.min(v.length, CHUNK - used);
           buf.set(v.subarray(0, n), used);
@@ -1917,6 +1944,26 @@ class LockedError extends HttpError {
 
 function lockResponse(status: number, info: string): Response {
   return new Response(info, { status, headers: { "content-type": "application/json" } });
+}
+
+/**
+ * Reads and drops the rest of a refused body, up to DRAIN_BYTES; left is how much is left when the length is known.
+ * A body with more left is cancelled at once.
+ */
+async function drainRefused(reader: ReadableStreamDefaultReader<Uint8Array> | undefined, left: number | null): Promise<void> {
+  if (!reader) return;
+  try {
+    if (left !== null && left > DRAIN_BYTES) return void (await reader.cancel());
+    let read = 0;
+    for (;;) {
+      const r = await reader.read();
+      if (r.done) return;
+      read += r.value.length;
+      if (read > DRAIN_BYTES) return void (await reader.cancel());
+    }
+  } catch {
+    // The client went away; there is nobody left to answer.
+  }
 }
 
 function concat(parts: Uint8Array[]): Uint8Array {

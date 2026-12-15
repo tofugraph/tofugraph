@@ -379,9 +379,22 @@ describe("sizes", () => {
     expect((await fetch(`${url}/api/v1/states/acme/big/default/transactions/${t.id}/plan`, { headers: auth })).status).toBe(404);
   });
 
-  it("refuses states over 8 MiB", async () => {
-    const big = stateFile(2, { a: "x".repeat(8 * 1024 * 1024) });
-    const r = await fetch(`${url}/acme/big`, { method: "POST", headers: auth, body: JSON.stringify(big) });
+  it("refuses states over 8 MiB, reading the body so that the client gets the answer", async () => {
+    // Well over the limit, so that a server answering before the body is sent would cut the upload off.
+    for (const size of [8 * 1024 * 1024, 24 * 1024 * 1024]) {
+      const big = stateFile(2, { a: "x".repeat(size) });
+      const r = await fetch(`${url}/acme/big`, { method: "POST", headers: auth, body: JSON.stringify(big) });
+      expect(r.status).toBe(413);
+      expect(await r.text()).toContain("state is larger than 8388608 bytes");
+    }
+    // Without a declared length too.
+    const chunked = new ReadableStream<Uint8Array>({
+      start(ctl) {
+        ctl.enqueue(new TextEncoder().encode(JSON.stringify(stateFile(2, { a: "x".repeat(12 * 1024 * 1024) }))));
+        ctl.close();
+      },
+    });
+    const r = await fetch(`${url}/acme/big`, { method: "POST", headers: auth, body: chunked, duplex: "half" } as RequestInit);
     expect(r.status).toBe(413);
     const ok = await fetch(`${url}/acme/big`, { method: "POST", headers: auth, body: JSON.stringify(stateFile(2, { a: "x".repeat(7 * 1024 * 1024) })) });
     expect(ok.status).toBe(200);
