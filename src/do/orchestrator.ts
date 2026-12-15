@@ -50,6 +50,7 @@ const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["runs", "agent", "TEXT"],
   ["agents", "concurrency", "INTEGER"],
   ["pulls", "default_branch", "TEXT"],
+  ["runs", "idle_at", "INTEGER"],
 ];
 
 export function migrateOrchestration(sql: SqlStorage): void {
@@ -75,6 +76,8 @@ export const agentServes = (a: Pick<AgentInfo, "repos">, repo: string) => a.repo
 const LAST_SEEN_EVERY = 5 * 60_000;
 /** An agent that polled this recently counts as available. */
 const AGENT_ALIVE = 2 * LAST_SEEN_EVERY;
+/** Review author associations that can come with write access to a repository. */
+const WRITER_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 /** A WebSocket counts as an agent's only while it pings; agents ping every 30 seconds. */
 const SOCKET_ALIVE = 90_000;
 /** How soon a run whose agent looked free is checked again, before it fails. */
@@ -127,6 +130,8 @@ export interface RunRow {
   deadline: number | null;
   gh_run_id: string | null;
   agent: string | null;
+  /** When an agent that could take this queued run was first seen with a free slot; null otherwise. */
+  idle_at: number | null;
   log_url: string | null;
   summary: string | null;
   output: string | null;
@@ -180,6 +185,7 @@ interface Repo {
 
 interface WorkflowRun {
   id: number;
+  head_branch?: string | null;
   path?: string;
   display_title?: string;
   conclusion: string;
@@ -220,8 +226,6 @@ export class Orchestrator {
   private queue: Promise<unknown> = Promise.resolve();
   private app: { app: GitHubApp; key: CryptoKey; exp: number } | null = null;
   private tokens = new Map<number, { token: string; exp: number }>();
-  /** Queued agent runs whose agents looked free at their last check. Lost on eviction, which only delays a failure. */
-  private idleOnce = new Set<string>();
 
   constructor(
     private readonly sql: SqlStorage,
@@ -595,15 +599,21 @@ export class Orchestrator {
   private async requirements(gh: GitHub, pull: PullRow, cfg: RepoConfig, mergeable: boolean | null): Promise<string[]> {
     const out: string[] = [];
     if (cfg.require.includes("approved")) {
-      const reviews = await gh.list<{ user: { login: string } | null; state: string }>(`/repos/${pull.repo}/pulls/${pull.number}/reviews`);
-      const latest = new Map<string, string>();
-      for (const r of reviews) if (r.user && ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(r.state)) latest.set(r.user.login, r.state);
-      // Only reviewers who can write to the repository count: GitHub accepts reviews from readers, and on a public repository from anyone.
+      const reviews = await gh.list<{ user: { login: string } | null; state: string; commit_id?: string; author_association?: string }>(
+        `/repos/${pull.repo}/pulls/${pull.number}/reviews`,
+      );
+      const latest = new Map<string, (typeof reviews)[number]>();
+      for (const r of reviews) if (r.user && ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(r.state)) latest.set(r.user.login, r);
+      // Only reviewers who can write to the repository count: GitHub accepts reviews from readers, and on a
+      // public repository from anyone. Accounts GitHub does not list as collaborators or members are skipped
+      // without a lookup, so outsiders' reviews cost no requests.
       const states: string[] = [];
-      for (const [user, state] of latest) {
-        if (state === "DISMISSED") continue;
+      for (const [user, r] of latest) {
+        if (r.state === "DISMISSED" || !WRITER_ASSOCIATIONS.has(r.author_association ?? "")) continue;
+        // An approval counts only for the commit it was given on: what is applied is the head.
+        if (r.state === "APPROVED" && r.commit_id !== pull.head_sha) continue;
         const perm = await this.permission(gh, pull.repo, user);
-        if (perm === "admin" || perm === "write") states.push(state);
+        if (perm === "admin" || perm === "write") states.push(r.state);
       }
       if (states.includes("CHANGES_REQUESTED")) out.push("A reviewer requested changes.");
       else if (!states.includes("APPROVED")) out.push("The pull request is not approved by anyone with write access.");
@@ -642,14 +652,14 @@ export class Orchestrator {
 
   private putRun(r: RunRow): void {
     this.sql.exec(
-      `INSERT INTO runs (id, repo, number, project, project_json, command, executor, status, sha, tx_id, token_hash, deadline, gh_run_id, agent, log_url,
+      `INSERT INTO runs (id, repo, number, project, project_json, command, executor, status, sha, tx_id, token_hash, deadline, gh_run_id, agent, idle_at, log_url,
          summary, output, error, actor, created_at, started_at, finished_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET status = excluded.status, tx_id = excluded.tx_id, token_hash = excluded.token_hash, deadline = excluded.deadline,
-         gh_run_id = excluded.gh_run_id, agent = excluded.agent, log_url = excluded.log_url, summary = excluded.summary, output = excluded.output, error = excluded.error,
+         gh_run_id = excluded.gh_run_id, agent = excluded.agent, idle_at = excluded.idle_at, log_url = excluded.log_url, summary = excluded.summary, output = excluded.output, error = excluded.error,
          started_at = excluded.started_at, finished_at = excluded.finished_at`,
       r.id, r.repo, r.number, r.project, r.project_json, r.command, r.executor, r.status, r.sha, r.tx_id, r.token_hash, r.deadline, r.gh_run_id,
-      r.agent, r.log_url, r.summary, r.output, r.error, r.actor, r.created_at, r.started_at, r.finished_at,
+      r.agent, r.idle_at ?? null, r.log_url, r.summary, r.output, r.error, r.actor, r.created_at, r.started_at, r.finished_at,
     );
   }
 
@@ -690,6 +700,7 @@ export class Orchestrator {
       deadline: null,
       gh_run_id: null,
       agent: null,
+      idle_at: null,
       log_url: null,
       summary: null,
       output: null,
@@ -822,7 +833,9 @@ export class Orchestrator {
       const workflow = this.central().workflow;
       // Only the tenant's workflow, as it is on the default branch, may claim: not a copy started on another branch.
       const branch = await this.defaultBranch(pull);
-      if (!claims.workflow_ref?.endsWith(`/.github/workflows/${workflow}@refs/heads/${branch}`)) {
+      const ref = claims.workflow_ref ?? "";
+      const at = `/.github/workflows/${workflow}@refs/heads/${branch}`;
+      if (ref.slice(0, -at.length).toLowerCase() !== pull.repo.toLowerCase() || !ref.endsWith(at)) {
         throw new HttpError(403, `runs must be claimed from .github/workflows/${workflow} on ${branch}`);
       }
       return this.start(r, pull, { gh_run_id: String(claims.run_id), log_url: logUrl });
@@ -1059,6 +1072,10 @@ export class Orchestrator {
     for (const r of [...(byTitle ? [byTitle] : []), ...byId]) {
       if (r.executor !== "actions" || r.repo !== repo.full_name) continue;
       if (r.status !== "dispatched" && r.status !== "running") continue;
+      // A claimed run is ended only by its own workflow run. Before the claim, only a workflow
+      // run on the default branch can be the one dispatched for it: a copy on another branch
+      // could carry the same title.
+      if (r.gh_run_id !== null ? r.gh_run_id !== String(w.id) : w.head_branch !== (this.pull(r.repo, r.number)?.default_branch ?? repo.default_branch)) continue;
       await this.fail(r, `the workflow run ended (${w.conclusion}) before the run reported back`, w.html_url);
     }
   }
@@ -1109,19 +1126,19 @@ export class Orchestrator {
         // A run waits for a free slot while the agents that can take it are busy with other runs.
         const agents = r.status === "dispatched" && r.executor === "agent" ? this.agentsFor(r.repo) : "none";
         if (agents === "busy" && r.created_at + MAX_QUEUED > now) {
-          this.idleOnce.delete(r.id);
+          r.idle_at = null;
           r.deadline = Math.min(now + this.claimTimeout(), r.created_at + MAX_QUEUED);
           this.putRun(r);
           continue;
         }
         // An agent between two runs looks free for a moment: it must look free at two checks in a row.
-        if (agents === "idle" && r.created_at + MAX_QUEUED > now && !this.idleOnce.has(r.id)) {
-          this.idleOnce.add(r.id);
+        // The first sighting is kept on the run, since the object's memory does not outlive hibernation.
+        if (agents === "idle" && r.created_at + MAX_QUEUED > now && r.idle_at === null) {
+          r.idle_at = now;
           r.deadline = now + Math.min(2 * this.claimTimeout(), IDLE_RECHECK);
           this.putRun(r);
           continue;
         }
-        this.idleOnce.delete(r.id);
         const t = this.claimTimeout();
         const wait = t >= MIN ? `${Math.round(t / MIN)} minutes` : `${Math.round(t / 1000)} seconds`;
         const why =

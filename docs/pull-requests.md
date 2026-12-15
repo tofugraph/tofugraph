@@ -54,7 +54,7 @@ Both run the same code, and a run is claimed by exactly one of them.
    request's base, and the server accepts claims only from that workflow
    file on that branch. So a pull request cannot change what its own plan
    or apply runs with, and a workflow started on another branch cannot
-   claim runs.
+   claim runs, or end a run by failing.
 
 4. **Describe the projects** in `.tofugraph.yml` at the repository root.
 
@@ -107,8 +107,10 @@ Planning needs write access to the repository. Applying needs write access,
 membership of one of the tenant's `apply_teams` when it has any, and the
 apply requirements:
 
-- `approved`: an approving review and no outstanding change request, both
-  counted only from reviewers with write access to the repository.
+- `approved`: an approving review of the head commit and no outstanding
+  change request, both counted only from reviewers with write access to the
+  repository. An approval of an earlier commit does not count, so a push
+  after the approval needs a new one.
 - `mergeable`: no merge conflicts.
 - `checks`: every other commit status and check run passed. Tofugraph's own
   statuses are left out.

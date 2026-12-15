@@ -82,8 +82,21 @@ describe.skipIf(!BIN)("pull requests", () => {
     commit("sha2", "a1", "b2");
     commit("sha3", "a3", "b1");
     gh.pulls.set(1, { number: 1, sha: "sha1", ref: "one", files: ["infra/app/main.tf"], mergeable: true, reviews: [{ user: "carol", state: "APPROVED" }] });
-    // A reader's approval does not count.
-    gh.pulls.set(2, { number: 2, sha: "sha2", ref: "two", files: ["infra/app/main.tf"], mergeable: true, reviews: [{ user: "bob", state: "APPROVED" }] });
+    // None of these approvals count: a reader's, a writer's on an earlier commit, and one from an account
+    // GitHub does not list as a collaborator, whose permission is not even looked up.
+    gh.permissions.set("dave", "write");
+    gh.pulls.set(2, {
+      number: 2,
+      sha: "sha2",
+      ref: "two",
+      files: ["infra/app/main.tf"],
+      mergeable: true,
+      reviews: [
+        { user: "bob", state: "APPROVED" },
+        { user: "carol", state: "APPROVED", commit: "sha2-earlier" },
+        { user: "dave", state: "APPROVED", association: "NONE" },
+      ],
+    });
     gh.pulls.set(3, { number: 3, sha: "sha3", ref: "three", files: ["infra/app/main.tf"], mergeable: true, reviews: [] });
     gh.pulls.set(4, { number: 4, sha: "sha1", ref: "four", files: ["README.md"], mergeable: true, reviews: [] });
 
@@ -121,6 +134,7 @@ describe.skipIf(!BIN)("pull requests", () => {
     await until("refusal on #1", async () => gh.comment(1).includes("@bob: `tofugraph apply` refused: it needs write access"));
     await gh.webhook(url, "issue_comment", gh.commentEvent(2, "alice", "tofugraph apply"));
     await until("refusal on #2", async () => gh.comment(2).includes("The pull request is not approved by anyone with write access."));
+    expect(gh.requests).not.toContain("GET /repos/acme/infra/collaborators/dave/permission");
 
     // Both applies merge into the same state, one after the other, with no lock held.
     gh.pulls.get(2)!.reviews.push({ user: "carol", state: "APPROVED" });
@@ -168,6 +182,8 @@ describe.skipIf(!BIN)("pull requests", () => {
     expect((await claim("repo=evil/repo&repo_id=666")).status).toBe(403);
     expect((await claim("workflow=other.yml")).status).toBe(403);
     // So is the right workflow file started on another branch, such as one a pusher made with their own copy.
+    // The whole reference must match, not just its end.
+    expect((await claim(`workflow_ref=${encodeURIComponent("x/.github/workflows/tofugraph.yml@refs/heads/main")}`)).status).toBe(403);
     const otherBranch = await claim("ref=own-base");
     expect(otherBranch.status).toBe(403);
     expect(((await otherBranch.json()) as { error: string }).error).toBe("runs must be claimed from .github/workflows/tofugraph.yml on main");
@@ -192,9 +208,16 @@ describe.skipIf(!BIN)("pull requests", () => {
     const before = gh.dispatches.length;
     await gh.webhook(url, "pull_request", gh.pullEvent("opened", 6));
     const d = await until("dispatch for #6", async () => gh.dispatches[before]);
+    // A copy of the workflow on another branch, with the same title, does not end the run.
     await gh.webhook(url, "workflow_run", {
       action: "completed",
-      workflow_run: { id: 77, path: ".github/workflows/tofugraph.yml", display_title: `tofugraph ${d.inputs.run}`, conclusion: "cancelled", html_url: `${gh.url}/runs/77` },
+      workflow_run: { id: 76, head_branch: "own-base", path: ".github/workflows/tofugraph.yml", display_title: `tofugraph ${d.inputs.run}`, conclusion: "failure", html_url: `${gh.url}/runs/76` },
+    });
+    await new Promise((r) => setTimeout(r, 500));
+    expect((await runsOf(6))[0]!.status).toBe("dispatched");
+    await gh.webhook(url, "workflow_run", {
+      action: "completed",
+      workflow_run: { id: 77, head_branch: "main", path: ".github/workflows/tofugraph.yml", display_title: `tofugraph ${d.inputs.run}`, conclusion: "cancelled", html_url: `${gh.url}/runs/77` },
     });
     const [p6] = await finished(6, "plan");
     expect(p6).toMatchObject({ status: "failed", error: "the workflow run ended (cancelled) before the run reported back" });

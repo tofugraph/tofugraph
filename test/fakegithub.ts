@@ -14,7 +14,8 @@ export interface FakePull {
   ref: string;
   files: string[];
   mergeable: boolean | null;
-  reviews: { user: string; state: string }[];
+  /** commit defaults to the pull request's head, association to COLLABORATOR. */
+  reviews: { user: string; state: string; commit?: string; association?: string }[];
   fork?: boolean;
   state?: "open" | "closed";
   merged?: boolean;
@@ -125,7 +126,7 @@ export class FakeGitHub {
         repository_id: u.searchParams.get("repo_id") ?? String(this.repo.id),
         repository_owner: "acme",
         run_id: String(this.nextRun++),
-        workflow_ref: `${this.repo.full_name}/.github/workflows/${u.searchParams.get("workflow") ?? "tofugraph.yml"}@refs/heads/${u.searchParams.get("ref") ?? "main"}`,
+        workflow_ref: u.searchParams.get("workflow_ref") ?? `${this.repo.full_name}/.github/workflows/${u.searchParams.get("workflow") ?? "tofugraph.yml"}@refs/heads/${u.searchParams.get("ref") ?? "main"}`,
         event_name: "workflow_dispatch",
       };
       return this.send(res, 200, { value: this.jwt(claims) });
@@ -176,7 +177,7 @@ export class FakeGitHub {
       const p = this.pulls.get(Number(r[1]));
       if (!p) return this.send(res, 404, { message: "Not Found" });
       if (r[2] === "/files") return this.send(res, 200, page > 1 ? [] : p.files.map((f) => ({ filename: f })));
-      if (r[2] === "/reviews") return this.send(res, 200, page > 1 ? [] : p.reviews.map((x) => ({ user: { login: x.user }, state: x.state })));
+      if (r[2] === "/reviews") return this.send(res, 200, page > 1 ? [] : p.reviews.map((x) => ({ user: { login: x.user }, state: x.state, commit_id: x.commit ?? p.sha, author_association: x.association ?? "COLLABORATOR" })));
       return this.send(res, 200, this.pullJson(p));
     }
     if ((r = /^\/collaborators\/([^/]+)\/permission$/.exec(rest))) return this.send(res, 200, { permission: this.permissions.get(r[1]!) ?? "read" });
