@@ -14,7 +14,8 @@ export interface FakePull {
   ref: string;
   files: string[];
   mergeable: boolean | null;
-  reviews: { user: string; state: string }[];
+  /** commit defaults to the pull request's head, association to COLLABORATOR. */
+  reviews: { user: string; state: string; commit?: string; association?: string }[];
   fork?: boolean;
   state?: "open" | "closed";
   merged?: boolean;
@@ -35,7 +36,7 @@ export class FakeGitHub {
   readonly appKey = generateKeyPairSync("rsa", { modulusLength: 2048 });
   private readonly oidcKey = generateKeyPairSync("rsa", { modulusLength: 2048 });
   readonly webhookSecret = randomBytes(16).toString("hex");
-  readonly repo = { full_name: "acme/infra", id: 100 };
+  readonly repo = { full_name: "acme/infra", id: 100, default_branch: "main" };
   readonly installation = 7;
   /** .tofugraph.yml by commit. */
   configs = new Map<string, string>();
@@ -125,7 +126,7 @@ export class FakeGitHub {
         repository_id: u.searchParams.get("repo_id") ?? String(this.repo.id),
         repository_owner: "acme",
         run_id: String(this.nextRun++),
-        workflow_ref: `${this.repo.full_name}/.github/workflows/${u.searchParams.get("workflow") ?? "tofugraph.yml"}@refs/heads/main`,
+        workflow_ref: u.searchParams.get("workflow_ref") ?? `${this.repo.full_name}/.github/workflows/${u.searchParams.get("workflow") ?? "tofugraph.yml"}@refs/heads/${u.searchParams.get("ref") ?? "main"}`,
         event_name: "workflow_dispatch",
       };
       return this.send(res, 200, { value: this.jwt(claims) });
@@ -153,7 +154,7 @@ export class FakeGitHub {
       }
       return this.send(res, 200, { id: this.installation, account: { login: "acme" } });
     }
-    if (!path.startsWith(`/repos/${this.repo.full_name}/`)) return this.send(res, 404, { message: "Not Found" });
+    if (path !== `/repos/${this.repo.full_name}` && !path.startsWith(`/repos/${this.repo.full_name}/`)) return this.send(res, 404, { message: "Not Found" });
     const rest = path.slice(`/repos/${this.repo.full_name}`.length);
     if ((r = /^\/tarball\/([^/]+)$/.exec(rest))) {
       if (!this.tokenAuth(req, true)) return this.send(res, 401, { message: "Bad credentials" });
@@ -165,6 +166,7 @@ export class FakeGitHub {
     }
     if (!this.tokenAuth(req)) return this.send(res, 401, { message: "Bad credentials" });
     const page = Number(u.searchParams.get("page") ?? "1");
+    if (rest === "" && m === "GET") return this.send(res, 200, this.repo);
     if (rest === "/contents/.tofugraph.yml") {
       const text = this.configs.get(u.searchParams.get("ref") ?? "main");
       if (text === undefined) return this.send(res, 404, { message: "Not Found" });
@@ -175,8 +177,12 @@ export class FakeGitHub {
       const p = this.pulls.get(Number(r[1]));
       if (!p) return this.send(res, 404, { message: "Not Found" });
       if (r[2] === "/files") return this.send(res, 200, page > 1 ? [] : p.files.map((f) => ({ filename: f })));
-      if (r[2] === "/reviews") return this.send(res, 200, page > 1 ? [] : p.reviews.map((x) => ({ user: { login: x.user }, state: x.state })));
+      if (r[2] === "/reviews") return this.send(res, 200, page > 1 ? [] : p.reviews.map((x) => ({ user: { login: x.user }, state: x.state, commit_id: x.commit ?? p.sha, author_association: x.association ?? "COLLABORATOR" })));
       return this.send(res, 200, this.pullJson(p));
+    }
+    if (rest === "/collaborators") {
+      const perm = (p: string) => ({ admin: p === "admin", maintain: p === "maintain", push: ["admin", "maintain", "write"].includes(p), pull: true });
+      return this.send(res, 200, page > 1 ? [] : [...this.permissions].map(([login, p]) => ({ login, permissions: perm(p) })));
     }
     if ((r = /^\/collaborators\/([^/]+)\/permission$/.exec(rest))) return this.send(res, 200, { permission: this.permissions.get(r[1]!) ?? "read" });
     if ((r = /^\/commits\/([^/]+)\/status$/.exec(rest))) return this.send(res, 200, { statuses: this.latestStatuses(r[1]!) });

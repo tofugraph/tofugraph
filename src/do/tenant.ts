@@ -309,7 +309,7 @@ export class TenantDO extends DurableObject<Env> {
     const pair = new WebSocketPair();
     const [client, server] = [pair[0], pair[1]];
     this.ctx.acceptWebSocket(server, [`agent:${agent.id}`]);
-    server.serializeAttachment(agent);
+    server.serializeAttachment({ ...agent, connected_at: Date.now() });
     // Whatever is already waiting goes out at once.
     server.send(JSON.stringify({ type: "runs", runs: this.orch.queuedFor(agent) }));
     return new Response(null, { status: 101, webSocket: client });

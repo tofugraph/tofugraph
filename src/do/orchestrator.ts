@@ -49,6 +49,8 @@ CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, name TEXT NOT NULL, repo
 const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["runs", "agent", "TEXT"],
   ["agents", "concurrency", "INTEGER"],
+  ["pulls", "default_branch", "TEXT"],
+  ["runs", "idle_at", "INTEGER"],
 ];
 
 export function migrateOrchestration(sql: SqlStorage): void {
@@ -65,6 +67,8 @@ export interface AgentInfo {
   repos: string[];
   /** How many runs the agent takes at once, as it says when it connects or polls. */
   concurrency?: number;
+  /** When its WebSocket was opened, for a socket's attachment. */
+  connected_at?: number;
 }
 
 /** Whether an agent key covers a repository. GitHub names are case-insensitive, and so is this. */
@@ -72,6 +76,12 @@ export const agentServes = (a: Pick<AgentInfo, "repos">, repo: string) => a.repo
 const LAST_SEEN_EVERY = 5 * 60_000;
 /** An agent that polled this recently counts as available. */
 const AGENT_ALIVE = 2 * LAST_SEEN_EVERY;
+/** Pages of a repository's collaborators read to find who can write; beyond that, users are looked up one by one. */
+const COLLABORATOR_PAGES = 5;
+/** A WebSocket counts as an agent's only while it pings; agents ping every 30 seconds. */
+const SOCKET_ALIVE = 90_000;
+/** How soon a run whose agent looked free is checked again, before it fails. */
+const IDLE_RECHECK = 30_000;
 
 const MIN = 60_000;
 export const CLAIM_TIMEOUT = 15 * MIN;
@@ -90,6 +100,8 @@ interface PullRow {
   installation_id: number;
   head_sha: string;
   base_ref: string;
+  /** The repository's default branch, which workflows run from; null until known. */
+  default_branch: string | null;
   fork: number;
   state: string;
   config: string | null;
@@ -118,6 +130,8 @@ export interface RunRow {
   deadline: number | null;
   gh_run_id: string | null;
   agent: string | null;
+  /** When an agent that could take this queued run was first seen with a free slot; null otherwise. */
+  idle_at: number | null;
   log_url: string | null;
   summary: string | null;
   output: string | null;
@@ -166,10 +180,14 @@ interface PullPayload {
 interface Repo {
   full_name: string;
   id: number;
+  default_branch?: string;
 }
 
 interface WorkflowRun {
   id: number;
+  event?: string;
+  head_branch?: string | null;
+  head_repository?: { full_name: string } | null;
   path?: string;
   display_title?: string;
   conclusion: string;
@@ -311,13 +329,13 @@ export class Orchestrator {
   private savePull(p: PullRow): void {
     p.updated_at = Date.now();
     this.sql.exec(
-      `INSERT INTO pulls (repo, number, repo_id, installation_id, head_sha, base_ref, fork, state, config, config_error, projects, note, comment_id, comment_hash, statuses, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO pulls (repo, number, repo_id, installation_id, head_sha, base_ref, default_branch, fork, state, config, config_error, projects, note, comment_id, comment_hash, statuses, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (repo, number) DO UPDATE SET repo_id = excluded.repo_id, installation_id = excluded.installation_id, head_sha = excluded.head_sha,
-         base_ref = excluded.base_ref, fork = excluded.fork, state = excluded.state, config = excluded.config, config_error = excluded.config_error,
+         base_ref = excluded.base_ref, default_branch = excluded.default_branch, fork = excluded.fork, state = excluded.state, config = excluded.config, config_error = excluded.config_error,
          projects = excluded.projects, note = excluded.note, comment_id = excluded.comment_id, comment_hash = excluded.comment_hash,
          statuses = excluded.statuses, updated_at = excluded.updated_at`,
-      p.repo, p.number, p.repo_id, p.installation_id, p.head_sha, p.base_ref, p.fork, p.state, p.config, p.config_error, p.projects, p.note,
+      p.repo, p.number, p.repo_id, p.installation_id, p.head_sha, p.base_ref, p.default_branch, p.fork, p.state, p.config, p.config_error, p.projects, p.note,
       p.comment_id, p.comment_hash, p.statuses, p.updated_at,
     );
   }
@@ -329,7 +347,7 @@ export class Orchestrator {
     const state = pr.merged ? "merged" : pr.state;
     if (cur) {
       const moved = cur.head_sha !== pr.head.sha;
-      Object.assign(cur, { repo_id: repo.id, installation_id: installation, head_sha: pr.head.sha, base_ref: pr.base.ref, fork, state });
+      Object.assign(cur, { repo_id: repo.id, installation_id: installation, head_sha: pr.head.sha, base_ref: pr.base.ref, default_branch: repo.default_branch ?? cur.default_branch, fork, state });
       return { pull: cur, moved };
     }
     const pull: PullRow = {
@@ -339,6 +357,7 @@ export class Orchestrator {
       installation_id: installation,
       head_sha: pr.head.sha,
       base_ref: pr.base.ref,
+      default_branch: repo.default_branch ?? null,
       fork,
       state,
       config: null,
@@ -369,6 +388,16 @@ export class Orchestrator {
       if ((e instanceof GitHubError && e.status === 404) || e instanceof ConfigError) return central.runner;
       throw e;
     }
+  }
+
+  /** The repository's default branch: from the webhook that recorded the pull request, else from GitHub. */
+  private async defaultBranch(pull: PullRow): Promise<string> {
+    if (!pull.default_branch) {
+      const gh = await this.gh(pull.installation_id);
+      pull.default_branch = (await gh.json<{ default_branch: string }>("GET", `/repos/${pull.repo}`)).default_branch;
+      this.savePull(pull);
+    }
+    return pull.default_branch;
   }
 
   /** Reads .tofugraph.yml at the head commit. Returns null when the repository has none. */
@@ -544,6 +573,26 @@ export class Orchestrator {
     return { projects: cfg.projects.filter((p) => names.has(p.name)) };
   }
 
+  /**
+   * Which of the users can write to the repository. The collaborators list
+   * covers outside collaborators and organization members with access, and
+   * costs one request per 100 of them however many reviews there are.
+   */
+  private async writers(gh: GitHub, repo: string, users: string[]): Promise<Set<string>> {
+    const collaborators = await gh.list<{ login: string; permissions?: { admin?: boolean; maintain?: boolean; push?: boolean } }>(
+      `/repos/${repo}/collaborators`,
+      COLLABORATOR_PAGES,
+    );
+    const canWrite = new Map(collaborators.map((c) => [c.login.toLowerCase(), !!(c.permissions?.admin || c.permissions?.maintain || c.permissions?.push)]));
+    const complete = collaborators.length < COLLABORATOR_PAGES * 100;
+    const out = new Set<string>();
+    for (const user of users) {
+      const known = canWrite.get(user.toLowerCase());
+      if (known ?? (!complete && ["admin", "write"].includes(await this.permission(gh, repo, user)))) out.add(user);
+    }
+    return out;
+  }
+
   private async permission(gh: GitHub, repo: string, user: string): Promise<string> {
     try {
       const r = await gh.json<{ permission: string }>("GET", `/repos/${repo}/collaborators/${encodeURIComponent(user)}/permission`);
@@ -572,12 +621,19 @@ export class Orchestrator {
   private async requirements(gh: GitHub, pull: PullRow, cfg: RepoConfig, mergeable: boolean | null): Promise<string[]> {
     const out: string[] = [];
     if (cfg.require.includes("approved")) {
-      const reviews = await gh.list<{ user: { login: string } | null; state: string }>(`/repos/${pull.repo}/pulls/${pull.number}/reviews`);
-      const latest = new Map<string, string>();
-      for (const r of reviews) if (r.user && ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(r.state)) latest.set(r.user.login, r.state);
-      const states = [...latest.values()];
+      const reviews = await gh.list<{ user: { login: string } | null; state: string; commit_id?: string }>(
+        `/repos/${pull.repo}/pulls/${pull.number}/reviews`,
+      );
+      const latest = new Map<string, (typeof reviews)[number]>();
+      for (const r of reviews) if (r.user && ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(r.state)) latest.set(r.user.login, r);
+      // An approval counts only for the commit it was given on: what is applied is the head.
+      const counted = [...latest].filter(([, r]) => r.state === "CHANGES_REQUESTED" || (r.state === "APPROVED" && r.commit_id === pull.head_sha));
+      // Only reviewers who can write to the repository count: GitHub accepts reviews from readers, and on a
+      // public repository from anyone.
+      const writers = counted.length ? await this.writers(gh, pull.repo, counted.map(([user]) => user)) : new Set<string>();
+      const states = counted.filter(([user]) => writers.has(user)).map(([, r]) => r.state);
       if (states.includes("CHANGES_REQUESTED")) out.push("A reviewer requested changes.");
-      else if (!states.includes("APPROVED")) out.push("The pull request is not approved.");
+      else if (!states.includes("APPROVED")) out.push("The pull request is not approved by anyone with write access.");
     }
     if (cfg.require.includes("mergeable")) {
       if (mergeable === null) out.push("GitHub is still checking whether the pull request can be merged; try again in a moment.");
@@ -613,14 +669,14 @@ export class Orchestrator {
 
   private putRun(r: RunRow): void {
     this.sql.exec(
-      `INSERT INTO runs (id, repo, number, project, project_json, command, executor, status, sha, tx_id, token_hash, deadline, gh_run_id, agent, log_url,
+      `INSERT INTO runs (id, repo, number, project, project_json, command, executor, status, sha, tx_id, token_hash, deadline, gh_run_id, agent, idle_at, log_url,
          summary, output, error, actor, created_at, started_at, finished_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET status = excluded.status, tx_id = excluded.tx_id, token_hash = excluded.token_hash, deadline = excluded.deadline,
-         gh_run_id = excluded.gh_run_id, agent = excluded.agent, log_url = excluded.log_url, summary = excluded.summary, output = excluded.output, error = excluded.error,
+         gh_run_id = excluded.gh_run_id, agent = excluded.agent, idle_at = excluded.idle_at, log_url = excluded.log_url, summary = excluded.summary, output = excluded.output, error = excluded.error,
          started_at = excluded.started_at, finished_at = excluded.finished_at`,
       r.id, r.repo, r.number, r.project, r.project_json, r.command, r.executor, r.status, r.sha, r.tx_id, r.token_hash, r.deadline, r.gh_run_id,
-      r.agent, r.log_url, r.summary, r.output, r.error, r.actor, r.created_at, r.started_at, r.finished_at,
+      r.agent, r.idle_at ?? null, r.log_url, r.summary, r.output, r.error, r.actor, r.created_at, r.started_at, r.finished_at,
     );
   }
 
@@ -661,6 +717,7 @@ export class Orchestrator {
       deadline: null,
       gh_run_id: null,
       agent: null,
+      idle_at: null,
       log_url: null,
       summary: null,
       output: null,
@@ -712,11 +769,13 @@ export class Orchestrator {
       this.offer([r]);
       return;
     }
+    let branch = pull.default_branch ?? "the default branch";
     try {
       const gh = await this.gh(pull.installation_id);
-      // The workflow is taken from the base branch, never from the pull request's own changes.
+      // The workflow is taken from the default branch, never from the pull request's head or the base it chose.
+      branch = await this.defaultBranch(pull);
       await gh.request("POST", `/repos/${pull.repo}/actions/workflows/${workflow}/dispatches`, {
-        ref: pull.base_ref,
+        ref: branch,
         inputs: { run: `${this.tenant()}/${r.id}`, sha: r.sha },
       });
     } catch (e) {
@@ -725,7 +784,7 @@ export class Orchestrator {
       r.finished_at = Date.now();
       r.error =
         e instanceof GitHubError && e.status === 404
-          ? `could not start .github/workflows/${workflow} on ${pull.base_ref}; add it with: tofugraph github workflow`
+          ? `could not start .github/workflows/${workflow} on ${branch}; add it with: tofugraph github workflow`
           : (e as Error).message;
     }
     this.putRun(r);
@@ -789,8 +848,12 @@ export class Orchestrator {
       const pull = this.pull(r.repo, r.number)!;
       if (String(claims.repository_id) !== String(pull.repo_id)) throw new HttpError(403, `this run belongs to ${r.repo}, not ${claims.repository}`);
       const workflow = this.central().workflow;
-      if (!claims.workflow_ref?.includes(`/.github/workflows/${workflow}@`)) {
-        throw new HttpError(403, `runs must be claimed from .github/workflows/${workflow}`);
+      // Only the tenant's workflow, as it is on the default branch, may claim: not a copy started on another branch.
+      const branch = await this.defaultBranch(pull);
+      const ref = claims.workflow_ref ?? "";
+      const at = `/.github/workflows/${workflow}@refs/heads/${branch}`;
+      if (ref.slice(0, -at.length).toLowerCase() !== pull.repo.toLowerCase() || !ref.endsWith(at)) {
+        throw new HttpError(403, `runs must be claimed from .github/workflows/${workflow} on ${branch}`);
       }
       return this.start(r, pull, { gh_run_id: String(claims.run_id), log_url: logUrl });
     });
@@ -915,9 +978,14 @@ export class Orchestrator {
   private agentsFor(repo: string): "busy" | "idle" | "none" {
     // Slots per agent key: what its open connections said, or else what it said when it last polled.
     const slots = new Map<string, number>();
+    const now = Date.now();
     for (const ws of this.ctx.getWebSockets()) {
       const a = ws.deserializeAttachment() as AgentInfo | null;
-      if (a && agentServes(a, repo)) slots.set(a.id, (slots.get(a.id) ?? 0) + (a.concurrency ?? 1));
+      if (!a || !agentServes(a, repo)) continue;
+      // A connection left over from before a reconnect stops pinging; its slots are not counted.
+      const pinged = this.ctx.getWebSocketAutoResponseTimestamp(ws)?.getTime() ?? a.connected_at ?? 0;
+      if (pinged < now - SOCKET_ALIVE) continue;
+      slots.set(a.id, (slots.get(a.id) ?? 0) + (a.concurrency ?? 1));
     }
     let idle = slots.size > 0;
     const rows = this.sql.exec<{ id: string; repos: string; last_seen: number; concurrency: number | null }>("SELECT id, repos, last_seen, concurrency FROM agents").toArray();
@@ -925,7 +993,7 @@ export class Orchestrator {
       if (!agentServes({ repos: JSON.parse(a.repos) as string[] }, repo)) continue;
       const running = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM runs WHERE status = 'running' AND agent = ?", a.id).one().n;
       if (running >= (slots.get(a.id) ?? a.concurrency ?? 1)) return "busy";
-      if (a.last_seen > Date.now() - AGENT_ALIVE) idle = true;
+      if (a.last_seen > now - AGENT_ALIVE) idle = true;
     }
     return idle ? "idle" : "none";
   }
@@ -1021,6 +1089,15 @@ export class Orchestrator {
     for (const r of [...(byTitle ? [byTitle] : []), ...byId]) {
       if (r.executor !== "actions" || r.repo !== repo.full_name) continue;
       if (r.status !== "dispatched" && r.status !== "running") continue;
+      // A claimed run is ended only by its own workflow run. Before the claim, only a workflow
+      // run dispatched on this repository's default branch can be the one started for it: a copy
+      // on another branch, or in a fork whose branch has the same name, could carry the same title.
+      if (r.gh_run_id !== null) {
+        if (r.gh_run_id !== String(w.id)) continue;
+      } else {
+        const branch = this.pull(r.repo, r.number)?.default_branch ?? repo.default_branch;
+        if (w.event !== "workflow_dispatch" || w.head_repository?.full_name !== repo.full_name || w.head_branch !== branch) continue;
+      }
       await this.fail(r, `the workflow run ended (${w.conclusion}) before the run reported back`, w.html_url);
     }
   }
@@ -1071,7 +1148,16 @@ export class Orchestrator {
         // A run waits for a free slot while the agents that can take it are busy with other runs.
         const agents = r.status === "dispatched" && r.executor === "agent" ? this.agentsFor(r.repo) : "none";
         if (agents === "busy" && r.created_at + MAX_QUEUED > now) {
+          r.idle_at = null;
           r.deadline = Math.min(now + this.claimTimeout(), r.created_at + MAX_QUEUED);
+          this.putRun(r);
+          continue;
+        }
+        // An agent between two runs looks free for a moment: it must look free at two checks in a row.
+        // The first sighting is kept on the run, since the object's memory does not outlive hibernation.
+        if (agents === "idle" && r.created_at + MAX_QUEUED > now && r.idle_at === null) {
+          r.idle_at = now;
+          r.deadline = now + Math.min(2 * this.claimTimeout(), IDLE_RECHECK);
           this.putRun(r);
           continue;
         }
