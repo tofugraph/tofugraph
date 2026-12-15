@@ -11,8 +11,8 @@ path is checked as the URL parser leaves it, after it has resolved `.` and
 `..` segments: a path with any other segment, including an encoded `/`,
 `\`, `?` or `#`, or with malformed percent-encoding, gets 400. A path must
 match an endpoint below exactly; a longer or shorter one gets 404. One
-trailing slash is allowed, except on the run claim and the agent
-endpoints. `GET /states/{t}/{s}/{w}/meta` is the same as
+trailing slash is allowed, except on the run claim, the runner and the
+agent endpoints. `GET /states/{t}/{s}/{w}/meta` is the same as
 `GET /states/{t}/{s}/{w}`.
 
 ## Keys and roles
@@ -79,6 +79,7 @@ a minute, because lookups are cached.
 | `POST /tenants/{t}/github/install` `{account}` | admin | a link that installs the App on a GitHub account for the tenant |
 | `GET /tenants/{t}/github/workflow` | admin | the workflow file for repositories |
 | `GET /tenants/{t}/runs[?repo=&pr=&limit=]`, `GET /tenants/{t}/runs/{id}` | viewer | pull request runs, newest first |
+| `GET /runner.js` | none | the runner that pull request jobs run with `node`, with its dependencies bundled; the `x-tofugraph-sha256` header gives its SHA-256 |
 | `POST /tenants/{t}/runs/{id}/claim` | GitHub OIDC token or agent key | claim a run; returns a run token, and for an agent a read-only GitHub token and tarball URL for the run's commit |
 | `GET /agent/runs` | agent key | the runs waiting for this agent |
 | `GET /agent/connect` | agent key | a WebSocket on which the server sends `{"type": "runs", "runs": [...]}` as runs are queued; send `ping` to keep it open |

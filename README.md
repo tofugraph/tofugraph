@@ -26,14 +26,29 @@ in your own Cloudflare account. It works on the Workers Free plan.
 
 ## Quick start
 
-You need Node.js 22.19 or later and a Cloudflare account.
+You need Node.js 22.19 or later, git and a Cloudflare account.
 
-1. Create a Cloudflare API token with the **Workers Scripts: Edit**
+1. Install the `tofugraph` command from a clone of this repository:
+
+   ```sh
+   git clone https://github.com/tofugraph/tofugraph
+   cd tofugraph
+   npm ci
+   npm run build
+   npm link
+   ```
+
+   `npm link` puts `tofugraph` on your `PATH`; `node dist/cli.js` works
+   too. Tofugraph is not published to a package registry, so install it
+   only from this repository. Pull request jobs need no install: they
+   download the runner from your server.
+
+2. Create a Cloudflare API token with the **Workers Scripts: Edit**
    permission, and deploy:
 
    ```sh
    export CLOUDFLARE_API_TOKEN=...
-   npx tofugraph deploy
+   tofugraph deploy
    ```
 
    `deploy` uploads the Worker, creates its Durable Objects, turns on its
@@ -41,16 +56,16 @@ You need Node.js 22.19 or later and a Cloudflare account.
    root key and encryption key are kept. Set `CLOUDFLARE_ACCOUNT_ID` if the
    token can see more than one account.
 
-2. Create a tenant and an API key:
+3. Create a tenant and an API key:
 
    ```sh
    export TOFUGRAPH_URL=https://tofugraph.<your-subdomain>.workers.dev
    export TOFUGRAPH_API_KEY=<root key>
-   npx tofugraph tenants create acme
-   npx tofugraph keys create --tenant acme --name ci --role applier
+   tofugraph tenants create acme
+   tofugraph keys create --tenant acme --name ci --role applier
    ```
 
-3. Use it as the backend of a configuration:
+4. Use it as the backend of a configuration:
 
    ```hcl
    terraform {

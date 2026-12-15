@@ -49,7 +49,12 @@ Both run the same code, and a run is claimed by exactly one of them.
    tofugraph github workflow --tenant acme > .github/workflows/tofugraph.yml
    ```
 
-   Add steps that log in to your cloud before the `tofugraph runner` step.
+   Add steps that log in to your cloud before the step that runs the
+   runner. The job downloads the runner from your server and runs it only
+   if its SHA-256 matches the one in the file, which is the runner of the
+   server version that printed it. After upgrading the server, print the
+   workflow again and commit it.
+
    The workflow always runs from the default branch, whatever the pull
    request's base, and the server accepts claims only from that workflow
    file on that branch. So a pull request cannot change what its own plan

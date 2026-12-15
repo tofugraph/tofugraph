@@ -18,6 +18,9 @@ export { RootDO } from "./do/root";
 
 declare const __VERSION__: string;
 const VERSION = __VERSION__;
+/** The runner bundle that pull request jobs download (dist/runner.js), and its SHA-256, set by the build. */
+declare const __RUNNER_JS__: string;
+declare const __RUNNER_SHA256__: string;
 
 // ---- authentication --------------------------------------------------------
 
@@ -147,6 +150,12 @@ export default {
     const url = new URL(req.url);
     try {
       if (url.pathname === "/healthz") return json({ status: "ok", version: VERSION });
+      // The runner holds no secrets; jobs fetch it before they can prove who they are.
+      if (url.pathname === "/api/v1/runner.js" && (req.method === "GET" || req.method === "HEAD")) {
+        return new Response(req.method === "HEAD" ? null : __RUNNER_JS__, {
+          headers: { "content-type": "text/javascript; charset=utf-8", "x-tofugraph-version": VERSION, "x-tofugraph-sha256": __RUNNER_SHA256__, "cache-control": "no-store" },
+        });
+      }
       if (url.pathname.startsWith("/github/")) return await handleGitHub(req, url, env);
       const claim = /^\/api\/v1\/tenants\/([^/]+)\/runs\/([^/]+)\/claim$/.exec(url.pathname);
       if (claim && req.method === "POST") return await claimRun(req, env, url, pathSegment(claim[1]!), pathSegment(claim[2]!));
@@ -367,7 +376,7 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
       if (parts[3] === "workflow" && parts.length === 4 && m === "GET") {
         if (!app) return error(409, "no GitHub App is set up; run tofugraph github setup with the root key");
         const cfg = await t.orchestrationConfig();
-        return json({ path: `.github/workflows/${cfg.workflow}`, content: workflowFile(app.public_url, VERSION) });
+        return json({ path: `.github/workflows/${cfg.workflow}`, content: workflowFile(app.public_url, VERSION, __RUNNER_SHA256__) });
       }
     }
     if (what === "runs") {

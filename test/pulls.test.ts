@@ -2,6 +2,10 @@
 // GitHub, and real OpenTofu or Terraform run by "tofugraph runner" the way
 // the GitHub Actions workflow runs it, or by a self-hosted agent.
 
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Agent } from "../src/cli/agent";
@@ -57,6 +61,24 @@ describe.skipIf(!BIN)("pull requests", () => {
     const wf = await api<{ path: string; content: string }>("GET", "/api/v1/tenants/acme/github/workflow", adminKey);
     expect(wf.body.path).toBe(".github/workflows/tofugraph.yml");
     expect(wf.body.content).toContain(`TOFUGRAPH_URL: ${url}`);
+    // The job runs the runner this server serves, and only if its hash matches.
+    const runner = await fetch(`${url}/api/v1/runner.js`);
+    const sha = createHash("sha256").update(new Uint8Array(await runner.arrayBuffer())).digest("hex");
+    expect(runner.headers.get("x-tofugraph-sha256")).toBe(sha);
+    expect(wf.body.content).toContain(`"${url}/api/v1/runner.js"`);
+    expect(wf.body.content).toContain(`echo "${sha}  $RUNNER_TEMP/tofugraph-runner.mjs" | sha256sum --check --strict -`);
+    expect(wf.body.content).toContain('run: node "$RUNNER_TEMP/tofugraph-runner.mjs"');
+    expect(wf.body.content).not.toContain("npx");
+    // The download step itself works and refuses a runner with another hash.
+    const step = wf.body.content.split("\n").filter((l) => /^\s+(curl|echo) /.test(l)).map((l) => l.trim()).join("\n");
+    expect(step.split("\n")).toHaveLength(2);
+    const tools = spawnSync("sh", ["-c", "command -v curl && command -v sha256sum"]).status === 0;
+    if (tools) {
+      const temp = mkdtempSync(join(tmpdir(), "tofugraph-job-"));
+      expect(spawnSync("bash", ["-eo", "pipefail", "-c", step], { env: { ...process.env, RUNNER_TEMP: temp }, encoding: "utf8" }).status).toBe(0);
+      const tampered = step.replace(sha, "0".repeat(64));
+      expect(spawnSync("bash", ["-eo", "pipefail", "-c", tampered], { env: { ...process.env, RUNNER_TEMP: temp }, encoding: "utf8" }).status).not.toBe(0);
+    }
   });
 
   it("refuses webhooks with a bad signature", async () => {
