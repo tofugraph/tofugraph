@@ -40,6 +40,14 @@ export class FakeGitHub {
   readonly webhookSecret = randomBytes(16).toString("hex");
   readonly repo = { full_name: "acme/infra", id: 100, default_branch: "main" };
   readonly installation = 7;
+  /** The account of each installation of the App. */
+  installations = new Map<number, { login: string; type: "User" | "Organization" }>([[7, { login: "acme", type: "Organization" }]]);
+  readonly clientId = "Iv1.fake";
+  readonly clientSecret = randomBytes(16).toString("hex");
+  /** Sign-in codes and the user each signs in. */
+  oauthCodes = new Map<string, string>();
+  /** Organization roles by "org/login": "admin" or "member". */
+  orgRoles = new Map<string, string>([["acme/acme-owner", "admin"]]);
   /** .tofugraph.yml by commit. */
   configs = new Map<string, string>();
   /** The checkout of each commit, served as its tarball. */
@@ -145,11 +153,29 @@ export class FakeGitHub {
         html_url: `${this.url}/apps/tofugraph-test`,
         pem: this.appKey.privateKey.export({ type: "pkcs1", format: "pem" }),
         webhook_secret: this.webhookSecret,
+        client_id: this.clientId,
+        client_secret: this.clientSecret,
       });
+    }
+    if (path === "/login/oauth/access_token" && m === "POST") {
+      const b = JSON.parse(body || "{}") as { client_id?: string; client_secret?: string; code?: string };
+      // GitHub answers a bad code with 200 and an error.
+      if (b.client_id !== this.clientId || b.client_secret !== this.clientSecret) return this.send(res, 200, { error: "incorrect_client_credentials" });
+      const user = this.oauthCodes.get(b.code ?? "");
+      if (!user) return this.send(res, 200, { error: "bad_verification_code", error_description: "The code passed is incorrect or expired." });
+      this.oauthCodes.delete(b.code!);
+      return this.send(res, 200, { access_token: `ghu_${user}`, token_type: "bearer", scope: "" });
+    }
+    const asUser = /^Bearer ghu_(.+)$/.exec(req.headers.authorization ?? "")?.[1];
+    if (path === "/user" && asUser) return this.send(res, 200, { login: asUser });
+    if ((r = /^\/user\/memberships\/orgs\/([^/]+)$/.exec(path)) && asUser) {
+      const role = this.orgRoles.get(`${r[1]}/${asUser}`);
+      return role ? this.send(res, 200, { state: "active", role }) : this.send(res, 404, { message: "Not Found" });
     }
     if ((r = /^\/app\/installations\/(\d+)(\/access_tokens)?$/.exec(path))) {
       if (!this.appAuth(req)) return this.send(res, 401, { message: "bad app jwt" });
-      if (Number(r[1]) !== this.installation) return this.send(res, 404, { message: "Not Found" });
+      const account = this.installations.get(Number(r[1]));
+      if (!account) return this.send(res, 404, { message: "Not Found" });
       if (r[2]) {
         const req = body ? (JSON.parse(body) as Record<string, unknown>) : {};
         this.tokenRequests.push(req);
@@ -157,7 +183,7 @@ export class FakeGitHub {
         const token = (req.permissions as Record<string, string> | undefined)?.contents === "read" ? "ghs_read" : "ghs_fake";
         return this.send(res, 201, { token, expires_at: new Date(Date.now() + 3600_000).toISOString() });
       }
-      return this.send(res, 200, { id: this.installation, account: { login: "acme" } });
+      return this.send(res, 200, { id: Number(r[1]), account });
     }
     if ((r = /^\/orgs\/([^/]+)\/teams\/([^/]+)\/memberships\/([^/]+)$/.exec(path))) {
       if (!this.tokenAuth(req)) return this.send(res, 401, { message: "Bad credentials" });

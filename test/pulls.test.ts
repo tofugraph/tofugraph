@@ -47,16 +47,45 @@ describe.skipIf(!BIN)("pull requests", () => {
     // A link for another account does not link this installation.
     const other = await api<{ url: string }>("POST", "/api/v1/tenants/acme/github/install", adminKey, { account: "someone-else" });
     const otherState = new URL(other.body.url).searchParams.get("state")!;
-    expect((await fetch(`${url}/github/installed?installation_id=${gh.installation}&state=${encodeURIComponent(otherState)}`)).status).toBe(403);
+    expect((await h.finishInstall(otherState, gh.installation, "acme-owner")).status).toBe(403);
 
     const install = await api<{ url: string }>("POST", "/api/v1/tenants/acme/github/install", adminKey, { account: "acme" });
     expect(install.status).toBe(201);
     expect(install.body.url).toContain(`${gh.url}/apps/tofugraph-test/installations/new?state=`);
     const state = new URL(install.body.url).searchParams.get("state")!;
-    const linked = await fetch(`${url}/github/installed?installation_id=${gh.installation}&setup_action=install&state=${encodeURIComponent(state)}`);
+    // Only someone who administers the installation's account can link it: not a member of the organization, nor someone else.
+    gh.orgRoles.set("acme/acme-member", "member");
+    for (const user of ["acme-member", "mallory"]) {
+      const refused = await h.finishInstall(state, gh.installation, user);
+      expect(refused.status).toBe(403);
+      expect(await refused.text()).not.toContain("<code>acme</code>");
+    }
+    // Nor without signing in.
+    const noCode = await fetch(`${url}/github/installed?installation_id=${gh.installation}&state=${encodeURIComponent(state)}`, { redirect: "manual" });
+    const authState = new URL(noCode.headers.get("location")!).searchParams.get("state")!;
+    expect((await fetch(`${url}/github/authorized?error=access_denied&state=${encodeURIComponent(authState)}`)).status).toBe(403);
+    // The ticket of a sign-in works once.
+    expect((await fetch(`${url}/github/authorized?code=x&state=${encodeURIComponent(authState)}`)).status).toBe(400);
+    const linked = await h.finishInstall(state, gh.installation, "acme-owner");
     expect(linked.status, await linked.clone().text()).toBe(200);
+    const audit = await api<{ events: { action: string; detail: string }[] }>("GET", "/api/v1/tenants/acme/audit", adminKey);
+    expect(audit.body.events.find((e) => e.action === "github.install")!.detail).toBe("acme, confirmed by github:acme-owner");
     const status = await api<{ installations: { id: number; account: string }[] }>("GET", "/api/v1/tenants/acme/github", adminKey);
     expect(status.body.installations).toMatchObject([{ id: gh.installation, account: "acme" }]);
+
+    // A tenant admin cannot take someone else's unlinked installation by naming its account and id.
+    gh.installations.set(8, { login: "victim", type: "Organization" });
+    gh.installations.set(9, { login: "solo", type: "User" });
+    const linkFor = async (account: string) =>
+      new URL((await api<{ url: string }>("POST", "/api/v1/tenants/acme/github/install", adminKey, { account })).body.url).searchParams.get("state")!;
+    const victim = await linkFor("victim");
+    expect((await h.finishInstall(victim, 8, "mallory")).status).toBe(403);
+    const solo = await linkFor("solo");
+    expect((await h.finishInstall(solo, 9, "mallory")).status).toBe(403);
+    // The owner of a personal account can link its installation.
+    expect((await h.finishInstall(solo, 9, "Solo")).status).toBe(200);
+    const after = await api<{ installations: { id: number }[] }>("GET", "/api/v1/tenants/acme/github", adminKey);
+    expect(after.body.installations.map((i) => i.id).sort()).toEqual([7, 9]);
 
     const wf = await api<{ path: string; content: string }>("GET", "/api/v1/tenants/acme/github/workflow", adminKey);
     expect(wf.body.path).toBe(".github/workflows/tofugraph.yml");

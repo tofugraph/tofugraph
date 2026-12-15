@@ -25,7 +25,13 @@ export interface GitHubApp {
   public_url: string;
   private_key: string;
   webhook_secret: string;
+  /** The App's OAuth client, with which the person linking an installation proves they administer it. Null for an App created before it was kept. */
+  client_id: string | null;
+  client_secret: string | null;
 }
+
+/** The kinds of single-use ticket: creating the App, installing it for a tenant, and confirming who links an installation. */
+export type TicketKind = "setup" | "install" | "authorize";
 
 export interface Installation {
   id: number;
@@ -51,6 +57,11 @@ export class RootDO extends DurableObject<Env> {
     this.sealer = new Sealer(env.TOFUGRAPH_ENCRYPTION_KEY);
     ctx.blockConcurrencyWhile(async () => {
       for (const s of SCHEMA.split(";").map((x) => x.trim()).filter(Boolean)) this.sql.exec(s);
+      const cols = this.sql.exec<{ name: string }>("PRAGMA table_info(github_app)").toArray();
+      if (!cols.some((c) => c.name === "client_id")) {
+        this.sql.exec("ALTER TABLE github_app ADD COLUMN client_id TEXT");
+        this.sql.exec("ALTER TABLE github_app ADD COLUMN client_secret BLOB");
+      }
     });
   }
 
@@ -97,8 +108,8 @@ export class RootDO extends DurableObject<Env> {
 
   // ---- GitHub App ------------------------------------------------------
 
-  /** Creates a single-use ticket for the setup or install flow and returns its secret. */
-  async createTicket(kind: "setup" | "install", data: Record<string, unknown>): Promise<string> {
+  /** Creates a single-use ticket for the setup, install or authorize flow and returns its secret. */
+  async createTicket(kind: TicketKind, data: Record<string, unknown>): Promise<string> {
     const secret = randomSecret();
     const now = Date.now();
     this.sql.exec("DELETE FROM tickets WHERE expires_at < ?", now);
@@ -107,7 +118,7 @@ export class RootDO extends DurableObject<Env> {
   }
 
   /** Returns a ticket's data (JSON) if it is valid, and deletes it when consume is set. */
-  async takeTicket(secret: string, kind: "setup" | "install", consume: boolean): Promise<string | null> {
+  async takeTicket(secret: string, kind: TicketKind, consume: boolean): Promise<string | null> {
     const hash = await sha256Hex(secret);
     const t = this.sql.exec<{ data: string; expires_at: number }>("SELECT data, expires_at FROM tickets WHERE hash = ? AND kind = ?", hash, kind).toArray()[0];
     if (!t || t.expires_at < Date.now()) return null;
@@ -118,13 +129,14 @@ export class RootDO extends DurableObject<Env> {
   async saveGitHubApp(app: GitHubApp, actor: string): Promise<void> {
     const key = await this.sealer.sealText(app.private_key);
     const secret = await this.sealer.sealText(app.webhook_secret);
+    const clientSecret = app.client_secret === null ? null : await this.sealer.sealText(app.client_secret);
     this.sql.exec(
-      `INSERT INTO github_app (id, app_id, slug, owner, html_url, public_url, private_key, webhook_secret, created_at, created_by)
-       VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO github_app (id, app_id, slug, owner, html_url, public_url, private_key, webhook_secret, client_id, client_secret, created_at, created_by)
+       VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET app_id = excluded.app_id, slug = excluded.slug, owner = excluded.owner, html_url = excluded.html_url,
          public_url = excluded.public_url, private_key = excluded.private_key, webhook_secret = excluded.webhook_secret,
-         created_at = excluded.created_at, created_by = excluded.created_by`,
-      app.app_id, app.slug, app.owner, app.html_url, app.public_url, key, secret, Date.now(), actor,
+         client_id = excluded.client_id, client_secret = excluded.client_secret, created_at = excluded.created_at, created_by = excluded.created_by`,
+      app.app_id, app.slug, app.owner, app.html_url, app.public_url, key, secret, app.client_id, clientSecret, Date.now(), actor,
     );
     // Installations belong to the App; a new App starts without any.
     this.sql.exec("DELETE FROM installations");
@@ -132,9 +144,17 @@ export class RootDO extends DurableObject<Env> {
 
   async gitHubApp(): Promise<GitHubApp | null> {
     const r = this.sql
-      .exec<{ app_id: number; slug: string; owner: string; html_url: string; public_url: string; private_key: ArrayBuffer; webhook_secret: ArrayBuffer }>(
-        "SELECT app_id, slug, owner, html_url, public_url, private_key, webhook_secret FROM github_app WHERE id = 1",
-      )
+      .exec<{
+        app_id: number;
+        slug: string;
+        owner: string;
+        html_url: string;
+        public_url: string;
+        private_key: ArrayBuffer;
+        webhook_secret: ArrayBuffer;
+        client_id: string | null;
+        client_secret: ArrayBuffer | null;
+      }>("SELECT app_id, slug, owner, html_url, public_url, private_key, webhook_secret, client_id, client_secret FROM github_app WHERE id = 1")
       .toArray()[0];
     if (!r) return null;
     return {
@@ -145,6 +165,8 @@ export class RootDO extends DurableObject<Env> {
       public_url: r.public_url,
       private_key: await this.sealer.openText(new Uint8Array(r.private_key)),
       webhook_secret: await this.sealer.openText(new Uint8Array(r.webhook_secret)),
+      client_id: r.client_id,
+      client_secret: r.client_secret === null ? null : await this.sealer.openText(new Uint8Array(r.client_secret)),
     };
   }
 

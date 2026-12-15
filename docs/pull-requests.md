@@ -27,8 +27,9 @@ Both run the same code, and a run is claimed by exactly one of them.
    tofugraph github setup --name tofugraph-acme [--org acme] [--public]
    ```
 
-   The App's private key and webhook secret are stored in the deployment's
-   Durable Objects, encrypted when `TOFUGRAPH_ENCRYPTION_KEY` is set. Use
+   The App's private key, webhook secret and OAuth client secret are
+   stored in the deployment's Durable Objects, encrypted when
+   `TOFUGRAPH_ENCRYPTION_KEY` is set. Use
    `--public` when tenants install the App in more than one GitHub account.
 
 2. **Install it for a tenant** with a tenant admin key, and pick the
@@ -38,9 +39,11 @@ Both run the same code, and a run is claimed by exactly one of them.
    tofugraph github install --tenant acme --account acme
    ```
 
-   The link only links an installation on the named account. Each
-   installation belongs to one tenant. `tofugraph github status` shows
-   them.
+   After the installation, GitHub asks you to sign in with the App. The
+   installation is linked only if it is on the named account and you
+   administer that account: it is your own, or you are an owner of the
+   organization. Each installation belongs to one tenant. `tofugraph github
+   status` shows them.
 
 3. **Add the workflow** to each repository's default branch, or set up an
    [agent](#self-hosted-agents) instead:

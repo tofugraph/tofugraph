@@ -2,9 +2,9 @@
 // linking installations to tenants, and receiving webhooks.
 
 import type { Env } from "./env";
-import { appJwt, GitHub, githubUrls, importPrivateKey, verifyWebhook } from "./lib/github";
+import { appJwt, GitHub, GitHubError, githubUrls, importPrivateKey, verifyWebhook, type GitHubUrls } from "./lib/github";
 import { error, json } from "./lib/http";
-import type { GitHubApp } from "./do/root";
+import type { GitHubApp, TicketKind } from "./do/root";
 
 const EVENTS = ["pull_request", "issue_comment", "workflow_run"];
 const PERMISSIONS = {
@@ -29,7 +29,7 @@ async function gitHubApp(env: Env): Promise<GitHubApp | null> {
 
 type Ticket = Record<string, string | boolean | null>;
 
-async function ticketData(env: Env, secret: string, kind: "setup" | "install", consume: boolean): Promise<Ticket | null> {
+async function ticketData(env: Env, secret: string, kind: TicketKind, consume: boolean): Promise<Ticket | null> {
   if (!secret) return null;
   const t = await env.ROOT.getByName("root").takeTicket(secret, kind, consume);
   return t ? (JSON.parse(t) as Ticket) : null;
@@ -55,6 +55,9 @@ export function manifest(publicUrl: string, name: string, isPublic: boolean) {
     redirect_url: `${publicUrl}/github/created`,
     setup_url: `${publicUrl}/github/installed`,
     setup_on_update: false,
+    // The person who links an installation to a tenant signs in with the App, to show that they administer the installation's account.
+    callback_urls: [`${publicUrl}/github/authorized`],
+    request_oauth_on_install: false,
     public: isPublic,
     default_permissions: PERMISSIONS,
     default_events: EVENTS,
@@ -111,9 +114,28 @@ export async function handleGitHub(req: Request, url: URL, env: Env): Promise<Re
       headers: { accept: "application/vnd.github+json", "user-agent": "tofugraph" },
     });
     if (!res.ok) return page("GitHub refused the App", `<p>${esc(await res.text())}</p>`, 502);
-    const a = (await res.json()) as { id: number; slug: string; owner: { login: string }; html_url: string; pem: string; webhook_secret: string };
+    const a = (await res.json()) as {
+      id: number;
+      slug: string;
+      owner: { login: string };
+      html_url: string;
+      pem: string;
+      webhook_secret: string;
+      client_id: string;
+      client_secret: string;
+    };
     await root.saveGitHubApp(
-      { app_id: a.id, slug: a.slug, owner: a.owner.login, html_url: a.html_url, public_url: String(t.public_url), private_key: a.pem, webhook_secret: a.webhook_secret },
+      {
+        app_id: a.id,
+        slug: a.slug,
+        owner: a.owner.login,
+        html_url: a.html_url,
+        public_url: String(t.public_url),
+        private_key: a.pem,
+        webhook_secret: a.webhook_secret,
+        client_id: a.client_id ?? null,
+        client_secret: a.client_secret ?? null,
+      },
       String(t.actor),
     );
     appCache.exp = 0;
@@ -123,6 +145,8 @@ export async function handleGitHub(req: Request, url: URL, env: Env): Promise<Re
     );
   }
 
+  // After installing, GitHub sends the person here with the installation's id. Anyone can make up that id, so
+  // before linking it they sign in with the App, and /github/authorized checks that they administer its account.
   if (path === "/github/installed" && req.method === "GET") {
     const ticket = url.searchParams.get("state") ?? "";
     const id = Number(url.searchParams.get("installation_id"));
@@ -131,13 +155,44 @@ export async function handleGitHub(req: Request, url: URL, env: Env): Promise<Re
     if (!Number.isInteger(id) || id <= 0) return page("Missing installation", "<p>GitHub did not say which installation this is.</p>", 400);
     const app = await gitHubApp(env);
     if (!app) return page("No GitHub App", "<p>Run <code>tofugraph github setup</code> first.</p>", 400);
+    if (!app.client_id || !app.client_secret) {
+      return page("GitHub App too old", "<p>This GitHub App was created without the sign-in that confirms who links an installation. Run <code>tofugraph github setup</code> again to create a new one.</p>", 409);
+    }
+    const auth = await root.createTicket("authorize", { ticket, installation_id: id });
+    const to = new URL(`${urls.web}/login/oauth/authorize`);
+    to.searchParams.set("client_id", app.client_id);
+    to.searchParams.set("redirect_uri", `${app.public_url}/github/authorized`);
+    to.searchParams.set("state", auth);
+    to.searchParams.set("allow_signup", "false");
+    return new Response(null, { status: 302, headers: { location: to.toString(), "cache-control": "no-store" } });
+  }
+
+  if (path === "/github/authorized" && req.method === "GET") {
+    const auth = await ticketData(env, url.searchParams.get("state") ?? "", "authorize", true);
+    if (!auth) return page("Link expired", "<p>Open the link from <code>tofugraph github install</code> again.</p>", 400);
+    const ticket = String(auth.ticket);
+    const id = Number(auth.installation_id);
+    const t = await ticketData(env, ticket, "install", false);
+    if (!t) return page("Link expired", "<p>Open the link from <code>tofugraph github install</code> again.</p>", 400);
+    const code = url.searchParams.get("code") ?? "";
+    if (!code) return page("Not signed in", "<p>GitHub did not confirm who you are, so the installation was not linked.</p>", 403);
+    const app = await gitHubApp(env);
+    if (!app?.client_id || !app.client_secret) return page("No GitHub App", "<p>Run <code>tofugraph github setup</code> first.</p>", 400);
+    let user: string;
     let account: string;
     try {
+      const token = await userToken(urls, app, code);
+      const asUser = new GitHub(urls.api, `Bearer ${token}`);
+      user = (await asUser.json<{ login: string }>("GET", "/user")).login;
       const jwt = await appJwt(app.app_id, await importPrivateKey(app.private_key));
-      const inst = await new GitHub(urls.api, `Bearer ${jwt}`).json<{ account: { login: string } }>("GET", `/app/installations/${id}`);
+      const inst = await new GitHub(urls.api, `Bearer ${jwt}`).json<{ account: { login: string; type: string } }>("GET", `/app/installations/${id}`);
       account = inst.account.login;
+      // Only someone who administers an account can install an App on it. Until that is shown, say nothing about the installation.
+      if (!(await administers(asUser, user, inst.account))) {
+        return page("Not allowed", `<p>@${esc(user)} does not administer the account of this installation, so it was not linked.</p>`, 403);
+      }
     } catch (e) {
-      return page("Unknown installation", `<p>${esc((e as Error).message)}</p>`, 400);
+      return page("Could not confirm the installation", `<p>${esc((e as Error).message)}</p>`, 400);
     }
     // The link was made for one account; an installation elsewhere does not belong to this tenant.
     if (account.toLowerCase() !== String(t.account).toLowerCase()) {
@@ -147,7 +202,7 @@ export async function handleGitHub(req: Request, url: URL, env: Env): Promise<Re
     const r = await root.linkInstallation(id, tenant, account);
     if ("error" in r) return page("Already linked", `<p>${esc(r.error)}.</p>`, 409);
     await root.takeTicket(ticket, "install", true);
-    await env.TENANT.getByName(tenant).recordAudit(String(t.actor), "github.install", String(id), account);
+    await env.TENANT.getByName(tenant).recordAudit(String(t.actor), "github.install", String(id), `${account}, confirmed by github:${user}`);
     return page(
       "Installed",
       `<p>Pull requests in <code>${esc(account)}</code> now run for tenant <code>${esc(tenant)}</code>. Add the workflow to each repository with <code>tofugraph github workflow</code>, and describe its projects in <code>.tofugraph.yml</code>.</p>`,
@@ -155,4 +210,28 @@ export async function handleGitHub(req: Request, url: URL, env: Env): Promise<Re
   }
 
   return error(404, "not found");
+}
+
+/** Exchanges the code GitHub sent back after sign-in for a user access token. */
+async function userToken(urls: GitHubUrls, app: GitHubApp, code: string): Promise<string> {
+  const res = await fetch(`${urls.web}/login/oauth/access_token`, {
+    method: "POST",
+    headers: { accept: "application/json", "content-type": "application/json", "user-agent": "tofugraph" },
+    body: JSON.stringify({ client_id: app.client_id, client_secret: app.client_secret, code, redirect_uri: `${app.public_url}/github/authorized` }),
+  });
+  const body = (await res.json().catch(() => ({}))) as { access_token?: string; error?: string; error_description?: string };
+  if (!res.ok || !body.access_token) throw new Error(`GitHub did not confirm the sign-in: ${body.error_description ?? body.error ?? res.status}`);
+  return body.access_token;
+}
+
+/** Whether a user administers a GitHub account: it is theirs, or they are an owner of the organization. */
+async function administers(asUser: GitHub, user: string, account: { login: string; type: string }): Promise<boolean> {
+  if (account.type !== "Organization") return account.login.toLowerCase() === user.toLowerCase();
+  try {
+    const m = await asUser.json<{ state: string; role: string }>("GET", `/user/memberships/orgs/${encodeURIComponent(account.login)}`);
+    return m.state === "active" && m.role === "admin";
+  } catch (e) {
+    if (e instanceof GitHubError && (e.status === 404 || e.status === 403)) return false;
+    throw e;
+  }
 }

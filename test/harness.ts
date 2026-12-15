@@ -118,7 +118,24 @@ export class Harness {
     expect((await fetch(`${this.url}/github/created?code=abc&state=${encodeURIComponent(ticket)}`)).status).toBe(200);
     const install = await this.api<{ url: string }>("POST", "/api/v1/tenants/acme/github/install", this.adminKey, { account: "acme" });
     const state = new URL(install.body.url).searchParams.get("state")!;
-    expect((await fetch(`${this.url}/github/installed?installation_id=${this.gh.installation}&state=${encodeURIComponent(state)}`)).status).toBe(200);
+    expect((await this.finishInstall(state, this.gh.installation, "acme-owner")).status).toBe(200);
+  }
+
+  /**
+   * Plays GitHub after an installation: it sends the person to /github/installed,
+   * which sends them to sign in, and GitHub sends them back to /github/authorized
+   * signed in as user.
+   */
+  async finishInstall(state: string, installation: number, user: string): Promise<Response> {
+    const installed = await fetch(`${this.url}/github/installed?installation_id=${installation}&setup_action=install&state=${encodeURIComponent(state)}`, { redirect: "manual" });
+    if (installed.status !== 302) return installed;
+    const to = new URL(installed.headers.get("location")!);
+    expect(`${to.origin}${to.pathname}`).toBe(`${this.gh.url}/login/oauth/authorize`);
+    expect(to.searchParams.get("client_id")).toBe(this.gh.clientId);
+    expect(to.searchParams.get("redirect_uri")).toBe(`${this.url}/github/authorized`);
+    const code = `code-${Math.random().toString(36).slice(2)}`;
+    this.gh.oauthCodes.set(code, user);
+    return fetch(`${this.url}/github/authorized?code=${code}&state=${encodeURIComponent(to.searchParams.get("state")!)}`);
   }
 
   async api<T = unknown>(method: string, path: string, key: string, body?: unknown): Promise<{ status: number; body: T }> {
