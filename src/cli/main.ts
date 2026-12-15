@@ -588,8 +588,9 @@ github
   .requiredOption("--name <name>", "the App's name, unique on GitHub, for example tofugraph-acme")
   .option("--org <org>", "create the App in this organization instead of your user account")
   .option("--public", "let other accounts install the App, for tenants in other organizations")
-  .action(async (o: { name: string; org?: string; public?: boolean }) => {
-    const r = await connect(undefined, false).client.json<{ url: string }>("POST", "/api/v1/github/setup", { name: o.name, org: o.org, public: !!o.public });
+  .option("--replace", "replace the App this server has; every installation must then be linked again")
+  .action(async (o: { name: string; org?: string; public?: boolean; replace?: boolean }) => {
+    const r = await connect(undefined, false).client.json<{ url: string }>("POST", "/api/v1/github/setup", { name: o.name, org: o.org, public: !!o.public, replace: !!o.replace });
     err("Open this link within 10 minutes to create the App on GitHub:");
     out(r.url);
   });

@@ -4,10 +4,11 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { parse } from "yaml";
 import { Agent } from "../src/cli/agent";
 import { BIN, CLI, Harness, ok, run, TOFUGRAPH_YML, until, baseEnv } from "./harness";
 import { ROOT_KEY } from "./server";
@@ -91,23 +92,56 @@ describe.skipIf(!BIN)("pull requests", () => {
     const wf = await api<{ path: string; content: string }>("GET", "/api/v1/tenants/acme/github/workflow", adminKey);
     expect(wf.body.path).toBe(".github/workflows/tofugraph.yml");
     expect(wf.body.content).toContain(`TOFUGRAPH_URL: ${url}`);
-    // The job runs the runner this server serves, and only if its hash matches.
+    expect(wf.body.content).not.toContain("npx");
+    // The job runs the runner this server serves, and only if its hash is the one in the file.
     const runner = await fetch(`${url}/api/v1/runner.js`);
     const sha = createHash("sha256").update(new Uint8Array(await runner.arrayBuffer())).digest("hex");
     expect(runner.headers.get("x-tofugraph-sha256")).toBe(sha);
-    expect(wf.body.content).toContain(`"${url}/api/v1/runner.js"`);
-    expect(wf.body.content).toContain(`echo "${sha}  $RUNNER_TEMP/tofugraph-runner.mjs" | sha256sum --check --strict -`);
-    expect(wf.body.content).toContain('run: node "$RUNNER_TEMP/tofugraph-runner.mjs"');
-    expect(wf.body.content).not.toContain("npx");
-    // The download step itself works and refuses a runner with another hash.
-    const step = wf.body.content.split("\n").filter((l) => /^\s+(curl|echo) /.test(l)).map((l) => l.trim()).join("\n");
-    expect(step.split("\n")).toHaveLength(2);
+    type Step = { run?: string; shell?: string; env?: Record<string, string>; if?: unknown; "continue-on-error"?: unknown; "timeout-minutes"?: unknown };
+    const steps = (parse(wf.body.content) as { jobs: { run: { steps: Step[] } } }).jobs.run.steps;
+    const file = '"$RUNNER_TEMP/tofugraph-runner.mjs"';
+    const check = `echo "${sha}  $RUNNER_TEMP/tofugraph-runner.mjs" | sha256sum --check --strict -`;
+    const download = steps.findIndex((s) => s.run?.includes("/api/v1/runner.js"));
+    const start = steps.findIndex((s) => s.run?.includes("node "));
+    expect(download).toBeGreaterThanOrEqual(0);
+    expect(start).toBeGreaterThan(download);
+    expect(steps.filter((s) => s.run?.includes("tofugraph-runner.mjs"))).toHaveLength(2);
+    // The download has a time limit, and the hash is checked after it and again right before node runs the file.
+    expect(steps[download]!.run!.trim().split("\n")).toEqual([
+      `curl -fsS --connect-timeout 20 --max-time 60 --retry 3 --retry-max-time 180 -o ${file} "${url}/api/v1/runner.js"`,
+      check,
+    ]);
+    expect(steps[download]!["timeout-minutes"]).toBe(5);
+    expect(steps[start]!.run!.trim().split("\n")).toEqual([check, `node ${file}`]);
+    expect(steps[start]!.env).toEqual({ TOFUGRAPH_URL: url, TOFUGRAPH_RUN: "${{ inputs.run }}" });
+    for (const s of [steps[download]!, steps[start]!]) {
+      // GitHub runs shell: bash with -e, so a failed check ends the step and the job.
+      expect(s.shell).toBe("bash");
+      expect(s.if).toBeUndefined();
+      expect(s["continue-on-error"]).toBeUndefined();
+    }
+    // Run the two steps the way GitHub runs them.
     const tools = spawnSync("sh", ["-c", "command -v curl && command -v sha256sum"]).status === 0;
     if (tools) {
       const temp = mkdtempSync(join(tmpdir(), "tofugraph-job-"));
-      expect(spawnSync("bash", ["-eo", "pipefail", "-c", step], { env: { ...process.env, RUNNER_TEMP: temp }, encoding: "utf8" }).status).toBe(0);
-      const tampered = step.replace(sha, "0".repeat(64));
-      expect(spawnSync("bash", ["-eo", "pipefail", "-c", tampered], { env: { ...process.env, RUNNER_TEMP: temp }, encoding: "utf8" }).status).not.toBe(0);
+      const job = (script: string) => {
+        writeFileSync(join(temp, "step.sh"), script);
+        const env = { ...process.env, RUNNER_TEMP: temp, PATH: `${dirname(process.execPath)}:${process.env.PATH}`, TOFUGRAPH_RUN: "" };
+        return spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", join(temp, "step.sh")], { env, encoding: "utf8" });
+      };
+      expect(job(steps[download]!.run!).status).toBe(0);
+      // A file written for another server version stops the job at the download.
+      expect(job(steps[download]!.run!.replaceAll(sha, "0".repeat(64))).status).not.toBe(0);
+      // A runner replaced by a step in between is not run.
+      const ran = join(temp, "ran");
+      const other = `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(ran)}, "ran");\n`;
+      writeFileSync(join(temp, "tofugraph-runner.mjs"), other);
+      expect(job(steps[start]!.run!).status).not.toBe(0);
+      expect(existsSync(ran)).toBe(false);
+      // With its own hash in the file, the same runner does run, so the check above is what stopped it.
+      const otherSha = createHash("sha256").update(other).digest("hex");
+      expect(job(steps[start]!.run!.replaceAll(sha, otherSha)).status).toBe(0);
+      expect(existsSync(ran)).toBe(true);
     }
   });
 

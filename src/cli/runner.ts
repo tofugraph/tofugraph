@@ -40,11 +40,10 @@ const REPORT_RETRY_MS = [2_000, 5_000, 15_000, 30_000];
  * Sends a run's report. A lost connection, a server error or a 429 is tried
  * again after each wait in waits; the server accepts a report it already has.
  */
-export async function sendReport(send: () => Promise<unknown>, log: (s: string) => void, waits = REPORT_RETRY_MS): Promise<void> {
+export async function sendReport<T>(send: () => Promise<T>, log: (s: string) => void, waits = REPORT_RETRY_MS): Promise<T> {
   for (let i = 0; ; i++) {
     try {
-      await send();
-      return;
+      return await send();
     } catch (e) {
       const retry = !(e instanceof ApiError) || e.status >= 500 || e.status === 429;
       if (!retry || i >= waits.length) throw e;
@@ -131,9 +130,17 @@ export async function executeRun(
     if (output.length > OUTPUT_KEEP * 2) output = output.slice(-OUTPUT_KEEP);
   };
   const report = (body: Record<string, unknown>) =>
-    sendReport(() => client.json("POST", runPath + "/report", { log_url: logUrl, ...body, output: output.slice(-OUTPUT_KEEP) }), opts.log);
+    sendReport(() => client.json<{ status?: string }>("POST", runPath + "/report", { log_url: logUrl, ...body, output: output.slice(-OUTPUT_KEEP) }), opts.log);
   // Set once the plan or apply has finished; a report that fails after that must not turn the run into a failure.
   let succeeded = false;
+  // Set once the server has the result, which it may still turn into a failure, for example when the plan could not
+  // be frozen; nothing is reported after that.
+  let alreadyReported = false;
+  const reported = async (body: Record<string, unknown>) => {
+    const res = await report(body);
+    alreadyReported = true;
+    if (res?.status !== "succeeded") throw new Error(`the server recorded the ${run.command} as ${res?.status ?? "unknown"}; see the pull request for why`);
+  };
   const beat = setInterval(() => void client.json("POST", runPath + "/heartbeat").catch(() => undefined), HEARTBEAT_MS);
   beat.unref();
 
@@ -159,25 +166,28 @@ export async function executeRun(
       }
       // Nothing to apply: end the transaction now. A plan writes no state, so there is nothing to commit.
       else await client.json("POST", `${txPath}/abort`, { reason: "the plan has no changes" });
+      // The changes the plan reserved, as the server stored them, so that the server freezes exactly these.
+      const intentSha = tx.hasChanges ? sha256(new TextEncoder().encode(JSON.stringify(tx.intent ?? []))) : null;
       succeeded = true;
-      await report({ ok: true, summary: planSummary(tx.showJson, instances, tx.hasChanges), plan_sha256: planSha });
+      await reported({ ok: true, summary: planSummary(tx.showJson, instances, tx.hasChanges), plan_sha256: planSha, intent_sha256: intentSha });
     } else {
+      // Apply only the plan that was approved, which the server froze with its digest.
+      if (!run.plan_sha256) throw new Error("this run has no approved plan digest; plan the pull request again; nothing was applied");
       const res = await client.request("GET", `${txPath}/plan`);
       const plan = new Uint8Array(await res.arrayBuffer());
-      // Apply only the plan that was approved.
-      if (run.plan_sha256 && sha256(plan) !== run.plan_sha256) {
+      if (sha256(plan) !== run.plan_sha256) {
         throw new Error(`the downloaded plan (sha256 ${sha256(plan)}) is not the plan that was approved (sha256 ${run.plan_sha256}); nothing was applied`);
       }
       writeFileSync(planPath, plan, { mode: 0o600 });
       await r.apply(planPath, run.tx_id, [], tee);
       succeeded = true;
-      await report({ ok: true });
+      await reported({ ok: true });
     }
     opts.log(`tofugraph: ${run.command} of ${run.project.name} succeeded`);
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    if (succeeded) throw new Error(`the ${run.command} succeeded, but its result could not be reported: ${msg}`);
-    await report({ ok: false, error: msg }).catch((re: unknown) => opts.log(`tofugraph: reporting the failure: ${(re as Error).message}`));
+    if (succeeded && !alreadyReported) throw new Error(`the ${run.command} succeeded, but its result could not be reported: ${msg}`);
+    if (!alreadyReported) await report({ ok: false, error: msg }).catch((re: unknown) => opts.log(`tofugraph: reporting the failure: ${(re as Error).message}`));
     if (e instanceof ApiError && e.status === 409 && !msg.includes("conflict")) throw new Error(`the run was cancelled or changed: ${msg}`);
     throw e;
   } finally {

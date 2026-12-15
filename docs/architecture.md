@@ -53,6 +53,9 @@ further coordination. Its tables:
   `tx_plan` (saved plan files of open transactions, optionally encrypted).
 
 A daily alarm expires old transactions and applies the retention policy.
+Audited actions on the state go into an `audit_outbox` table in the same
+transaction as the change, and are sent to the tenant's audit log; the alarm
+sends again what could not be sent.
 A transaction that an apply may have changed is never expired or aborted
 on its own; it is kept open and marked for a person.
 
@@ -74,15 +77,24 @@ which pushes queued runs to them; an idle connection costs no Durable
 Object duration.
 
 A webhook delivery is stored before the server answers GitHub, then
-handled. GitHub events for one tenant are handled one at a time. A delivery
-that fails, for example because GitHub's API is down, is tried again after
-1, 2, 4 and up to 30 minutes, 8 times in all (the Worker variable
-`TOFUGRAPH_EVENT_RETRY_SECONDS` sets the first wait). Later deliveries about
-the same pull request wait for it, so they are handled in the order they
-came. A delivery that still fails, or that GitHub refused with 400, 404, 410
-or 422, is dropped and logged; GitHub's Redeliver button sends it again.
+handled. Only the fields Tofugraph reads are stored, so every delivery fits
+whatever GitHub sent. GitHub events for one tenant are handled one at a
+time. A delivery that fails, for example because GitHub's API is down, or
+whose handling was cut short, is tried again after 1, 2, 4 and up to 30
+minutes, 8 times in all (the Worker variable `TOFUGRAPH_EVENT_RETRY_SECONDS`
+sets the first wait); a pull request event that is tried again plans the
+pull request afresh. Later deliveries about the same pull request wait for
+it, so they are handled in the order they came. A delivery that still fails,
+or that GitHub refused with 400, 404, 410 or 422, is dropped and logged;
+GitHub's Redeliver button sends it again.
+
+Starting a run's workflow is retried the same way, as the same run, up to 6
+times; a dispatch that was cut short is picked up by the alarm. Before an
+apply is dispatched again, it is checked again as a comment or a merge would
+be now: the tenant's settings, the apply teams and the requirements.
+
 The object's alarm fires at the earliest run deadline or retry, fails runs
-that stopped reporting and retries deliveries.
+that stopped reporting, dispatches runs again and retries deliveries.
 
 ## RootDO
 

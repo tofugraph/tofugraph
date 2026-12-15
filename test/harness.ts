@@ -4,7 +4,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Miniflare } from "miniflare";
@@ -123,20 +123,43 @@ export class Harness {
   }
 
   /**
-   * Plays GitHub after an installation: it sends the person to /github/installed,
-   * which sends them to sign in, and GitHub sends them back to /github/authorized
-   * signed in as user.
+   * Plays GitHub and the browser after an installation: GitHub sends the
+   * person to /github/installed, which sends them to sign in; GitHub sends
+   * them back to /github/authorized signed in as user, which asks them to
+   * confirm; and they confirm. Returns the first response that is not the
+   * next step, or the confirmation's.
    */
   async finishInstall(state: string, installation: number, user: string): Promise<Response> {
+    const signIn = await this.signIn(state, installation, user);
+    if ("response" in signIn) return signIn.response;
+    if (signIn.authorized.status !== 200) return signIn.authorized;
+    return this.confirmLink(await signIn.authorized.text(), signIn.cookie);
+  }
+
+  /** The first two steps of finishInstall: the browser's link cookie and /github/authorized's response. */
+  async signIn(state: string, installation: number, user: string): Promise<{ cookie: string; authorized: Response } | { response: Response }> {
     const installed = await fetch(`${this.url}/github/installed?installation_id=${installation}&setup_action=install&state=${encodeURIComponent(state)}`, { redirect: "manual" });
-    if (installed.status !== 302) return installed;
+    if (installed.status !== 302) return { response: installed };
+    const cookie = (installed.headers.get("set-cookie") ?? "").split(";")[0]!;
+    expect(cookie).toMatch(/^tg_link=[A-Za-z0-9_-]{43}$/);
     const to = new URL(installed.headers.get("location")!);
     expect(`${to.origin}${to.pathname}`).toBe(`${this.gh.url}/login/oauth/authorize`);
     expect(to.searchParams.get("client_id")).toBe(this.gh.clientId);
     expect(to.searchParams.get("redirect_uri")).toBe(`${this.url}/github/authorized`);
+    expect(to.searchParams.get("code_challenge_method")).toBe("S256");
     const code = `code-${Math.random().toString(36).slice(2)}`;
     this.gh.oauthCodes.set(code, user);
-    return fetch(`${this.url}/github/authorized?code=${code}&state=${encodeURIComponent(to.searchParams.get("state")!)}`);
+    this.gh.oauthChallenges.set(code, to.searchParams.get("code_challenge")!);
+    const authorized = await fetch(`${this.url}/github/authorized?code=${code}&state=${encodeURIComponent(to.searchParams.get("state")!)}`, { headers: { cookie } });
+    return { cookie, authorized };
+  }
+
+  /** Submits the confirmation form of a /github/authorized page, with the browser's cookie. */
+  confirmLink(page: string, cookie: string): Promise<Response> {
+    const confirm = /name="confirm" value="([^"]+)"/.exec(page)?.[1];
+    expect(confirm, page).toBeTruthy();
+    expect(page).toContain(`action="${this.url}/github/link"`);
+    return fetch(`${this.url}/github/link`, { method: "POST", headers: { cookie, "content-type": "application/x-www-form-urlencoded" }, body: `confirm=${encodeURIComponent(confirm!)}` });
   }
 
   async api<T = unknown>(method: string, path: string, key: string, body?: unknown): Promise<{ status: number; body: T }> {
@@ -158,13 +181,15 @@ export class Harness {
 
   private runnerFile: Promise<string> | null = null;
 
-  /** Downloads the runner from the server once, as the workflow does, and checks its SHA-256. */
+  /** Downloads the runner from the server once, as the workflow does, and checks that it is the one the build made. */
   runner(): Promise<string> {
     this.runnerFile ??= (async () => {
       const res = await fetch(`${this.url}/api/v1/runner.js`);
       expect(res.status).toBe(200);
       const body = new Uint8Array(await res.arrayBuffer());
-      expect(createHash("sha256").update(body).digest("hex")).toBe(res.headers.get("x-tofugraph-sha256"));
+      const sha = createHash("sha256").update(body).digest("hex");
+      expect(sha).toBe(createHash("sha256").update(readFileSync(resolve("dist/runner.js"))).digest("hex"));
+      expect(res.headers.get("x-tofugraph-sha256")).toBe(sha);
       const file = join(mkdtempSync(join(tmpdir(), "tofugraph-runner-")), "tofugraph-runner.mjs");
       writeFileSync(file, body);
       return file;
@@ -194,8 +219,8 @@ export class Harness {
     ok(await run(process.execPath, [CLI, "apply", "--auto-approve"], dir, env));
   }
 
-  async runsOf(n: number): Promise<Run[]> {
-    return (await this.api<{ runs: Run[] }>("GET", `/api/v1/tenants/acme/runs?repo=acme/infra&pr=${n}`, this.adminKey)).body.runs;
+  async runsOf(n: number, repo = "acme/infra"): Promise<Run[]> {
+    return (await this.api<{ runs: Run[] }>("GET", `/api/v1/tenants/acme/runs?repo=${repo}&pr=${n}`, this.adminKey)).body.runs;
   }
 
   /** Waits until the pull request's newest runs of a command have finished. */

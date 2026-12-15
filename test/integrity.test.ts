@@ -145,6 +145,39 @@ describe("state integrity", () => {
     expect(values(state)).toEqual({ a: "a1", b: "b1" });
     expect(state.lineage).toBe("first");
     expect(state.serial).toBe(2);
+    // Both keep the revision they began on, an empty state, in their history.
+    for (const t of [t1, t2]) expect((await call("GET", S("empty", `/transactions/${t}`))).json.base_revision).toBe(0);
+  });
+
+  it("refuses a commit that changes the provider of instances another transaction holds", async () => {
+    const P = 'provider["terraform.io/builtin/terraform"]';
+    const file = (serial: number, provider: string, xs: string[]) => ({
+      version: 4,
+      terraform_version: "1.13.11",
+      serial,
+      lineage: "L",
+      outputs: {},
+      resources: [{ mode: "managed", type: "terraform_data", name: "x", provider, each: "list", instances: xs.map((v, i) => ({ index_key: i, schema_version: 0, attributes: { input: v } })) }],
+    });
+    const xs = async () => ((await call("GET", "/acme/shared")).json.resources[0] as { provider: string; instances: { attributes: { input: string } }[] });
+    expect((await call("POST", "/acme/shared", file(1, P, ["x0", "x1", "x2"]))).status).toBe(200);
+    const a = await begin("shared", ["x[0]"]);
+    const b = await begin("shared", ["x[1]"]);
+    // b's apply moved the whole resource to another provider configuration; x[0] is a's.
+    await write("shared", b, file(2, `${P}.other`, ["x0", "x1b", "x2"]));
+    const cb = await commit("shared", b);
+    expect(cb.status, cb.text).toBe(409);
+    expect(cb.json.conflicts).toEqual([{ address: "terraform_data.x[0]", tx_id: a, reason: "open" }]);
+    expect((await xs()).provider).toBe(P);
+    // Without a holder, the siblings follow: x[0] and x[2] are refresh drift the commit keeps.
+    for (const t of [a, b]) expect((await call("POST", S("shared", `/transactions/${t}/abort`), { discard_state: true })).status).toBe(200);
+    const b2 = await begin("shared", ["x[1]"]);
+    await write("shared", b2, file(2, `${P}.other`, ["x0", "x1b", "x2"]));
+    const ok = await commit("shared", b2);
+    expect(ok.status, ok.text).toBe(200);
+    const after = await xs();
+    expect(after.provider).toBe(`${P}.other`);
+    expect(after.instances.map((i) => i.attributes.input)).toEqual(["x0", "x1b", "x2"]);
   });
 
   it("still refuses two first transactions that created the same instance", async () => {
@@ -162,7 +195,13 @@ describe("state integrity", () => {
     expect((await call("POST", "/acme/gone", stateFile(1, { a: "a1", b: "b1" }))).status).toBe(200);
     const before = await begin("gone", ["b"]);
     expect((await call("DELETE", "/acme/gone")).status).toBe(200);
-    // A transaction on the deleted state can plan any address the old state had.
+    // A transaction on the deleted state can plan any address the old state had, also one an older one reserved.
+    const fresh = await begin("gone", ["b"]);
+    expect((await call("POST", S("gone", `/transactions/${fresh}/abort`), {})).status).toBe(200);
+    // The older transaction cannot reserve anything any more.
+    const late0 = await call("PUT", S("gone", `/transactions/${before}/intent`), { addresses: ["terraform_data.a"] });
+    expect(late0.status, late0.text).toBe(409);
+    expect(late0.json.error).toContain("deleted after this transaction began");
     const after = await begin("gone", ["a"]);
     await write("gone", after, stateFile(1, { a: "new" }));
     const c = await commit("gone", after);
@@ -261,6 +300,30 @@ describe("retention floor", () => {
     expect(now.json).toEqual({ policy: { keep_days: 90, keep_versions: 100, max_days: 400 }, deleted: [] });
     const some = await call("POST", P, { keep_versions: 5 });
     expect(some.json.policy).toEqual({ keep_days: 90, keep_versions: 5, max_days: 400 });
+  });
+
+  it("keeps a state's keep_days when the tenant's max_days is lower", async () => {
+    const admin = key;
+    key = ROOT_KEY;
+    expect((await call("PUT", "/api/v1/tenants/acme/retention", {})).status).toBe(200);
+    key = admin;
+    expect((await call("PUT", R, { keep_days: 90 })).status).toBe(200);
+    key = ROOT_KEY;
+    expect((await call("PUT", "/api/v1/tenants/acme/retention", { max_days: 30 })).status).toBe(200);
+    key = admin;
+    // The daily prune uses the same policy as this one: keep_days 90 wins over the tenant's max_days 30.
+    const now = await call("POST", P);
+    expect(now.status, now.text).toBe(200);
+    expect(now.json.policy).toEqual({ keep_days: 90, max_days: 90 });
+    const low = await call("POST", P, { max_days: 30 });
+    expect(low.status).toBe(400);
+    expect(low.json.error).toContain("max_days must not be less than keep_days (90)");
+    // A body that is not JSON does not clear the override.
+    const blank = await call("PUT", R, "   ");
+    expect(blank.status).toBe(400);
+    expect((await call("GET", R)).json.policy).toEqual({ keep_days: 90 });
+    key = ROOT_KEY;
+    expect((await call("PUT", "/api/v1/tenants/acme/retention", { keep_days: 90, keep_versions: 100, max_days: 360 })).status).toBe(200);
   });
 
   it("refuses unknown fields in the tenant policy", async () => {

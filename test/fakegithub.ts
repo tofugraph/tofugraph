@@ -3,7 +3,7 @@
 // statuses, workflow dispatches, tarballs and GitHub Actions OIDC tokens.
 
 import { spawnSync } from "node:child_process";
-import { createHmac, createVerify, generateKeyPairSync, randomBytes, sign, type KeyObject } from "node:crypto";
+import { createHash, createHmac, createVerify, generateKeyPairSync, randomBytes, sign, type KeyObject } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 
 const b64url = (b: Buffer | string) => Buffer.from(b).toString("base64url");
@@ -23,6 +23,14 @@ export interface FakePull {
   mergedBy?: string;
   /** The base branch; main unless set. */
   base?: string;
+  /** The repository (owner/name); the installation's first one unless set. */
+  repo?: string;
+}
+
+export interface FakeRepo {
+  full_name: string;
+  id: number;
+  default_branch: string;
 }
 
 export interface Dispatch {
@@ -38,7 +46,9 @@ export class FakeGitHub {
   readonly appKey = generateKeyPairSync("rsa", { modulusLength: 2048 });
   private readonly oidcKey = generateKeyPairSync("rsa", { modulusLength: 2048 });
   readonly webhookSecret = randomBytes(16).toString("hex");
-  readonly repo = { full_name: "acme/infra", id: 100, default_branch: "main" };
+  readonly repo: FakeRepo = { full_name: "acme/infra", id: 100, default_branch: "main" };
+  /** The installation's repositories, by full name. .tofugraph.yml on another repository's default branch is configs["<owner/name>:main"]. */
+  repos = new Map<string, FakeRepo>([[this.repo.full_name, this.repo]]);
   readonly installation = 7;
   /** The account of each installation of the App. */
   installations = new Map<number, { login: string; type: "User" | "Organization" }>([[7, { login: "acme", type: "Organization" }]]);
@@ -46,6 +56,12 @@ export class FakeGitHub {
   readonly clientSecret = randomBytes(16).toString("hex");
   /** Sign-in codes and the user each signs in. */
   oauthCodes = new Map<string, string>();
+  /** The PKCE code challenge each sign-in code was given for. */
+  oauthChallenges = new Map<string, string>();
+  /** Whether the App that the manifest flow creates has no OAuth client, as Apps made before Tofugraph kept one. */
+  appWithoutClient = false;
+  /** The id of the next App the manifest flow creates. */
+  nextApp = 42;
   /** Organization roles by "org/login": "admin" or "member". */
   orgRoles = new Map<string, string>([["acme/acme-owner", "admin"]]);
   /** .tofugraph.yml by commit. */
@@ -67,6 +83,8 @@ export class FakeGitHub {
   requests: string[] = [];
   /** While set, every API request gets 503, as during a GitHub outage. */
   outage = false;
+  /** How many of the next workflow dispatches get 503. */
+  failDispatches = 0;
 
   async start(): Promise<void> {
     this.server = createServer((req, res) => {
@@ -108,15 +126,20 @@ export class FakeGitHub {
     return req.headers.authorization === "token ghs_fake" || (readOnly && req.headers.authorization === "token ghs_read");
   }
 
+  private repoOf(p: FakePull): FakeRepo {
+    return this.repos.get(p.repo ?? this.repo.full_name)!;
+  }
+
   private pullJson(p: FakePull) {
+    const repo = this.repoOf(p);
     return {
       number: p.number,
       state: p.state ?? "open",
       merged: !!p.merged,
       merged_by: p.merged && p.mergedBy ? { login: p.mergedBy } : null,
       mergeable: p.mergeable,
-      head: { sha: p.sha, ref: p.ref, repo: { full_name: p.fork ? "mallory/infra" : this.repo.full_name } },
-      base: { ref: p.base ?? "main", repo: this.repo },
+      head: { sha: p.sha, ref: p.ref, repo: { full_name: p.fork ? "mallory/infra" : repo.full_name } },
+      base: { ref: p.base ?? "main", repo },
     };
   }
 
@@ -150,22 +173,26 @@ export class FakeGitHub {
     let r: RegExpExecArray | null;
     if ((r = /^\/app-manifests\/([^/]+)\/conversions$/.exec(path)) && m === "POST") {
       return this.send(res, 201, {
-        id: 42,
+        id: this.nextApp++,
         slug: "tofugraph-test",
         owner: { login: "acme" },
         html_url: `${this.url}/apps/tofugraph-test`,
         pem: this.appKey.privateKey.export({ type: "pkcs1", format: "pem" }),
         webhook_secret: this.webhookSecret,
-        client_id: this.clientId,
-        client_secret: this.clientSecret,
+        client_id: this.appWithoutClient ? undefined : this.clientId,
+        client_secret: this.appWithoutClient ? undefined : this.clientSecret,
       });
     }
     if (path === "/login/oauth/access_token" && m === "POST") {
-      const b = JSON.parse(body || "{}") as { client_id?: string; client_secret?: string; code?: string };
+      const b = JSON.parse(body || "{}") as { client_id?: string; client_secret?: string; code?: string; code_verifier?: string };
       // GitHub answers a bad code with 200 and an error.
       if (b.client_id !== this.clientId || b.client_secret !== this.clientSecret) return this.send(res, 200, { error: "incorrect_client_credentials" });
       const user = this.oauthCodes.get(b.code ?? "");
       if (!user) return this.send(res, 200, { error: "bad_verification_code", error_description: "The code passed is incorrect or expired." });
+      const challenge = this.oauthChallenges.get(b.code!);
+      if (challenge !== undefined && createHash("sha256").update(b.code_verifier ?? "").digest("base64url") !== challenge) {
+        return this.send(res, 200, { error: "bad_verification_code", error_description: "The code_verifier does not match the code_challenge." });
+      }
       this.oauthCodes.delete(b.code!);
       return this.send(res, 200, { access_token: `ghu_${user}`, token_type: "bearer", scope: "" });
     }
@@ -193,8 +220,10 @@ export class FakeGitHub {
       const member = this.teams.get(`${r[1]}/${r[2]}`)?.has(decodeURIComponent(r[3]!));
       return member ? this.send(res, 200, { state: "active", role: "member" }) : this.send(res, 404, { message: "Not Found" });
     }
-    if (path !== `/repos/${this.repo.full_name}` && !path.startsWith(`/repos/${this.repo.full_name}/`)) return this.send(res, 404, { message: "Not Found" });
-    const rest = path.slice(`/repos/${this.repo.full_name}`.length);
+    const named = /^\/repos\/([^/]+\/[^/]+)(\/.*)?$/.exec(path);
+    const repo = named ? this.repos.get(named[1]!) : undefined;
+    if (!repo) return this.send(res, 404, { message: "Not Found" });
+    const rest = named![2] ?? "";
     if ((r = /^\/tarball\/([^/]+)$/.exec(rest))) {
       if (!this.tokenAuth(req, true)) return this.send(res, 401, { message: "Bad credentials" });
       const dir = this.trees.get(r[1]!);
@@ -205,16 +234,17 @@ export class FakeGitHub {
     }
     if (!this.tokenAuth(req)) return this.send(res, 401, { message: "Bad credentials" });
     const page = Number(u.searchParams.get("page") ?? "1");
-    if (rest === "" && m === "GET") return this.send(res, 200, this.repo);
+    if (rest === "" && m === "GET") return this.send(res, 200, repo);
     if (rest === "/contents/.tofugraph.yml") {
-      const text = this.configs.get(u.searchParams.get("ref") ?? "main");
+      const ref = u.searchParams.get("ref");
+      const text = this.configs.get(ref ?? (repo === this.repo ? "main" : `${repo.full_name}:main`));
       if (text === undefined) return this.send(res, 404, { message: "Not Found" });
       res.writeHead(200, { "content-type": "application/vnd.github.raw" });
       return res.end(text);
     }
     if ((r = /^\/pulls\/(\d+)(\/files|\/reviews)?$/.exec(rest))) {
       const p = this.pulls.get(Number(r[1]));
-      if (!p) return this.send(res, 404, { message: "Not Found" });
+      if (!p || this.repoOf(p) !== repo) return this.send(res, 404, { message: "Not Found" });
       if (r[2] === "/files") return this.send(res, 200, page > 1 ? [] : p.files.map((f) => ({ filename: f })));
       if (r[2] === "/reviews") return this.send(res, 200, page > 1 ? [] : p.reviews.map((x) => ({ user: { login: x.user }, state: x.state, commit_id: x.commit ?? p.sha, author_association: x.association ?? "COLLABORATOR" })));
       return this.send(res, 200, this.pullJson(p));
@@ -243,8 +273,12 @@ export class FakeGitHub {
       return this.send(res, 200, { id: c.id });
     }
     if ((r = /^\/actions\/workflows\/([^/]+)\/dispatches$/.exec(rest)) && m === "POST") {
+      if (this.failDispatches > 0) {
+        this.failDispatches--;
+        return this.send(res, 503, { message: "Service Unavailable" });
+      }
       const b = JSON.parse(body) as { ref: string; inputs: Record<string, string> };
-      const d = { repo: this.repo.full_name, workflow: r[1]!, ref: b.ref, inputs: b.inputs };
+      const d = { repo: repo.full_name, workflow: r[1]!, ref: b.ref, inputs: b.inputs };
       this.dispatches.push(d);
       setImmediate(() => this.onDispatch(d));
       return this.send(res, 204);
@@ -269,14 +303,9 @@ export class FakeGitHub {
     return `${h}.${p}.${b64url(sign("RSA-SHA256", Buffer.from(`${h}.${p}`), key))}`;
   }
 
-  /** Sends a webhook to the server, signed like GitHub does. */
-  async webhook(
-    serverUrl: string,
-    event: string,
-    payload: Record<string, unknown>,
-    repository: { full_name: string; id: number; default_branch: string } = this.repo,
-    delivery = randomBytes(8).toString("hex"),
-  ): Promise<Response> {
+  /** Sends a webhook to the server, signed like GitHub does: by default for the repository of the payload's pull request. */
+  async webhook(serverUrl: string, event: string, payload: Record<string, unknown>, repository?: FakeRepo, delivery = randomBytes(8).toString("hex")): Promise<Response> {
+    repository ??= (payload.pull_request as { base?: { repo?: FakeRepo } } | undefined)?.base?.repo ?? this.repo;
     const body = JSON.stringify({ ...payload, repository, installation: { id: this.installation } });
     const sig = "sha256=" + createHmac("sha256", this.webhookSecret).update(body).digest("hex");
     return fetch(`${serverUrl}/github/webhook`, {
