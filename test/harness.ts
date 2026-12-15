@@ -93,9 +93,8 @@ export class Harness {
   readonly checkouts = new Map<string, string>();
   readonly runnerResults: Result[] = [];
 
-  /** Builds the Worker, starts it and the fake GitHub, and installs the App for tenant acme. */
+  /** Starts the built Worker and the fake GitHub, and installs the App for tenant acme. */
   async start(vars: Record<string, string> = {}): Promise<void> {
-    ok(await run(process.execPath, ["scripts/build.mjs"], process.cwd()));
     await this.gh.start();
     this.gh.onDispatch = (d) => void this.actionsJob(d);
     const gh = this.gh.url;
