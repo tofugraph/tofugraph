@@ -4,7 +4,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Miniflare } from "miniflare";
@@ -140,13 +140,15 @@ export class Harness {
 
   private runnerFile: Promise<string> | null = null;
 
-  /** Downloads the runner from the server once, as the workflow does, and checks its SHA-256. */
+  /** Downloads the runner from the server once, as the workflow does, and checks that it is the one the build made. */
   runner(): Promise<string> {
     this.runnerFile ??= (async () => {
       const res = await fetch(`${this.url}/api/v1/runner.js`);
       expect(res.status).toBe(200);
       const body = new Uint8Array(await res.arrayBuffer());
-      expect(createHash("sha256").update(body).digest("hex")).toBe(res.headers.get("x-tofugraph-sha256"));
+      const sha = createHash("sha256").update(body).digest("hex");
+      expect(sha).toBe(createHash("sha256").update(readFileSync(resolve("dist/runner.js"))).digest("hex"));
+      expect(res.headers.get("x-tofugraph-sha256")).toBe(sha);
       const file = join(mkdtempSync(join(tmpdir(), "tofugraph-runner-")), "tofugraph-runner.mjs");
       writeFileSync(file, body);
       return file;
