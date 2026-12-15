@@ -75,7 +75,6 @@ async function api<T = unknown>(method: string, path: string, key: string, body?
 }
 
 beforeAll(async () => {
-  ok(await run(process.execPath, ["scripts/build.mjs"], process.cwd()));
   ({ mf, url } = await startServer());
   expect((await api("POST", "/api/v1/tenants", ROOT_KEY, { name: "acme" })).status).toBe(201);
   for (const role of ["viewer", "planner", "applier", "admin"]) {
