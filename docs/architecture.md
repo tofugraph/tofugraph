@@ -25,10 +25,13 @@ fan out to the tenant's states a few at a time and page through them with a
 cursor.
 
 Path segments must be names of letters, digits, `.`, `-` and `_`; anything
-else, encoded or not, is refused before routing. The Worker passes the
-caller's role to a StateDO, which checks it again against the operation it
-runs, so a request cannot reach an operation that needs more than the
-Worker checked.
+else, encoded or not, is refused before routing. The check sees the path as
+the URL parser leaves it, after `.` and `..` segments are resolved. A
+StateDO's REST operations are matched against one route table, which the
+Worker uses to check the caller's permission and the StateDO uses to pick
+the operation it runs. The Worker passes the caller's role to the StateDO,
+which checks it again against that operation, so a request cannot reach an
+operation that needs more than the Worker checked.
 
 ## StateDO
 

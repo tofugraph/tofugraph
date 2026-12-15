@@ -120,7 +120,8 @@ describe("encoded path segments", () => {
   ];
 
   for (const role of ROLES) {
-    it(`gets 400 for every attack with a ${role} key`, async () => {
+    it(`gets 400 for every attack with a ${role} key, and changes nothing`, async () => {
+      const before = await snapshot();
       for (const [method, path, body] of attacks(txId)) {
         const r = await call(method, path, keys[role]!, body);
         expect(r.status, `${role} ${method} ${path}: ${r.text.slice(0, 200)}`).toBe(400);
@@ -128,10 +129,12 @@ describe("encoded path segments", () => {
         expect(r.text).not.toContain(OUT_SECRET);
         expect(r.text).not.toContain("PLAN-BYTES");
       }
+      expect(await snapshot()).toEqual(before);
     });
   }
 
-  it("gets 400 when any slash of any route is encoded, for every role", async () => {
+  it("gets 400 when any slash of any route is encoded, for every role, and changes nothing", async () => {
+    const before = await snapshot();
     const routes: [string, string][] = [
       ["GET", "whoami"],
       ["GET", "tenants"],
@@ -182,6 +185,7 @@ describe("encoded path segments", () => {
         }
       }
     }
+    expect(await snapshot()).toEqual(before);
   });
 
   it("left the state, its history, the lock, the transaction and its plan as they were", async () => {
@@ -199,8 +203,51 @@ describe("encoded path segments", () => {
     expect((await call("GET", S("s") + "/", keys.viewer!)).status).toBe(200);
     expect((await call("GET", S("s", "/revisions/2"), keys.viewer!)).status).toBe(200);
     expect((await call("GET", S("s", `/transactions/${txId}/plan`), keys.planner!)).text).toBe("PLAN-BYTES");
+    expect((await call("GET", S("s", `/transactions/${txId}/plan?show_sensitive=true`), keys.planner!)).text).toBe("PLAN-BYTES");
     expect((await call("GET", S("s", `/transactions/${txId}/plan`), keys.viewer!)).status).toBe(403);
     expect((await call("GET", "/api/v1/tenants/acme/keys/", keys.admin!)).status).toBe(200);
+  });
+});
+
+describe("agent endpoints", () => {
+  it("follow the same path rule, before the key is checked", async () => {
+    for (const path of ["/api/v1/agent/runs%2F..", "/api/v1/agent/connect%3Fx", "/api/v1/agent/%E0%A4%A", "/api/v1/agent//runs"]) {
+      const r = await fetch(url + path);
+      expect(r.status, path).toBe(400);
+    }
+    expect((await fetch(url + "/api/v1/agent/runs")).status).toBe(401);
+  });
+});
+
+describe("paths that are longer or shorter than a route", () => {
+  it("match no route, for every role, and change nothing", async () => {
+    const before = await snapshot();
+    const paths: [string, string, unknown?][] = [
+      ["GET", S("s", `/transactions/${txId}/plan/x`)],
+      ["GET", S("s", `/transactions/${txId}/plan/plan`)],
+      ["GET", S("s", `/transactions/${txId}/plan/`) + "x"],
+      ["GET", S("s", `/transactions/${txId}/state/x`)],
+      ["GET", S("s", "/outputs/x?show_sensitive=true")],
+      ["GET", S("s", "/meta/x")],
+      ["GET", S("s", "/revisions/1/x")],
+      ["PUT", S("s", `/transactions/${txId}/plan/x`), "REPLACED"],
+      ["PUT", S("s", `/transactions/${txId}/intent/x`), { addresses: ["terraform_data.a"] }],
+      ["POST", S("s", `/transactions/${txId}/commit/x`), {}],
+      ["POST", S("s", `/transactions/${txId}/abort/x`), {}],
+      ["POST", S("s", "/prune/x"), { keep_versions: 1 }],
+      ["PUT", S("s", "/retention/x"), { max_days: 1 }],
+      ["DELETE", S("s", `/transactions/${txId}`)],
+      ["HEAD", S("s", `/transactions/${txId}/plan`)],
+    ];
+    for (const role of ROLES) {
+      for (const [method, path, body] of paths) {
+        const r = await call(method, path, keys[role]!, body);
+        expect(r.status, `${role} ${method} ${path}: ${r.text.slice(0, 200)}`).toBe(404);
+        expect(r.text).not.toContain("PLAN-BYTES");
+        expect(r.text).not.toContain(OUT_SECRET);
+      }
+    }
+    expect(await snapshot()).toEqual(before);
   });
 });
 
@@ -215,6 +262,13 @@ describe("repeated query parameters", () => {
     }
     const shown = await call("GET", `${S("s", "/outputs")}?show_sensitive=true&show_sensitive=false`, keys.applier!);
     expect(shown.status).toBe(200);
+    expect(shown.text).toContain(OUT_SECRET);
+    const found = await call("GET", `${S("s", "/resources")}?show_sensitive=true&show_sensitive=false`, keys.applier!);
+    expect(found.status).toBe(200);
+    expect(found.text).toContain(SECRET);
+    const masked = await call("GET", `${S("s", "/resources")}?show_sensitive=false&show_sensitive=true`, keys.applier!);
+    expect(masked.status).toBe(200);
+    expect(masked.text).not.toContain(SECRET);
   });
 });
 
@@ -222,9 +276,12 @@ describe("internal headers sent by a client", () => {
   it("are ignored", async () => {
     // A write with x-tg-tx goes to the live state, not into the transaction.
     const before = (await call("GET", S("s"), keys.admin!)).json.revision;
+    const staged = (await call("GET", S("s", `/transactions/${txId}/state`), keys.admin!)).text;
     const w = await call("POST", "/acme/s", keys.applier!, stateFile("L", 4, "v4"), { "x-tg-tx": txId });
     expect(w.status).toBe(200);
     expect((await call("GET", S("s"), keys.admin!)).json.revision).toBe(before + 1);
+    expect(JSON.parse((await call("GET", "/acme/s", keys.admin!)).text).resources[0].instances[0].attributes.v).toBe("v4");
+    expect((await call("GET", S("s", `/transactions/${txId}/state`), keys.admin!)).text).toBe(staged);
     expect((await call("GET", S("s", `/transactions/${txId}`), keys.admin!)).json.log.map((l: { message: string }) => l.message).join("\n")).not.toContain("state written");
 
     // A role or another state's name in the headers changes nothing.
@@ -232,7 +289,10 @@ describe("internal headers sent by a client", () => {
     expect((await call("DELETE", "/acme/s", keys.viewer!, undefined, asAdmin)).status).toBe(403);
     const masked = await call("GET", S("s", "/outputs"), keys.viewer!, undefined, asAdmin);
     expect(masked.text).not.toContain(OUT_SECRET);
-    expect((await call("POST", "/acme/s", keys.applier!, stateFile("L", 5, "v5"), asAdmin)).status).toBe(200);
+    // A lower role in the headers does not reach the state object either: if it did, this write would get 403.
+    const asViewer = { "x-tg-role": "viewer", "x-tg-ref": JSON.stringify({ tenant: "acme", state: "locked", workspace: "default" }), "x-tg-actor": "someone else" };
+    expect((await call("POST", "/acme/s", keys.applier!, stateFile("L", 5, "v5"), asViewer)).status).toBe(200);
+    expect(JSON.parse((await call("GET", "/acme/s", keys.admin!)).text).resources[0].instances[0].attributes.v).toBe("v5");
     const meta = (await call("GET", S("s"), keys.admin!)).json;
     expect(meta.state).toBe("s");
     const revs = (await call("GET", S("s", "/revisions?limit=1"), keys.admin!)).json.revisions;
@@ -258,6 +318,15 @@ describe("a state object", () => {
     expect(await direct("/backend/get", { role: "superuser" })).toBe(403);
   });
 
+  it("matches its routes exactly", async () => {
+    expect(await direct(`/api/transactions/${txId}/plan/x`)).toBe(404);
+    expect(await direct(`/api/transactions/${txId}/plan/x`, { role: "admin" })).toBe(404);
+    expect(await direct(`/api/transactions/${txId}/state/x`, { role: "admin" })).toBe(404);
+    expect(await direct("/api/outputs/x?show_sensitive=true")).toBe(404);
+    expect(await direct(`/api/transactions/${txId}/commit/x`, { method: "POST", role: "admin", body: "{}" })).toBe(404);
+    expect(await direct("/api/prune/x", { method: "POST", role: "admin", body: "{}" })).toBe(404);
+  });
+
   it("checks the role against the operation it runs", async () => {
     const evil = JSON.stringify(stateFile("L", 99, "evil"));
     expect(await direct("/api/meta")).toBe(200);
@@ -277,8 +346,10 @@ describe("a state object", () => {
     expect(await direct("/backend/delete", { method: "POST", role: "admin", tx: txId })).toBe(405);
     expect(await direct("/backend/nothing", { method: "POST", role: "admin" })).toBe(404);
     expect(await direct("/backend/get/extra", { role: "admin" })).toBe(404);
-    // Writing a transaction's state needs only the plan permission.
+    // Writing a transaction's state needs only the plan permission, and leaves the live state alone.
+    const live = (await call("GET", "/acme/s", keys.admin!)).text;
     expect(await direct("/backend/put", { method: "POST", body: JSON.stringify(stateFile("L", 6, "in-tx")), role: "planner", tx: txId })).toBe(200);
-    expect((await call("GET", S("s"), keys.admin!)).json.deleted).toBe(false);
+    expect((await call("GET", "/acme/s", keys.admin!)).text).toBe(live);
+    expect(JSON.parse((await call("GET", S("s", `/transactions/${txId}/state`), keys.admin!)).text).resources[0].instances[0].attributes.v).toBe("in-tx");
   });
 });

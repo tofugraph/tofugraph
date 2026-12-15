@@ -5,7 +5,7 @@ import { sha256Hex, timingSafeEqual } from "./lib/crypto";
 import { error, HttpError, intParam, json } from "./lib/http";
 import { DEFAULT_WORKSPACE, globMatch, validRef, validTenant, type StateRef } from "./lib/names";
 import { allows, type Permission, type Principal } from "./lib/roles";
-import { backendPermission, pathSegment, pathSegments, statePermission, type BackendOp } from "./lib/access";
+import { backendPermission, pathSegment, pathSegments, stateRoute, type BackendOp } from "./lib/access";
 import type { SearchItem } from "./lib/search";
 import { handleGitHub } from "./github";
 import { githubUrls, TokenError, verifyActionsToken } from "./lib/github";
@@ -397,12 +397,13 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
     const ref = { tenant: parts[1]!, state: parts[2]!, workspace: parts[3]! };
     if (!validRef(ref)) return error(404, "no such state");
     const rest = parts.length > 4 ? parts.slice(4) : ["meta"];
-    const perm = statePermission(m, rest, q);
-    need(p, perm, ref.tenant, ref.state);
-    if (perm !== "read") await tenantExists(env, p, ref.tenant);
-    if (m === "GET" || m === "HEAD") return stateApi(env, ref, p, m, rest, q);
+    const route = stateRoute(m, rest, q);
+    if (!route) return error(404, "not found");
+    need(p, route.perm, ref.tenant, ref.state);
+    if (route.perm !== "read") await tenantExists(env, p, ref.tenant);
+    if (m === "GET") return stateApi(env, ref, p, m, rest, q);
     // Plan files are raw bytes; every other body is JSON.
-    if (rest[0] === "transactions" && rest[2] === "plan" && rest.length === 3) return stateApi(env, ref, p, m, rest, q, { raw: req.body });
+    if (route.op === "tx.plan.put") return stateApi(env, ref, p, m, rest, q, { raw: req.body });
     return stateApi(env, ref, p, m, rest, q, { json: await req.json().catch(() => ({})) });
   }
 
@@ -544,6 +545,8 @@ const MAX_AGENT_CONCURRENCY = 256;
 
 /** GET /api/v1/agent/connect opens the agent's WebSocket; GET /api/v1/agent/runs lists the runs waiting for it. */
 async function agentApi(req: Request, env: Env, url: URL): Promise<Response> {
+  // The same path rule as every other API path, before the key is looked at.
+  pathSegments(url.pathname.slice("/api/v1/".length));
   const a = await authenticateAgent(env, req);
   if (!a) return unauthorized("an agent key is required");
   const t = env.TENANT.getByName(a.tenant);

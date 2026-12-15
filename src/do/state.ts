@@ -28,7 +28,7 @@ import { gunzip, gzip, md5Base64, randomId, Sealer, sha256Hex } from "../lib/cry
 import { error, HttpError, intParam, json } from "../lib/http";
 import { refString, type StateRef } from "../lib/names";
 import { allows, isRole, type Role } from "../lib/roles";
-import { backendMethods, backendPermission, statePermission, type BackendOp } from "../lib/access";
+import { backendMethods, backendPermission, stateRoute, type BackendOp, type StateOp } from "../lib/access";
 import { effectivePolicy, revisionsToDelete, validatePolicy, type RetentionPolicy } from "../lib/retention";
 import { compileFilter, maskSensitive, type SearchItem } from "../lib/search";
 
@@ -184,8 +184,10 @@ export class StateDO extends DurableObject<Env> {
       const [, area, ...rest] = url.pathname.split("/");
       if (area === "backend" && rest.length === 1) return await this.backend(req, url, ref, actor, role, rest[0]!);
       if (area === "api") {
-        if (!allows(role, statePermission(req.method, rest, url.searchParams))) return error(403, `role ${role} does not allow this`);
-        return await this.api(req, url, ref, actor, rest);
+        const route = stateRoute(req.method, rest, url.searchParams);
+        if (!route) return error(404, "not found");
+        if (!allows(role, route.perm)) return error(403, `role ${role} does not allow this`);
+        return await this.api(req, url, ref, actor, route.op, rest[1] ?? "");
       }
       return error(404, "not found");
     } catch (e) {
@@ -787,65 +789,73 @@ export class StateDO extends DurableObject<Env> {
 
   // ---- REST API --------------------------------------------------------
 
-  private async api(req: Request, url: URL, ref: StateRef, actor: string, path: string[]): Promise<Response> {
+  /** Runs a REST API operation; id is the second path segment (a revision or transaction id) where the route has one. */
+  private async api(req: Request, url: URL, ref: StateRef, actor: string, op: StateOp, id: string): Promise<Response> {
     const q = url.searchParams;
-    const [a, b, c] = path;
-    const m = req.method;
-    if (a === "meta" && m === "GET") {
-      const meta = this.meta();
-      if (!meta) return error(404, "no such state");
-      return json(this.metaView(meta));
-    }
-    if (a === "revisions" && !b && m === "GET") return json(this.listRevisions(q));
-    if (a === "revisions" && b && m === "GET") {
-      const n = intParam(b, "revision")!;
-      const data = await this.readRevision(n);
-      return data ? new Response(data, { headers: { "content-type": "application/json" } }) : error(404, "no such revision");
-    }
-    if (a === "outputs" && m === "GET") return json(await this.listOutputs(q.get("show_sensitive") === "true"));
-    if (a === "resources" && m === "GET") return json(await this.search(ref, q));
-    if (a === "summary" && m === "GET") return json(this.summary());
-    if (a === "diff" && m === "GET") return json(await this.diffRevisions(q));
-    if (a === "blast-radius" && m === "GET") return json(this.blastRadius(q.get("address") ?? ""));
-    if (a === "lock" && m === "GET") {
-      const l = this.currentLock();
-      return l ? json({ id: l.lock_id, info: JSON.parse(l.info), actor: l.actor, created_at: iso(l.created_at) }) : error(404, "state is not locked");
-    }
-    if (a === "retention") {
-      if (m === "GET") return json({ policy: this.meta()?.retention ?? null });
-      if (m === "PUT") return json(await this.serialize(async () => this.setRetention((await req.json()) as RetentionPolicy | null)));
-    }
-    if (a === "transactions") {
-      if (!b && m === "GET") return json(this.listTransactions(q));
-      if (!b && m === "POST") {
+    switch (op) {
+      case "meta": {
+        const meta = this.meta();
+        if (!meta) return error(404, "no such state");
+        return json(this.metaView(meta));
+      }
+      case "revisions":
+        return json(this.listRevisions(q));
+      case "revision": {
+        const n = intParam(id, "revision")!;
+        const data = await this.readRevision(n);
+        return data ? new Response(data, { headers: { "content-type": "application/json" } }) : error(404, "no such revision");
+      }
+      case "outputs":
+        return json(await this.listOutputs(q.get("show_sensitive") === "true"));
+      case "resources":
+        return json(await this.search(ref, q));
+      case "summary":
+        return json(this.summary());
+      case "diff":
+        return json(await this.diffRevisions(q));
+      case "blast-radius":
+        return json(this.blastRadius(q.get("address") ?? ""));
+      case "lock": {
+        const l = this.currentLock();
+        return l ? json({ id: l.lock_id, info: JSON.parse(l.info), actor: l.actor, created_at: iso(l.created_at) }) : error(404, "state is not locked");
+      }
+      case "retention.get":
+        return json({ policy: this.meta()?.retention ?? null });
+      case "retention.set":
+        return json(await this.serialize(async () => this.setRetention((await req.json()) as RetentionPolicy | null)));
+      case "prune": {
+        const policy = (await req.json()) as RetentionPolicy;
+        return json(await this.serialize(() => this.prune(policy)));
+      }
+      case "tx.list":
+        return json(this.listTransactions(q));
+      case "tx.begin": {
         const body = (await req.json().catch(() => ({}))) as { label?: unknown } | null;
         return json(txView(this.beginTx(actor, body?.label ?? null)), 201);
       }
-      if (b && c === "plan" && m === "PUT") {
-        const data = new Uint8Array(await req.arrayBuffer());
-        return json(txView(await this.serialize(() => this.writeTxPlan(b, data))));
-      }
-      if (b && c === "plan" && m === "GET") {
-        const data = await this.readTxPlan(b);
+      case "tx.get":
+        return json(txView(this.getTx(id)));
+      case "tx.plan.get": {
+        const data = await this.readTxPlan(id);
         return data ? new Response(data, { headers: { "content-type": "application/octet-stream" } }) : error(404, "this transaction has no saved plan");
       }
-      if (b && !c && m === "GET") return json(txView(this.getTx(b)));
-      if (b && c === "intent" && m === "PUT") {
-        const body = (await req.json()) as { addresses?: string[] };
-        return json(txView(this.setIntent(b, body.addresses ?? [])));
+      case "tx.plan.put": {
+        const data = new Uint8Array(await req.arrayBuffer());
+        return json(txView(await this.serialize(() => this.writeTxPlan(id, data))));
       }
-      if (b && c === "commit" && m === "POST") return json(txView(await this.serialize(() => this.commitTx(ref, b, actor))));
-      if (b && c === "abort" && m === "POST") return json(txView(await this.serialize(async () => this.abortTx(b))));
-      if (b && c === "state" && m === "GET") {
-        const data = await this.readTxState(b);
+      case "tx.intent": {
+        const body = (await req.json()) as { addresses?: string[] };
+        return json(txView(this.setIntent(id, body.addresses ?? [])));
+      }
+      case "tx.commit":
+        return json(txView(await this.serialize(() => this.commitTx(ref, id, actor))));
+      case "tx.abort":
+        return json(txView(await this.serialize(async () => this.abortTx(id))));
+      case "tx.state": {
+        const data = await this.readTxState(id);
         return data ? new Response(data, { headers: { "content-type": "application/json" } }) : error(404, "no state");
       }
     }
-    if (a === "prune" && m === "POST") {
-      const policy = (await req.json()) as RetentionPolicy;
-      return json(await this.serialize(() => this.prune(policy)));
-    }
-    return error(404, "not found");
   }
 
   private metaView(m: Meta) {

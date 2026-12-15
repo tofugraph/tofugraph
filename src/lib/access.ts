@@ -58,25 +58,73 @@ export function backendMethods(op: BackendOp): readonly string[] {
   return op === "get" || op === "getlock" ? ["GET", "HEAD"] : ["POST"];
 }
 
+/** The operations of a state's REST API. */
+export type StateOp =
+  | "meta"
+  | "revisions"
+  | "revision"
+  | "outputs"
+  | "resources"
+  | "summary"
+  | "diff"
+  | "blast-radius"
+  | "lock"
+  | "retention.get"
+  | "retention.set"
+  | "prune"
+  | "tx.list"
+  | "tx.begin"
+  | "tx.get"
+  | "tx.plan.get"
+  | "tx.plan.put"
+  | "tx.intent"
+  | "tx.commit"
+  | "tx.abort"
+  | "tx.state";
+
+/** A route: method, path pattern ("*" matches one segment), operation and the permission it needs. */
+type Route = readonly [method: string, pattern: readonly string[], op: StateOp, perm: Permission];
+
+const ROUTES: readonly Route[] = [
+  ["GET", ["meta"], "meta", "read"],
+  ["GET", ["revisions"], "revisions", "read"],
+  ["GET", ["revisions", "*"], "revision", "read"],
+  ["GET", ["outputs"], "outputs", "read"],
+  ["GET", ["resources"], "resources", "read"],
+  ["GET", ["summary"], "summary", "read"],
+  ["GET", ["diff"], "diff", "read"],
+  ["GET", ["blast-radius"], "blast-radius", "read"],
+  ["GET", ["lock"], "lock", "read"],
+  ["GET", ["retention"], "retention.get", "read"],
+  ["PUT", ["retention"], "retention.set", "admin"],
+  ["POST", ["prune"], "prune", "admin"],
+  ["GET", ["transactions"], "tx.list", "read"],
+  ["POST", ["transactions"], "tx.begin", "plan"],
+  ["GET", ["transactions", "*"], "tx.get", "read"],
+  // Saved plan files hold secrets, so reading one needs the plan permission too.
+  ["GET", ["transactions", "*", "plan"], "tx.plan.get", "plan"],
+  ["PUT", ["transactions", "*", "plan"], "tx.plan.put", "plan"],
+  ["PUT", ["transactions", "*", "intent"], "tx.intent", "plan"],
+  ["POST", ["transactions", "*", "commit"], "tx.commit", "apply"],
+  ["POST", ["transactions", "*", "abort"], "tx.abort", "plan"],
+  ["GET", ["transactions", "*", "state"], "tx.state", "read"],
+];
+
+/** Operations that reveal sensitive values when asked to with show_sensitive=true. */
+const REVEALS: ReadonlySet<StateOp> = new Set(["outputs", "resources"]);
+
 /**
- * The permission a request to a state's REST API needs. path is the part
- * after /states/{t}/{s}/{w}, e.g. ["transactions", "ID", "commit"].
+ * Matches a request to a state's REST API against the routes. path is the
+ * part after /states/{t}/{s}/{w}, e.g. ["transactions", "ID", "commit"],
+ * and must match a route exactly. The Worker checks the permission and the
+ * state object dispatches on the operation, so both act on the same one.
+ * Returns null for a request that matches no route.
  */
-export function statePermission(method: string, path: readonly string[], query: URLSearchParams): Permission {
-  const [a, b, c] = path;
-  let perm: Permission;
-  if (a === "transactions" && b && c === "plan" && path.length === 3) {
-    // Saved plan files hold secrets, so reading one needs the plan permission too.
-    perm = "plan";
-  } else if (method === "GET" || method === "HEAD") {
-    perm = "read";
-  } else if (a === "transactions" && c === "commit") {
-    perm = "apply";
-  } else if (a === "transactions") {
-    perm = "plan";
-  } else {
-    perm = "admin"; // retention, prune
-  }
-  if (query.get("show_sensitive") === "true" && (perm === "read" || perm === "plan")) perm = "apply";
-  return perm;
+export function stateRoute(method: string, path: readonly string[], query: URLSearchParams): { op: StateOp; perm: Permission } | null {
+  const r = ROUTES.find(([m, pat]) => m === method && pat.length === path.length && pat.every((s, i) => s === "*" || s === path[i]));
+  if (!r) return null;
+  let perm = r[3];
+  // The first value counts, as URLSearchParams.get returns it.
+  if (REVEALS.has(r[2]) && query.get("show_sensitive") === "true" && perm === "read") perm = "apply";
+  return { op: r[2], perm };
 }

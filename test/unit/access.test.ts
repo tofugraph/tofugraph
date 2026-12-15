@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { backendPermission, pathSegment, pathSegments, statePermission } from "../../src/lib/access";
+import { backendPermission, pathSegment, pathSegments, stateRoute } from "../../src/lib/access";
 import { HttpError } from "../../src/lib/http";
 
 function status(fn: () => unknown): number | null {
@@ -44,19 +44,43 @@ describe("permissions", () => {
   });
 
   it("state API routes", () => {
-    expect(statePermission("GET", ["meta"], q())).toBe("read");
-    expect(statePermission("GET", ["resources"], q("show_sensitive=true"))).toBe("apply");
-    expect(statePermission("GET", ["outputs"], q("show_sensitive=false&show_sensitive=true"))).toBe("read");
-    expect(statePermission("GET", ["outputs"], q("show_sensitive=true&show_sensitive=false"))).toBe("apply");
-    expect(statePermission("GET", ["transactions", "T", "plan"], q())).toBe("plan");
-    expect(statePermission("PUT", ["transactions", "T", "plan"], q())).toBe("plan");
-    expect(statePermission("GET", ["transactions", "T", "state"], q())).toBe("read");
-    expect(statePermission("POST", ["transactions"], q())).toBe("plan");
-    expect(statePermission("PUT", ["transactions", "T", "intent"], q())).toBe("plan");
-    expect(statePermission("POST", ["transactions", "T", "abort"], q())).toBe("plan");
-    expect(statePermission("POST", ["transactions", "T", "commit"], q())).toBe("apply");
-    expect(statePermission("PUT", ["retention"], q())).toBe("admin");
-    expect(statePermission("POST", ["prune"], q("show_sensitive=true"))).toBe("admin");
-    expect(statePermission("DELETE", ["anything"], q())).toBe("admin");
+    const q = (s = "") => new URLSearchParams(s);
+    const perm = (m: string, path: string[], query = q()) => stateRoute(m, path, query)?.perm ?? null;
+    expect(stateRoute("GET", ["meta"], q())).toEqual({ op: "meta", perm: "read" });
+    expect(perm("GET", ["resources"], q("show_sensitive=true"))).toBe("apply");
+    expect(perm("GET", ["outputs"], q("show_sensitive=false&show_sensitive=true"))).toBe("read");
+    expect(perm("GET", ["outputs"], q("show_sensitive=true&show_sensitive=false"))).toBe("apply");
+    expect(stateRoute("GET", ["transactions", "T", "plan"], q())).toEqual({ op: "tx.plan.get", perm: "plan" });
+    // show_sensitive means nothing for a raw plan file, so it does not raise the permission.
+    expect(perm("GET", ["transactions", "T", "plan"], q("show_sensitive=true"))).toBe("plan");
+    expect(perm("PUT", ["transactions", "T", "plan"])).toBe("plan");
+    expect(perm("GET", ["transactions", "T", "state"])).toBe("read");
+    expect(perm("POST", ["transactions"])).toBe("plan");
+    expect(perm("PUT", ["transactions", "T", "intent"])).toBe("plan");
+    expect(perm("POST", ["transactions", "T", "abort"])).toBe("plan");
+    expect(perm("POST", ["transactions", "T", "commit"])).toBe("apply");
+    expect(perm("PUT", ["retention"])).toBe("admin");
+    expect(perm("POST", ["prune"], q("show_sensitive=true"))).toBe("admin");
+  });
+
+  it("matches routes exactly", () => {
+    const q = new URLSearchParams();
+    // Extra, missing or unknown segments match no route, so neither the Worker nor the state object runs anything.
+    for (const [m, path] of [
+      ["GET", ["transactions", "T", "plan", "x"]],
+      ["GET", ["transactions", "T", "plan", "plan"]],
+      ["GET", ["transactions", "T", "state", "x"]],
+      ["POST", ["transactions", "T", "commit", "x"]],
+      ["GET", ["meta", "x"]],
+      ["GET", ["revisions", "1", "x"]],
+      ["GET", []],
+      ["DELETE", ["anything"]],
+      ["DELETE", ["transactions", "T"]],
+      ["HEAD", ["meta"]],
+      ["GET", ["transactions", "T", "commit"]],
+      ["POST", ["meta"]],
+    ] as [string, string[]][]) {
+      expect(stateRoute(m, path, q), `${m} ${path.join("/")}`).toBeNull();
+    }
   });
 });

@@ -6,9 +6,11 @@ Responses are JSON. Errors look like `{"error": "..."}`, and conflicts add a
 `conflicts` list of `{address, tx_id, reason, label}`, where `label` is the
 other transaction's label when it has one.
 
-Path segments are names and ids of letters, digits, `.`, `-` and `_`. A
-path with any other segment, including an encoded `/`, `?` or `#`, or with
-malformed percent-encoding, gets 400.
+Path segments are names and ids of letters, digits, `.`, `-` and `_`. The
+path is checked as the URL parser leaves it, after it has resolved `.` and
+`..` segments: a path with any other segment, including an encoded `/`,
+`\`, `?` or `#`, or with malformed percent-encoding, gets 400. A path must
+match an endpoint below exactly; a longer or shorter one gets 404.
 
 ## Keys and roles
 
