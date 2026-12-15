@@ -12,10 +12,13 @@ const SETUP_TOFU = "opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93
  * server is upgraded.
  */
 export function workflowFile(publicUrl: string, version: string, runnerSha256: string): string {
+  // Checked after the download and again right before node runs it, since
+  // the steps in between can write to $RUNNER_TEMP.
+  const check = `echo "${runnerSha256}  $RUNNER_TEMP/tofugraph-runner.mjs" | sha256sum --check --strict -`;
   return `# Runs Tofugraph plans and applies for pull requests. Tofugraph starts
 # this workflow; it does nothing when started by hand. It runs the runner of
 # Tofugraph ${version}: after upgrading the server, replace this file with
-# the output of: tofugraph github workflow
+# the output of tofugraph github workflow, keeping the steps you added.
 name: tofugraph
 run-name: tofugraph \${{ inputs.run }}
 
@@ -49,11 +52,17 @@ jobs:
         with:
           tofu_wrapper: false
       - name: Download the Tofugraph runner
+        timeout-minutes: 5
+        shell: bash
         run: |
-          curl -fsS --retry 3 -o "$RUNNER_TEMP/tofugraph-runner.mjs" "${publicUrl}/api/v1/runner.js"
-          echo "${runnerSha256}  $RUNNER_TEMP/tofugraph-runner.mjs" | sha256sum --check --strict -
+          curl -fsS --connect-timeout 20 --max-time 60 --retry 3 --retry-max-time 180 -o "$RUNNER_TEMP/tofugraph-runner.mjs" "${publicUrl}/api/v1/runner.js"
+          ${check}
       # Add steps here that log in to your cloud, for example with OIDC.
-      - run: node "$RUNNER_TEMP/tofugraph-runner.mjs"
+      - name: Run the Tofugraph runner
+        shell: bash
+        run: |
+          ${check}
+          node "$RUNNER_TEMP/tofugraph-runner.mjs"
         env:
           TOFUGRAPH_URL: ${publicUrl}
           TOFUGRAPH_RUN: \${{ inputs.run }}

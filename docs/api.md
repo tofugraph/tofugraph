@@ -1,8 +1,9 @@
 # HTTP API
 
 All endpoints are under `/api/v1` and take an API key as
-`Authorization: Bearer <key>` (or as the password of Basic authentication).
-Responses are JSON. Errors look like `{"error": "..."}`, and conflicts add a
+`Authorization: Bearer <key>` (or as the password of Basic authentication),
+except `GET /runner.js`, which needs none; the run claim also takes a
+GitHub Actions OIDC token. Responses are JSON, except the runner. Errors look like `{"error": "..."}`, and conflicts add a
 `conflicts` list of `{address, tx_id, reason, label}`, where `label` is the
 other transaction's label when it has one.
 
@@ -87,7 +88,7 @@ It cannot create agent keys.
 | `POST /tenants/{t}/github/install` `{account}` | admin | a link that installs the App on a GitHub account for the tenant |
 | `GET /tenants/{t}/github/workflow` | admin | the workflow file for repositories |
 | `GET /tenants/{t}/runs[?repo=&pr=&limit=]`, `GET /tenants/{t}/runs/{id}` | viewer | pull request runs, newest first, with the `state` and `workspace` each runs on |
-| `GET /runner.js` | none | the runner that pull request jobs run with `node`, with its dependencies bundled; the `x-tofugraph-sha256` header gives its SHA-256 |
+| `GET, HEAD /runner.js` | none | the runner that pull request jobs run with `node`, as JavaScript with its dependencies bundled; the `x-tofugraph-sha256` header gives its SHA-256 and `x-tofugraph-version` the server version |
 | `POST /tenants/{t}/runs/{id}/claim` | GitHub OIDC token or agent key | claim a run; returns a run token, and for an agent a read-only GitHub token and tarball URL for the run's commit |
 | `GET /agent/runs` | agent key | the runs waiting for this agent |
 | `GET /agent/connect` | agent key | a WebSocket on which the server sends `{"type": "runs", "runs": [...]}` as runs are queued; send `ping` to keep it open |
