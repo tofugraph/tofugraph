@@ -59,8 +59,9 @@ carry `Content-MD5`; uploads that send `Content-MD5` are checked against it.
 A new state must be a version 4 state file with a `lineage` and a `serial`,
 and each resource instance may appear in it once. Lineage and serial checks
 are left to the client, as with other backends, so `tofu state push -force`
-works. States larger than `TOFUGRAPH_MAX_STATE_BYTES` (32 MiB unless set) are
-refused with 413.
+works. States larger than `TOFUGRAPH_MAX_STATE_BYTES` (8 MiB unless set) are
+refused with 413. A commit that merges holds several parsed copies of a state
+in a Durable Object's 128 MB of memory, so raise the limit with care.
 
 ## Storage
 

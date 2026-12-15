@@ -10,7 +10,7 @@ export interface Env {
   TOFUGRAPH_ROOT_KEY_SHA256?: string;
   /** Optional AES-256 key, base64, for encrypting stored state. */
   TOFUGRAPH_ENCRYPTION_KEY?: string;
-  /** Largest accepted state upload in bytes. Default 32 MiB. */
+  /** Largest accepted state upload in bytes. Default 8 MiB. */
   TOFUGRAPH_MAX_STATE_BYTES?: string;
   /** Hours after which an open transaction is aborted. Default 24. */
   TOFUGRAPH_TX_TTL_HOURS?: string;
@@ -26,7 +26,11 @@ export interface Env {
   TOFUGRAPH_GITHUB_OIDC_ISSUER?: string;
 }
 
-export const DEFAULT_MAX_STATE_BYTES = 32 * 1024 * 1024;
+/**
+ * A commit that merges holds several parsed copies of a state at once, and a Durable Object has 128 MB of memory, so
+ * states are kept well below what a single parse would allow.
+ */
+export const DEFAULT_MAX_STATE_BYTES = 8 * 1024 * 1024;
 
 export function maxStateBytes(env: Env): number {
   const n = Number(env.TOFUGRAPH_MAX_STATE_BYTES);

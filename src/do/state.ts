@@ -131,6 +131,7 @@ CREATE TABLE IF NOT EXISTS transactions (
 CREATE TABLE IF NOT EXISTS reservations (address TEXT PRIMARY KEY, tx_id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tx_state (tx_id TEXT NOT NULL, i INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (tx_id, i));
 CREATE TABLE IF NOT EXISTS tx_plan (tx_id TEXT NOT NULL, i INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (tx_id, i));
+CREATE TABLE IF NOT EXISTS plan_uploads (upload TEXT NOT NULL, i INTEGER NOT NULL, data BLOB NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (upload, i));
 `;
 
 /** Columns added after the first release, as [table, column, definition]. */
@@ -750,36 +751,85 @@ export class StateDO extends DurableObject<Env> {
     return conflicts;
   }
 
-  /** Stores the saved plan file of an open transaction, replacing any earlier one. */
-  private async writeTxPlan(id: string, data: Uint8Array, c: Caller): Promise<TxRow> {
+  /**
+   * Stores the saved plan file of an open transaction, replacing any earlier one. The body is read a chunk at a
+   * time into an upload of its own, which replaces the transaction's plan once it is complete, so that a large plan
+   * is never held in memory whole.
+   */
+  private async writeTxPlan(id: string, req: Request, c: Caller): Promise<TxRow> {
     const first = this.openTx(id);
     this.mayUse(first, c, true);
     this.notFrozen(first);
-    if (data.length === 0) throw new HttpError(400, "the plan file is empty");
-    if (data.length > MAX_PLAN_BYTES) throw new HttpError(413, `plan files are limited to ${MAX_PLAN_BYTES} bytes`);
-    const sha = await sha256Hex(data);
-    const parts: Uint8Array[] = [];
-    for (let i = 0; i < data.length; i += CHUNK) parts.push(await this.sealer.seal(data.subarray(i, i + CHUNK)));
-    let t!: TxRow;
-    this.ctx.storage.transactionSync(() => {
-      // Read the row again: it may have changed during the awaits above.
-      t = this.openTx(id);
-      this.mayUse(t, c, true);
-      this.notFrozen(t);
-      this.sql.exec("DELETE FROM tx_plan WHERE tx_id = ?", id);
-      parts.forEach((p, i) => this.sql.exec("INSERT INTO tx_plan (tx_id, i, data) VALUES (?, ?, ?)", id, i, p));
-      t.plan_sha256 = sha;
-      this.log(t, "info", `plan file saved (${data.length} bytes, sha256 ${sha})`);
-      this.putTx(t);
-    });
-    return t;
+    const declared = Number(req.headers.get("content-length"));
+    if (declared > MAX_PLAN_BYTES) throw new HttpError(413, `plan files are limited to ${MAX_PLAN_BYTES} bytes`);
+    const upload = randomId();
+    const digest = new crypto.DigestStream("SHA-256");
+    const hasher = digest.getWriter();
+    let size = 0;
+    let parts = 0;
+    let buf = new Uint8Array(CHUNK);
+    let used = 0;
+    const flush = async () => {
+      if (!used) return;
+      const piece = buf.subarray(0, used);
+      await hasher.write(piece);
+      this.sql.exec("INSERT INTO plan_uploads (upload, i, data, created_at) VALUES (?, ?, ?, ?)", upload, parts++, await this.sealer.seal(piece), Date.now());
+      buf = new Uint8Array(CHUNK);
+      used = 0;
+    };
+    try {
+      const reader = req.body?.getReader();
+      for (;;) {
+        const r = reader ? await reader.read() : { done: true as const, value: undefined };
+        if (r.done) break;
+        let v = r.value;
+        size += v.length;
+        if (size > MAX_PLAN_BYTES) throw new HttpError(413, `plan files are limited to ${MAX_PLAN_BYTES} bytes`);
+        while (v.length) {
+          const n = Math.min(v.length, CHUNK - used);
+          buf.set(v.subarray(0, n), used);
+          used += n;
+          v = v.subarray(n);
+          if (used === CHUNK) await flush();
+        }
+      }
+      await flush();
+      await hasher.close();
+      if (size === 0) throw new HttpError(400, "the plan file is empty");
+      const sha = [...new Uint8Array(await digest.digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+      let t!: TxRow;
+      this.ctx.storage.transactionSync(() => {
+        // Read the row again: it may have changed while the body was read.
+        t = this.openTx(id);
+        this.mayUse(t, c, true);
+        this.notFrozen(t);
+        this.sql.exec("DELETE FROM tx_plan WHERE tx_id = ?", id);
+        this.sql.exec("INSERT INTO tx_plan (tx_id, i, data) SELECT ?, i, data FROM plan_uploads WHERE upload = ?", id, upload);
+        this.sql.exec("DELETE FROM plan_uploads WHERE upload = ?", upload);
+        t.plan_sha256 = sha;
+        this.log(t, "info", `plan file saved (${size} bytes, sha256 ${sha})`);
+        this.putTx(t);
+      });
+      return t;
+    } finally {
+      this.sql.exec("DELETE FROM plan_uploads WHERE upload = ?", upload);
+    }
   }
 
-  private async readTxPlan(id: string, c: Caller): Promise<Uint8Array | null> {
+  /** The saved plan file of a transaction, read a chunk at a time as it is sent, or null if it has none. */
+  private readTxPlan(id: string, c: Caller): ReadableStream<Uint8Array> | null {
     this.mayUse(this.openTx(id), c, false);
-    const rows = this.sql.exec<{ data: ArrayBuffer }>("SELECT data FROM tx_plan WHERE tx_id = ? ORDER BY i", id).toArray();
-    if (!rows.length) return null;
-    return concat(await Promise.all(rows.map((r) => this.sealer.open(new Uint8Array(r.data)))));
+    const n = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM tx_plan WHERE tx_id = ?", id).one().n;
+    if (!n) return null;
+    let i = 0;
+    return new ReadableStream<Uint8Array>({
+      pull: async (ctl) => {
+        if (i === n) return ctl.close();
+        const row = this.sql.exec<{ data: ArrayBuffer }>("SELECT data FROM tx_plan WHERE tx_id = ? AND i = ?", id, i++).toArray()[0];
+        if (!row) return ctl.error(new Error("the plan was replaced or removed while it was read"));
+        ctl.enqueue(await this.sealer.open(new Uint8Array(row.data)));
+      },
+    });
   }
 
   /** Writes the state a transaction holds. Each write moves the transaction's expiry out, since an apply is running. */
@@ -1109,13 +1159,11 @@ export class StateDO extends DurableObject<Env> {
         return json({ ...txView(t), applied: t.status === "open" ? this.appliedPart(t) : null });
       }
       case "tx.plan.get": {
-        const data = await this.readTxPlan(id, c);
-        return data ? new Response(data, { headers: { "content-type": "application/octet-stream" } }) : error(404, "this transaction has no saved plan");
+        const body = this.readTxPlan(id, c);
+        return body ? new Response(body, { headers: { "content-type": "application/octet-stream" } }) : error(404, "this transaction has no saved plan");
       }
-      case "tx.plan.put": {
-        const data = new Uint8Array(await req.arrayBuffer());
-        return json(txView(await this.serialize(() => this.writeTxPlan(id, data, c))));
-      }
+      case "tx.plan.put":
+        return json(txView(await this.writeTxPlan(id, req, c)));
       case "tx.intent": {
         const body = (await req.json()) as { addresses?: string[] };
         return json(txView(await this.serialize(async () => this.setIntent(id, body.addresses ?? [], c))));
@@ -1398,6 +1446,8 @@ export class StateDO extends DurableObject<Env> {
         "DELETE FROM tx_state WHERE tx_id IN (SELECT id FROM transactions WHERE status = 'aborted' AND aborted_at < ?)",
         Date.now() - DISCARDED_STATE_DAYS * DAY,
       );
+      // Uploads of plan files that never finished.
+      this.sql.exec("DELETE FROM plan_uploads WHERE created_at < ?", Date.now() - DAY);
       // Finished transactions are kept as history for 400 days.
       this.sql.exec("DELETE FROM transactions WHERE status != 'open' AND created_at < ?", Date.now() - 400 * DAY);
     });

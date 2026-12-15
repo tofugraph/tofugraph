@@ -76,7 +76,7 @@ It cannot create agent keys.
 | `POST /states/{t}/{s}/{w}/transactions` `{label}` | planner | open a transaction owned by the calling key, with an optional label shown in conflicts |
 | `GET /states/{t}/{s}/{w}/transactions/{id}` | viewer | a transaction with its log; `applied` says whether an apply may have changed it (see below) |
 | `PUT /states/{t}/{s}/{w}/transactions/{id}/intent` `{addresses}` | owner or applier | reserve planned changes |
-| `PUT, GET /states/{t}/{s}/{w}/transactions/{id}/plan` | owner or applier | save or download the transaction's plan file (raw bytes, up to 64 MiB) |
+| `PUT, GET /states/{t}/{s}/{w}/transactions/{id}/plan` | owner or applier | save or download the transaction's plan file (raw bytes, up to 64 MiB, stored and sent in 1 MiB chunks) |
 | `GET /states/{t}/{s}/{w}/transactions/{id}/state` | owner or applier | the state the transaction holds, also after it was discarded |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/applying` | applier | check that the plan can still be committed, and mark the apply as started; see below |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/commit` | applier | commit |

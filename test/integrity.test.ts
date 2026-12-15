@@ -3,6 +3,7 @@
 // on an empty state can both commit, and a deleted state starts afresh. And what
 // retention may delete: never a revision inside the tenant's keep_days.
 
+import { createHash } from "node:crypto";
 import type { Miniflare } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { CLI, run } from "./harness";
@@ -267,5 +268,59 @@ describe("retention floor", () => {
     const r = await call("PUT", "/api/v1/tenants/acme/retention", { keep_days: 90, maxdays: 360 });
     expect(r.status).toBe(400);
     expect((await call("GET", "/api/v1/tenants/acme/retention")).json.policy).toEqual({ keep_days: 90, keep_versions: 100, max_days: 360 });
+  });
+});
+
+describe("sizes", () => {
+  let mf: Miniflare;
+  let url = "";
+  const auth = { authorization: `Bearer ${ROOT_KEY}` };
+
+  beforeAll(async () => {
+    ({ mf, url } = await startServer());
+    expect((await fetch(url + "/api/v1/tenants", { method: "POST", headers: auth, body: JSON.stringify({ name: "acme" }) })).status).toBe(201);
+    expect((await fetch(`${url}/acme/big`, { method: "POST", headers: auth, body: JSON.stringify(stateFile(1, { a: "a1" })) })).status).toBe(200);
+  });
+
+  afterAll(() => mf?.dispose());
+
+  it("stores a plan of several chunks and sends it back whole", async () => {
+    const t = (await (await fetch(`${url}/api/v1/states/acme/big/default/transactions`, { method: "POST", headers: auth, body: "{}" })).json()) as { id: string };
+    const plan = new Uint8Array(2.5 * 1024 * 1024 + 7);
+    for (let i = 0; i < plan.length; i += 65536) crypto.getRandomValues(plan.subarray(i, Math.min(i + 65536, plan.length)));
+    const put = await fetch(`${url}/api/v1/states/acme/big/default/transactions/${t.id}/plan`, { method: "PUT", headers: auth, body: plan });
+    expect(put.status, await put.clone().text()).toBe(200);
+    const sha = createHash("sha256").update(plan).digest("hex");
+    expect(((await put.json()) as { plan_sha256: string }).plan_sha256).toBe(sha);
+    const got = new Uint8Array(await (await fetch(`${url}/api/v1/states/acme/big/default/transactions/${t.id}/plan`, { headers: auth })).arrayBuffer());
+    expect(got.length).toBe(plan.length);
+    expect(createHash("sha256").update(got).digest("hex")).toBe(sha);
+    // An empty plan is refused and leaves the saved one.
+    expect((await fetch(`${url}/api/v1/states/acme/big/default/transactions/${t.id}/plan`, { method: "PUT", headers: auth, body: "" })).status).toBe(400);
+    expect((await fetch(`${url}/api/v1/states/acme/big/default/transactions/${t.id}`, { headers: auth }).then((r) => r.json()) as { plan_sha256: string }).plan_sha256).toBe(sha);
+  });
+
+  it("refuses a plan over 64 MiB, even without a declared length", async () => {
+    const t = (await (await fetch(`${url}/api/v1/states/acme/big/default/transactions`, { method: "POST", headers: auth, body: "{}" })).json()) as { id: string };
+    let sent = 0;
+    const piece = new Uint8Array(1024 * 1024);
+    const body = new ReadableStream<Uint8Array>({
+      pull(ctl) {
+        if (sent > 65 * 1024 * 1024) return ctl.close();
+        sent += piece.length;
+        ctl.enqueue(piece);
+      },
+    });
+    const put = await fetch(`${url}/api/v1/states/acme/big/default/transactions/${t.id}/plan`, { method: "PUT", headers: auth, body, duplex: "half" } as RequestInit);
+    expect(put.status).toBe(413);
+    expect((await fetch(`${url}/api/v1/states/acme/big/default/transactions/${t.id}/plan`, { headers: auth })).status).toBe(404);
+  });
+
+  it("refuses states over 8 MiB", async () => {
+    const big = stateFile(2, { a: "x".repeat(8 * 1024 * 1024) });
+    const r = await fetch(`${url}/acme/big`, { method: "POST", headers: auth, body: JSON.stringify(big) });
+    expect(r.status).toBe(413);
+    const ok = await fetch(`${url}/acme/big`, { method: "POST", headers: auth, body: JSON.stringify(stateFile(2, { a: "x".repeat(7 * 1024 * 1024) })) });
+    expect(ok.status).toBe(200);
   });
 });
