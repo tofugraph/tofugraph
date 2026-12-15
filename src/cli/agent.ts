@@ -6,7 +6,7 @@
 // "tofugraph runner" on it in a fresh directory, optionally as another user.
 
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, createWriteStream, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, chownSync, createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, rmdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -50,6 +50,8 @@ export interface AgentOptions {
 
 const PING_MS = 30_000;
 const POLL_MS = 60_000;
+/** How long the runner's output may stay open after it exits. */
+const OUTPUT_GRACE_MS = 5_000;
 /** Variables the runs never see. The runs execute pull request code. */
 const PRIVATE_ENV = ["TOFUGRAPH_API_KEY", "TOFUGRAPH_AGENT_KEY", "TOFUGRAPH_AGENT_KEY_FILE"];
 /** A WebSocket close code the server uses when the agent key was deleted. */
@@ -127,7 +129,7 @@ export class Agent {
   private async poll(first: boolean): Promise<void> {
     if (this.stopping) return;
     try {
-      const res = await fetch(`${this.base}/api/v1/agent/runs`, { headers: this.headers() });
+      const res = await fetch(`${this.base}/api/v1/agent/runs?concurrency=${this.o.concurrency}`, { headers: this.headers() });
       const body = (await res.json().catch(() => ({}))) as { error?: string; tenant?: string; agent?: string; runs?: Offer[] };
       if (res.status === 401) {
         if (first) throw new UsageError(`the server refused the agent key: ${body.error ?? ""}`);
@@ -156,7 +158,7 @@ export class Agent {
       return;
     }
     // Node's WebSocket takes headers in its second argument.
-    const ws = new WebSocket(`${this.base.replace(/^http/, "ws")}/api/v1/agent/connect`, { headers: this.headers() } as unknown as string[]);
+    const ws = new WebSocket(`${this.base.replace(/^http/, "ws")}/api/v1/agent/connect?concurrency=${this.o.concurrency}`, { headers: this.headers() } as unknown as string[]);
     this.ws = ws;
     let ping: NodeJS.Timeout | undefined;
     ws.onopen = () => {
@@ -233,25 +235,55 @@ export class Agent {
         this.o.log(`tofugraph agent: ${label}: done`);
       }
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      await this.cleanUp(dir);
     }
+  }
+
+  /**
+   * Deletes a run's directory. With --run-as, what the run's user owns is
+   * deleted as that user, so root never walks a tree that user can change.
+   */
+  private async cleanUp(dir: string): Promise<void> {
+    if (this.o.runAs) {
+      // The user empties its two directories; root then removes only empty directories and its own tarball.
+      const r = await asUser(this.o.runAs, "sh", ["-c", "chmod -R u+rwX -- src home 2>/dev/null; find src home -mindepth 1 -depth -delete"], dir);
+      if (r !== 0) this.o.log(`tofugraph agent: emptying ${dir} as ${this.o.runAs.name}: find exited with ${r}`);
+      rmSync(join(dir, "src.tar.gz"), { force: true });
+      try {
+        for (const d of ["src", "home"]) if (existsSync(join(dir, d))) rmdirSync(join(dir, d));
+        rmdirSync(dir);
+      } catch (e) {
+        this.o.log(`tofugraph agent: could not remove ${dir}: ${(e as Error).message}`);
+      }
+      return;
+    }
+    rmSync(dir, { recursive: true, force: true });
   }
 
   /** Runs a claimed run. Returns null on success, or why it failed. */
   private async runClaimed(claimed: ClaimedRun, dir: string, label: string): Promise<string | null> {
     const src = join(dir, "src");
     const home = join(dir, "home");
+    let tarball: string;
     try {
-      await download(claimed, dir, src);
+      tarball = await download(claimed, dir);
     } catch (e) {
       return `downloading ${claimed.run.repo} at ${claimed.run.sha}: ${(e as Error).message}`;
     }
+    mkdirSync(src);
     mkdirSync(home);
     if (this.o.runAs) {
       // The run's user may pass through the run directory, and owns only its checkout and home.
+      // The commit is unpacked as that user, so root never works inside a tree that user controls.
       chmodSync(dir, 0o711);
-      const r = spawnSync("chown", ["-R", `${this.o.runAs.uid}:${this.o.runAs.gid}`, src, home], { encoding: "utf8" });
-      if (r.status !== 0) return `chown to ${this.o.runAs.name}: ${r.stderr || r.error?.message}`;
+      for (const d of [src, home]) chownSync(d, this.o.runAs.uid, this.o.runAs.gid);
+    }
+    try {
+      await unpack(tarball, src, this.o.runAs);
+    } catch (e) {
+      return `unpacking ${claimed.run.repo} at ${claimed.run.sha}: ${(e as Error).message}`;
+    } finally {
+      rmSync(tarball, { force: true });
     }
     const { checkout: _checkout, ...forRunner } = claimed;
     const result = await this.spawnRunner(JSON.stringify(forRunner), src, home, label);
@@ -289,10 +321,30 @@ export class Agent {
       child.stderr.on("data", (c: Buffer) => lines(c, errs));
       let failed: string | null = null;
       child.on("error", (e) => (failed = `the runner could not start: ${e.message}`));
-      child.on("close", (code, signal) => {
+      let settled = false;
+      const finish = (code: number | null, signal: NodeJS.Signals | null) => {
+        if (settled) return;
+        settled = true;
         for (const r of [out, errs]) if (r.s) this.o.log(`[${label}] ${r.s}`);
         done(failed ?? (signal ? `the runner was killed by ${signal}` : (code ?? -1)));
+      };
+      child.on("exit", (code, signal) => {
+        // Whatever the run left running in its process group ends with it.
+        if (child.pid) {
+          try {
+            process.kill(-child.pid, "SIGKILL");
+          } catch {
+            // The group is already empty.
+          }
+        }
+        // A process that left the group may still hold the output pipes open; do not wait for it.
+        setTimeout(() => {
+          child.stdout.destroy();
+          child.stderr.destroy();
+          finish(code, signal);
+        }, OUTPUT_GRACE_MS).unref();
       });
+      child.on("close", finish);
     });
   }
 
@@ -305,21 +357,40 @@ export class Agent {
   }
 }
 
-/** Downloads the run's commit as a tarball, streaming it to disk, and unpacks it into src. */
-async function download(c: ClaimedRun, dir: string, src: string): Promise<void> {
+/** Downloads the run's commit as a tarball, streaming it to disk. Returns its path. */
+async function download(c: ClaimedRun, dir: string): Promise<string> {
   if (!c.checkout) throw new Error("the server sent no checkout for this run");
   const res = await fetch(c.checkout.tarball_url, { headers: { authorization: `token ${c.checkout.token}`, accept: "application/vnd.github+json" } });
   if (!res.ok || !res.body) throw new Error(`${res.status} ${(await res.text()).slice(0, 200)}`);
   const tarball = join(dir, "src.tar.gz");
   await pipeline(Readable.fromWeb(res.body as WebReadableStream<Uint8Array>), createWriteStream(tarball, { mode: 0o600 }));
-  mkdirSync(src);
-  // GitHub's tarballs hold one top-level directory, OWNER-REPO-SHA.
-  await new Promise<void>((resolve, reject) => {
-    const tar = spawn("tar", ["-xzf", tarball, "-C", src, "--strip-components=1"], { stdio: ["ignore", "ignore", "pipe"] });
-    let stderr = "";
-    tar.stderr.on("data", (d: Buffer) => (stderr += d));
-    tar.on("error", reject);
-    tar.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`unpacking: ${stderr.trim() || `tar exited with ${code}`}`))));
+  return tarball;
+}
+
+/** Unpacks a commit's tarball into src, as the run's user when there is one. */
+async function unpack(tarball: string, src: string, runAs?: RunAs): Promise<void> {
+  // GitHub's tarballs hold one top-level directory, OWNER-REPO-SHA. tar reads
+  // the tarball from stdin, because the run's user cannot open it.
+  const tar = spawn("tar", ["-xzf", "-", "-C", src, "--strip-components=1", "--no-same-owner", "--no-same-permissions"], {
+    stdio: ["pipe", "ignore", "pipe"],
+    ...(runAs ? { uid: runAs.uid, gid: runAs.gid } : {}),
   });
-  rmSync(tarball);
+  let stderr = "";
+  tar.stderr.on("data", (d: Buffer) => (stderr += d));
+  const exited = new Promise<number | null>((resolve, reject) => {
+    tar.on("error", reject);
+    tar.on("close", resolve);
+  });
+  await pipeline(createReadStream(tarball), tar.stdin).catch(() => undefined);
+  const code = await exited;
+  if (code !== 0) throw new Error(stderr.trim() || `tar exited with ${code}`);
+}
+
+/** Runs a command as a user and resolves to its exit code. */
+function asUser(user: RunAs, cmd: string, args: string[], cwd: string): Promise<number> {
+  return new Promise((resolve) => {
+    const p = spawn(cmd, args, { cwd, uid: user.uid, gid: user.gid, stdio: "ignore" });
+    p.on("error", () => resolve(-1));
+    p.on("close", (code) => resolve(code ?? -1));
+  });
 }

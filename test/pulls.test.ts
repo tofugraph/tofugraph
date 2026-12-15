@@ -213,6 +213,14 @@ describe.skipIf(!BIN)("pull requests", () => {
     await gh.webhook(url, "pull_request", gh.pullEvent("opened", 7));
     const [viaActions] = await finished(7, "plan");
     expect(viaActions).toMatchObject({ executor: "actions", status: "succeeded" });
+    // Nor can it by choosing a base branch whose file says runner: agent: only the default branch counts.
+    commit("sha9", "a2", "b7");
+    gh.configs.set("own-base", TOFUGRAPH_YML + "runner: agent\n");
+    gh.pulls.set(9, { number: 9, sha: "sha9", ref: "nine", base: "own-base", files: ["infra/app/main.tf"], mergeable: true, reviews: [] });
+    await gh.webhook(url, "pull_request", gh.pullEvent("opened", 9));
+    const [viaBase] = await finished(9, "plan");
+    expect(viaBase!.executor).toBe("actions");
+    gh.configs.delete("own-base");
 
     // Once the default branch says runner: agent, runs go to the agent.
     gh.configs.set("main", TOFUGRAPH_YML + "runner: agent\n");

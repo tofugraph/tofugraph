@@ -18,6 +18,8 @@ export interface FakePull {
   fork?: boolean;
   state?: "open" | "closed";
   merged?: boolean;
+  /** The base branch; main unless set. */
+  base?: string;
 }
 
 export interface Dispatch {
@@ -98,7 +100,7 @@ export class FakeGitHub {
       merged: !!p.merged,
       mergeable: p.mergeable,
       head: { sha: p.sha, ref: p.ref, repo: { full_name: p.fork ? "mallory/infra" : this.repo.full_name } },
-      base: { ref: "main", repo: this.repo },
+      base: { ref: p.base ?? "main", repo: this.repo },
     };
   }
 
@@ -164,7 +166,7 @@ export class FakeGitHub {
     if (!this.tokenAuth(req)) return this.send(res, 401, { message: "Bad credentials" });
     const page = Number(u.searchParams.get("page") ?? "1");
     if (rest === "/contents/.tofugraph.yml") {
-      const text = this.configs.get(u.searchParams.get("ref") ?? "");
+      const text = this.configs.get(u.searchParams.get("ref") ?? "main");
       if (text === undefined) return this.send(res, 404, { message: "Not Found" });
       res.writeHead(200, { "content-type": "application/vnd.github.raw" });
       return res.end(text);

@@ -84,8 +84,9 @@ projects:
 - `name` defaults to `dir`. `autoplan: false` plans only on request.
 - `runner` picks the executor for every project of the repository; the
   default is the tenant's `runner` setting. It is read from the file on the
-  pull request's base branch, so a pull request cannot move its own runs to
-  another executor; a change to `runner` takes effect once it is merged.
+  repository's default branch, whatever the pull request's head or base, so
+  a pull request cannot move its own runs to another executor; a change to
+  `runner` takes effect once it is merged into the default branch.
 - A repository without `.tofugraph.yml` is ignored.
 
 ## Commands
@@ -136,15 +137,16 @@ runs. A run fails when:
 - its workflow does not start within 15 minutes;
 - it is for an agent, and no agent that covers the repository claims it
   within 15 minutes (the Worker variable `TOFUGRAPH_CLAIM_TIMEOUT_SECONDS`
-  changes this). While such an agent is connected, or polled in the last
-  10 minutes, a run waits for a free slot for up to 6 hours instead;
+  changes this). While every slot of such an agent is taken by runs in
+  progress, a run waits for a free slot for up to 6 hours instead;
 - its runner sends no heartbeat for 10 minutes, or it runs longer than 6
   hours;
 - its workflow run ends without reporting.
 
 A failed plan's transaction is aborted. If an apply fails before any
 runner claimed it, its plan is kept: comment `tofugraph apply` to try
-again. Once an apply was claimed, its transaction is kept open on failure,
+again, or, once the pull request is merged or closed, drop the plan with
+the `tofugraph tx abort` command in the message. Once an apply was claimed, its transaction is kept open on failure,
 because the apply may have changed resources: look at the job, then run
 `tofugraph tx commit ID` or `tofugraph tx abort ID`.
 
@@ -201,7 +203,11 @@ token on its standard input, then deletes the directory. If anything fails
 after the claim, the agent reports the failure, so the run fails at once.
 
 `--concurrency` (default 2) is how many runs the agent works on at once.
-Runs beyond that wait for a free slot. `tofugraph agents --tenant acme`
+Runs beyond that wait for a free slot, for up to 6 hours, while the agents
+that cover the repository have all their slots busy. If such an agent has a
+free slot but does not claim the run, for example because its work
+directory is unusable, the run fails after the claim timeout, and the
+message says to check the agent's log. `tofugraph agents --tenant acme`
 lists the agents with their open connections, the runs they are working on
 and when they were last seen. When its key is deleted, an agent finishes
 the runs in progress and exits with an error.
@@ -217,9 +223,18 @@ from the key file or the agent's memory, and take runs with it.
 With `--run-as USER`, the agent, which must then run as root, starts each
 run as `USER`, with a home directory inside the run's directory. That user
 owns only the run's checkout, and cannot read the key file or the agent's
-memory. Give it the cloud credentials the projects need and nothing else,
-and make sure it can run `tofu` and `tofugraph`. Pull requests from forks
-are never run.
+memory. The commit is unpacked and the checkout deleted as that user too.
+When a run ends, the agent kills whatever is left in its process group.
+Give the user the cloud credentials the projects need and nothing else, and
+make sure it can run `tofu` and `tofugraph`. Pull requests from forks are
+never run.
+
+Runs under the same user are not isolated from each other: a run can start
+a process that leaves its process group, and that process can read and
+change the checkouts of later runs. Use a user that nothing else runs as,
+and give each agent its own. Where one pull request's code must not be
+able to touch another's, do not rely on `--run-as` alone: run agents in
+containers or virtual machines that you replace regularly.
 
 ### Stopping
 

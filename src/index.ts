@@ -537,11 +537,16 @@ async function claimRun(req: Request, env: Env, url: URL, tenant: string, id: st
 
 // ---- self-hosted agents -------------------------------------------------------
 
+const MAX_AGENT_CONCURRENCY = 256;
+
 /** GET /api/v1/agent/connect opens the agent's WebSocket; GET /api/v1/agent/runs lists the runs waiting for it. */
 async function agentApi(req: Request, env: Env, url: URL): Promise<Response> {
   const a = await authenticateAgent(env, req);
   if (!a) return unauthorized("an agent key is required");
   const t = env.TENANT.getByName(a.tenant);
+  // How many runs the agent takes at once, so the server can tell a busy agent from one that is not taking runs.
+  const n = Number(url.searchParams.get("concurrency") ?? "1");
+  a.agent.concurrency = Number.isInteger(n) && n >= 1 ? Math.min(n, MAX_AGENT_CONCURRENCY) : 1;
   if (url.pathname === "/api/v1/agent/connect" && req.method === "GET") {
     if (req.headers.get("upgrade")?.toLowerCase() !== "websocket") return error(426, "this endpoint takes a WebSocket");
     const headers = new Headers(req.headers);

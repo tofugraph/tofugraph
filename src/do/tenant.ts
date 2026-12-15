@@ -59,8 +59,9 @@ CREATE TABLE IF NOT EXISTS audit (seq INTEGER PRIMARY KEY AUTOINCREMENT, time IN
 /** Columns added after the tables were first created. */
 const ADDED_COLUMNS: [table: string, column: string, type: string][] = [["keys", "repos", "TEXT"]];
 
-/** Agent keys list at most this many repository globs, so the agent fits in its WebSocket's attachment. */
+/** Agent keys list at most this many repository globs, in at most this many bytes, so the agent fits in its WebSocket's 16 KiB attachment. */
 const MAX_AGENT_REPOS = 50;
+const MAX_AGENT_REPOS_BYTES = 8192;
 
 /** Tenant keys look like tgk_<tenant>_<43 characters>. */
 export function tenantKeySecret(tenant: string): string {
@@ -140,8 +141,8 @@ export class TenantDO extends DurableObject<Env> {
     if (!agent && !isRole(role)) return { error: "role must be viewer, planner, applier, admin or agent" };
     const globs = (v: unknown) => Array.isArray(v) && v.length > 0 && v.every((s) => typeof s === "string" && s !== "" && s.length <= 200);
     if (states !== null && (agent || !globs(states))) return { error: agent ? "agent keys take repos, not states" : "states must be a list of state name globs" };
-    if (repos !== null && (!agent || !globs(repos) || repos.length > MAX_AGENT_REPOS)) {
-      return { error: agent ? `repos must be a list of 1 to ${MAX_AGENT_REPOS} OWNER/REPO globs` : "only agent keys take repos" };
+    if (repos !== null && (!agent || !globs(repos) || repos.length > MAX_AGENT_REPOS || new TextEncoder().encode(JSON.stringify(repos)).length > MAX_AGENT_REPOS_BYTES)) {
+      return { error: agent ? `repos must be a list of 1 to ${MAX_AGENT_REPOS} OWNER/REPO globs, ${MAX_AGENT_REPOS_BYTES} bytes in all` : "only agent keys take repos" };
     }
     if (agent) repos ??= ["*"];
     const secret = tenantKeySecret(t.name);

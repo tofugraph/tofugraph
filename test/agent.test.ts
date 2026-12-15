@@ -4,7 +4,7 @@
 // user. The server here gives up on unclaimed runs after 2 seconds.
 
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -82,7 +82,7 @@ describe.skipIf(!BIN)("self-hosted agents", () => {
     await gh.webhook(h.url, "issue_comment", gh.commentEvent(first, "alice", "tofugraph apply"));
     const [apply] = await h.finished(first, "apply");
     expect(apply!.status).toBe("failed");
-    expect(apply!.error).toContain("The apply never started, so the plan is kept");
+    expect(apply!.error).toMatch(/The apply never started, so the plan in transaction \S+ is kept: comment tofugraph apply to try again, or drop it with tofugraph tx abort \S+ --state acme\/app\/default/);
     expect(apply!.error).not.toContain("may have changed resources");
   });
 
@@ -90,19 +90,22 @@ describe.skipIf(!BIN)("self-hosted agents", () => {
     const key = await agentKey("broken");
     const logs: string[] = [];
 
-    // A work directory it cannot use: the agent does not claim at all.
+    // A work directory it cannot use: the agent does not claim at all. It is
+    // connected with a free slot, so the run does not wait for it.
     const notADir = join(mkdtempSync(join(tmpdir(), "tofugraph-")), "file");
     writeFileSync(notADir, "");
     const a1 = agent(key.secret, logs, { workDir: notADir, pollMs: 300 });
     await a1.start();
-    const n1 = await open();
-    await until("the agent tried", async () => logs.some((l) => l.includes("ENOTDIR") || l.includes("EEXIST")));
-    expect((await run(n1))!.status).toBe("dispatched");
+    const n0 = await open();
+    const [p0] = await h.finished(n0, "plan", 1, 10_000);
+    expect(p0!.error).toBe("an agent that covers acme/infra had a free slot but did not claim the run within 2 seconds; check the agent's log");
+    expect(logs.some((l) => l.includes("ENOTDIR") || l.includes("EEXIST"))).toBe(true);
     await a1.stop();
 
     // A runner that exits without reporting.
     const a2 = agent(key.secret, logs, { runnerCommand: ["sh", "-c", "exit 3", "sh"] });
     await a2.start();
+    const n1 = await open();
     const [p1] = await h.finished(n1, "plan", 1, 10_000);
     expect(p1).toMatchObject({ status: "failed", error: "tofugraph agent: the runner exited with code 3" });
 
@@ -173,17 +176,30 @@ describe.skipIf(!BIN)("self-hosted agents", () => {
     await h.api("DELETE", `/api/v1/tenants/acme/keys/${key.id}`, h.adminKey);
   });
 
-  it.skipIf(process.getuid?.() !== 0)("runs as another user with --run-as", async () => {
+  it.skipIf(process.getuid?.() !== 0)("runs as another user with --run-as, and leaves nothing behind", async () => {
     const key = await agentKey("sandboxed");
+    // Plan code that leaves a process running in the background.
+    const bin = mkdtempSync(join(tmpdir(), "tofugraph-bin-"));
+    chmodSync(bin, 0o755);
+    const tf = join(bin, "tf");
+    writeFileSync(tf, `#!/bin/sh\ncase "$1" in plan) sleep 3107 >/dev/null 2>&1 & ;; esac\nexec "${BIN}" "$@"\n`);
+    chmodSync(tf, 0o755);
+    const work = mkdtempSync(join(tmpdir(), "tofugraph-work-"));
+    chmodSync(work, 0o755);
     const logs: string[] = [];
-    const a = agent(key.secret, logs, { runAs: lookupUser("nobody") });
+    const a = agent(key.secret, logs, { runAs: lookupUser("nobody"), workDir: work, env: { ...baseEnv(), TF_CMD: tf } });
     await a.start();
     try {
       const n = await open();
       const [p] = await h.finished(n, "plan", 1, 30_000);
       expect(p!.status, JSON.stringify({ p, logs })).toBe("succeeded");
+      // The run's process group is killed and its directory deleted once it ends.
+      await until("run cleaned up", async () => a.running === 0);
+      expect(spawnSync("pgrep", ["-u", "nobody", "-f", "sleep 3107"]).status, "a leftover process").toBe(1);
+      expect(readdirSync(work), logs.join("\n")).toEqual([]);
     } finally {
       await a.stop();
+      spawnSync("pkill", ["-u", "nobody", "-f", "sleep 3107"]);
     }
   });
 });
