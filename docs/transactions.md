@@ -26,8 +26,9 @@ running the unmodified `tofu` or `terraform` binary.
    the addresses are reserved for this transaction.
 4. **Apply.** `tofugraph apply FILE` first asks the server whether the plan
    can still be committed: if a commit since the base changed a planned
-   instance, it stops before anything is changed. The server marks the
-   transaction as being applied. Then the CLI runs `tofu apply FILE` in the
+   instance, or the state was replaced by one with another lineage, it
+   stops before anything is changed. The server marks the transaction as
+   being applied. Then the CLI runs `tofu apply FILE` in the
    same transaction. The state it writes is kept in the transaction, and
    each write moves the transaction's expiry out.
 5. **Commit.** The CLI commits the transaction, even if apply failed part
@@ -99,6 +100,8 @@ A transaction whose apply started, or that holds state an apply wrote, is
 never ended on its own, because the resources it changed may exist without
 being in the state. It does not expire: it stays open, with its
 reservations, and `tofugraph tx list` shows why in its `attention` column.
+A server upgraded from a version that did not record when an apply started
+treats every open transaction that holds state this way.
 Commit it with `tofugraph tx commit ID`. If the apply changed nothing, an
 applier can discard it with `tofugraph tx abort ID --discard-state`; the
 state it held stays readable with `tofugraph tx state ID` for 30 days.
