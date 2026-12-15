@@ -8,13 +8,14 @@ other transaction's label when it has one.
 
 ## Keys and roles
 
-There are three kinds of key:
+There are these kinds of key:
 
 | Key | Looks like | Can |
 | --- | --- | --- |
 | Root key | `tga_...` | everything; created by `tofugraph deploy`, stored only as a SHA-256 hash in the Worker secret `TOFUGRAPH_ROOT_KEY_SHA256` |
 | Admin key | `tga_...` | everything in every tenant, except creating tenants and admin keys |
 | Tenant key | `tgk_<tenant>_...` | what its role allows, in one tenant, optionally only in states matching a list of globs |
+| Agent key | `tgk_<tenant>_...` | only list and claim the pull request runs of repositories matching its globs; for `tofugraph agent` |
 | Run token | `tgr_<tenant>_...` | what one pull request run needs: planner or applier rights on the run's state, until the run ends; see [pull-requests.md](pull-requests.md) |
 
 Roles build on each other:
@@ -37,7 +38,7 @@ a minute, because lookups are cached.
 | `GET /tenants` | any | tenants the key can reach |
 | `POST /tenants` `{name}` | root | create a tenant |
 | `GET, POST /admin-keys`, `DELETE /admin-keys/{id}` | root | manage admin keys |
-| `GET, POST /tenants/{t}/keys` `{name, role, states}`, `DELETE /tenants/{t}/keys/{id}` | admin | manage tenant keys; the secret is returned once |
+| `GET, POST /tenants/{t}/keys` `{name, role, states}`, `DELETE /tenants/{t}/keys/{id}` | admin | manage tenant keys; the secret is returned once. Role `agent` with `repos` (1 to 50 OWNER/REPO globs, matched case-insensitively) makes an agent key |
 | `GET, PUT /tenants/{t}/retention` | viewer, admin | the tenant's retention policy |
 | `GET /tenants/{t}/states[?deleted=true]` | viewer | the tenant's states and workspaces |
 | `GET /tenants/{t}/audit[?limit=&before=]` | admin | audit log, newest first |
@@ -67,7 +68,10 @@ a minute, because lookups are cached.
 | `POST /tenants/{t}/github/install` `{account}` | admin | a link that installs the App on a GitHub account for the tenant |
 | `GET /tenants/{t}/github/workflow` | admin | the workflow file for repositories |
 | `GET /tenants/{t}/runs[?repo=&pr=&limit=]`, `GET /tenants/{t}/runs/{id}` | viewer | pull request runs, newest first |
-| `POST /tenants/{t}/runs/{id}/claim` | GitHub OIDC token | claim a run from its Actions job; returns a run token |
+| `POST /tenants/{t}/runs/{id}/claim` | GitHub OIDC token or agent key | claim a run; returns a run token, and for an agent a read-only GitHub token and tarball URL for the run's commit |
+| `GET /agent/runs` | agent key | the runs waiting for this agent |
+| `GET /agent/connect` | agent key | a WebSocket on which the server sends `{"type": "runs", "runs": [...]}` as runs are queued; send `ping` to keep it open |
+| `GET /tenants/{t}/agents` | viewer | the tenant's agents: open connections, runs in progress, last seen |
 | `POST /tenants/{t}/runs/{id}/heartbeat`, `POST /tenants/{t}/runs/{id}/report` | the run's token | keep a run alive, report its result |
 | `GET /github`, `POST /github/setup` `{name, org, public}` | root | the GitHub App; a link that creates it |
 

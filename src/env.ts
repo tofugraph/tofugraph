@@ -14,6 +14,8 @@ export interface Env {
   TOFUGRAPH_MAX_STATE_BYTES?: string;
   /** Hours after which an open transaction is aborted. Default 24. */
   TOFUGRAPH_TX_TTL_HOURS?: string;
+  /** Seconds a queued pull request run waits to be claimed before it fails. Default 900. */
+  TOFUGRAPH_CLAIM_TIMEOUT_SECONDS?: string;
   /** GitHub web URL, for GitHub Enterprise Server. Default https://github.com. */
   TOFUGRAPH_GITHUB_URL?: string;
   /** GitHub REST API URL. Default https://api.github.com. */

@@ -7,9 +7,16 @@ parallel, and there are no directory locks. Two pull requests wait for each
 other only when their plans change the same resource instances, and the
 pull request comment then names the other pull request.
 
-The Worker never runs `tofu` itself. It starts a GitHub Actions workflow in
-the repository for each plan and apply, and the job runs `tofugraph runner`,
-which reports back. Cloud credentials stay in the workflow.
+The Worker never runs `tofu` itself. It hands each plan and apply to an
+executor, which runs `tofugraph runner` and reports back:
+
+- **GitHub Actions** (the default): the Worker starts a workflow in the
+  repository, and cloud credentials stay in the workflow.
+- **A self-hosted agent** (`runner: agent`): `tofugraph agent` runs on a
+  machine of yours, which keeps working when GitHub Actions is down and can
+  reach networks that Actions cannot. See [Self-hosted agents](#self-hosted-agents).
+
+Both run the same code, and a run is claimed by exactly one of them.
 
 ## Setup
 
@@ -35,7 +42,8 @@ which reports back. Cloud credentials stay in the workflow.
    installation belongs to one tenant. `tofugraph github status` shows
    them.
 
-3. **Add the workflow** to each repository's default branch:
+3. **Add the workflow** to each repository's default branch, or set up an
+   [agent](#self-hosted-agents) instead:
 
    ```sh
    tofugraph github workflow --tenant acme > .github/workflows/tofugraph.yml
@@ -51,6 +59,7 @@ which reports back. Cloud credentials stay in the workflow.
 
 ```yaml
 version: 1
+runner: actions              # or agent
 apply: before_merge          # or on_merge
 require: [approved, mergeable, checks]
 projects:
@@ -73,6 +82,11 @@ projects:
   starting with `!` excludes. The default is `["**/*.tf", "**/*.tfvars",
   "**/*.tofu"]`.
 - `name` defaults to `dir`. `autoplan: false` plans only on request.
+- `runner` picks the executor for every project of the repository; the
+  default is the tenant's `runner` setting. It is read from the file on the
+  repository's default branch, whatever the pull request's head or base, so
+  a pull request cannot move its own runs to another executor; a change to
+  `runner` takes effect once it is merged into the default branch.
 - A repository without `.tofugraph.yml` is ignored.
 
 ## Commands
@@ -121,13 +135,20 @@ status to keep unapplied plans from being merged.
 runs. A run fails when:
 
 - its workflow does not start within 15 minutes;
+- it is for an agent, and no agent that covers the repository claims it
+  within 15 minutes (the Worker variable `TOFUGRAPH_CLAIM_TIMEOUT_SECONDS`
+  changes this). While every slot of such an agent is taken by runs in
+  progress, a run waits for a free slot for up to 6 hours instead;
 - its runner sends no heartbeat for 10 minutes, or it runs longer than 6
   hours;
 - its workflow run ends without reporting.
 
-A failed plan's transaction is aborted. A failed apply's transaction is
-kept open, because the apply may have changed resources: look at the job,
-then run `tofugraph tx commit ID` or `tofugraph tx abort ID`.
+A failed plan's transaction is aborted. If an apply fails before any
+runner claimed it, its plan is kept: comment `tofugraph apply` to try
+again, or, once the pull request is merged or closed, drop the plan with
+the `tofugraph tx abort` command in the message. Once an apply was claimed, its transaction is kept open on failure,
+because the apply may have changed resources: look at the job, then run
+`tofugraph tx commit ID` or `tofugraph tx abort ID`.
 
 Transactions expire after `TOFUGRAPH_TX_TTL_HOURS` (24 by default), so a
 plan that waits longer must be made again with `tofugraph plan`.
@@ -142,6 +163,96 @@ A run can be claimed once. The claim returns a run token (`tgr_...`) that
 reaches only the project's state, with planner rights for a plan and
 applier rights for an apply, and stops working when the run ends.
 
+## Self-hosted agents
+
+An agent runs plans and applies on a machine you choose, for repositories
+whose `.tofugraph.yml` on the default branch says `runner: agent`. It needs
+`tofu` or `terraform`, `tar`, Node.js 22, the cloud credentials the
+projects use, and outbound HTTPS to the Worker and to GitHub's API. Nothing
+connects to it.
+
+1. **Create an agent key** with a tenant admin key. `--repos` limits the
+   key to repositories matching up to 50 globs, compared without regard to
+   case; the default is all of them.
+
+   ```sh
+   tofugraph keys create --tenant acme --name build-1 --agent --repos 'acme/*' > /etc/tofugraph/agent-key
+   chmod 600 /etc/tofugraph/agent-key
+   ```
+
+   An agent key can only list and claim the runs of its repositories. It
+   cannot read or write states.
+
+2. **Run the agent.** It reads the key from a file, never from the command
+   line or the environment:
+
+   ```sh
+   TOFUGRAPH_URL=https://tofugraph.example.com \
+     tofugraph agent --key-file /etc/tofugraph/agent-key --run-as tofugraph-run --concurrency 2
+   ```
+
+The agent holds a WebSocket to the tenant's Durable Object, which sends it
+new runs as they are queued and hibernates in between, and it also polls
+once a minute in case a message was lost. Several agents can share a key
+or have their own; whichever claims a run first runs it. For each run, the
+claim returns a run token and a GitHub token that can only read that one
+repository for an hour. The agent downloads the run's commit with it,
+unpacks it into a fresh directory (under `--work-dir`, or the system's
+temporary directory) and runs `tofugraph runner` there, passing the run
+token on its standard input, then deletes the directory. If anything fails
+after the claim, the agent reports the failure, so the run fails at once.
+
+`--concurrency` (default 2) is how many runs the agent works on at once.
+Runs beyond that wait for a free slot, for up to 6 hours, while the agents
+that cover the repository have all their slots busy. If such an agent has a
+free slot but does not claim the run, for example because its work
+directory is unusable, the run fails after the claim timeout, and the
+message says to check the agent's log. `tofugraph agents --tenant acme`
+lists the agents with their open connections, the runs they are working on
+and when they were last seen. When its key is deleted, an agent finishes
+the runs in progress and exits with an error.
+
+### Isolating runs
+
+Plans run the pull request's code, which can run programs (for example
+with the `external` data source), and plans run without approval. That
+code can do anything the user it runs as can do. Without `--run-as`, that
+is the agent's own user, so it can also read the agent key, for example
+from the key file or the agent's memory, and take runs with it.
+
+With `--run-as USER`, the agent, which must then run as root, starts each
+run as `USER`, with a home directory inside the run's directory. That user
+owns only the run's checkout, and cannot read the key file or the agent's
+memory. The commit is unpacked and the checkout deleted as that user too.
+When a run ends, the agent kills whatever is left in its process group.
+Give the user the cloud credentials the projects need and nothing else, and
+make sure it can run `tofu` and `tofugraph`. Pull requests from forks are
+never run.
+
+Runs under the same user are not isolated from each other: a run can start
+a process that leaves its process group, and that process can read and
+change the checkouts of later runs. Use a user that nothing else runs as,
+and give each agent its own. Where one pull request's code must not be
+able to touch another's, do not rely on `--run-as` alone: run agents in
+containers or virtual machines that you replace regularly.
+
+### Stopping
+
+On SIGINT or SIGTERM the agent stops taking runs, waits for the runs in
+progress and exits; a second signal makes it exit at once. Each run is in
+its own process group, so a Ctrl-C in a terminal does not interrupt it, and
+a run left behind finishes and reports on its own. Under systemd, signal
+only the agent and give it time to drain:
+
+```ini
+[Service]
+ExecStart=/usr/bin/env tofugraph agent --key-file /etc/tofugraph/agent-key --run-as tofugraph-run
+Environment=TOFUGRAPH_URL=https://tofugraph.example.com
+KillMode=mixed
+TimeoutStopSec=6h
+Restart=on-failure
+```
+
 ## Tenant settings
 
 `tofugraph config get` and `tofugraph config set FILE` (admin) read and
@@ -151,6 +262,8 @@ replace a tenant's settings, as JSON:
 | --- | --- | --- |
 | `require` | `["approved", "mergeable"]` | add requirements |
 | `apply` | `"before_merge"` | choose either mode |
+| `runner` | `"actions"` | choose `actions` or `agent`, if `runners` allows it |
+| `runners` | `["actions", "agent"]` | nothing |
 | `apply_teams` | `[]` (anyone with write access) | nothing |
 | `repos` | `[]` (every repository of the installations) | nothing; globs such as `acme/*` |
 | `states` | `[]` (every state) | nothing; projects on other states are refused |

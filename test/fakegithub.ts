@@ -1,7 +1,8 @@
 // A small fake of the GitHub API, enough for the pull request tests: the
 // App manifest flow, installation tokens, pull requests, comments,
-// statuses, workflow dispatches and GitHub Actions OIDC tokens.
+// statuses, workflow dispatches, tarballs and GitHub Actions OIDC tokens.
 
+import { spawnSync } from "node:child_process";
 import { createHmac, createVerify, generateKeyPairSync, randomBytes, sign, type KeyObject } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 
@@ -17,6 +18,8 @@ export interface FakePull {
   fork?: boolean;
   state?: "open" | "closed";
   merged?: boolean;
+  /** The base branch; main unless set. */
+  base?: string;
 }
 
 export interface Dispatch {
@@ -36,6 +39,10 @@ export class FakeGitHub {
   readonly installation = 7;
   /** .tofugraph.yml by commit. */
   configs = new Map<string, string>();
+  /** The checkout of each commit, served as its tarball. */
+  trees = new Map<string, string>();
+  /** The bodies of installation token requests. */
+  tokenRequests: Record<string, unknown>[] = [];
   pulls = new Map<number, FakePull>();
   permissions = new Map<string, string>();
   statuses: { sha: string; context: string; state: string; description: string }[] = [];
@@ -82,8 +89,8 @@ export class FakeGitHub {
     return v.verify(this.appKey.publicKey, Buffer.from(s, "base64url"));
   }
 
-  private tokenAuth(req: IncomingMessage): boolean {
-    return req.headers.authorization === "token ghs_fake";
+  private tokenAuth(req: IncomingMessage, readOnly = false): boolean {
+    return req.headers.authorization === "token ghs_fake" || (readOnly && req.headers.authorization === "token ghs_read");
   }
 
   private pullJson(p: FakePull) {
@@ -93,7 +100,7 @@ export class FakeGitHub {
       merged: !!p.merged,
       mergeable: p.mergeable,
       head: { sha: p.sha, ref: p.ref, repo: { full_name: p.fork ? "mallory/infra" : this.repo.full_name } },
-      base: { ref: "main", repo: this.repo },
+      base: { ref: p.base ?? "main", repo: this.repo },
     };
   }
 
@@ -137,15 +144,29 @@ export class FakeGitHub {
     if ((r = /^\/app\/installations\/(\d+)(\/access_tokens)?$/.exec(path))) {
       if (!this.appAuth(req)) return this.send(res, 401, { message: "bad app jwt" });
       if (Number(r[1]) !== this.installation) return this.send(res, 404, { message: "Not Found" });
-      if (r[2]) return this.send(res, 201, { token: "ghs_fake", expires_at: new Date(Date.now() + 3600_000).toISOString() });
+      if (r[2]) {
+        const req = body ? (JSON.parse(body) as Record<string, unknown>) : {};
+        this.tokenRequests.push(req);
+        // A token narrowed to reading contents can only download.
+        const token = (req.permissions as Record<string, string> | undefined)?.contents === "read" ? "ghs_read" : "ghs_fake";
+        return this.send(res, 201, { token, expires_at: new Date(Date.now() + 3600_000).toISOString() });
+      }
       return this.send(res, 200, { id: this.installation, account: { login: "acme" } });
     }
     if (!path.startsWith(`/repos/${this.repo.full_name}/`)) return this.send(res, 404, { message: "Not Found" });
-    if (!this.tokenAuth(req)) return this.send(res, 401, { message: "Bad credentials" });
     const rest = path.slice(`/repos/${this.repo.full_name}`.length);
+    if ((r = /^\/tarball\/([^/]+)$/.exec(rest))) {
+      if (!this.tokenAuth(req, true)) return this.send(res, 401, { message: "Bad credentials" });
+      const dir = this.trees.get(r[1]!);
+      if (!dir) return this.send(res, 404, { message: "Not Found" });
+      const tar = spawnSync("tar", ["-czf", "-", "-C", dir, "--transform", `s,^\\.,acme-infra-${r[1]},`, "."]);
+      res.writeHead(200, { "content-type": "application/x-gzip" });
+      return res.end(tar.stdout);
+    }
+    if (!this.tokenAuth(req)) return this.send(res, 401, { message: "Bad credentials" });
     const page = Number(u.searchParams.get("page") ?? "1");
     if (rest === "/contents/.tofugraph.yml") {
-      const text = this.configs.get(u.searchParams.get("ref") ?? "");
+      const text = this.configs.get(u.searchParams.get("ref") ?? "main");
       if (text === undefined) return this.send(res, 404, { message: "Not Found" });
       res.writeHead(200, { "content-type": "application/vnd.github.raw" });
       return res.end(text);

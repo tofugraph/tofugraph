@@ -14,8 +14,9 @@ in your own Cloudflare account. It works on the Workers Free plan.
   state and refuses with a clear conflict list when someone else changed the
   same instance.
 - **Pull requests.** Plans and applies from GitHub pull requests, run by
-  GitHub Actions in your repositories. Pull requests that change different
-  resources plan and apply in parallel, with no directory locks.
+  GitHub Actions in your repositories or by self-hosted agents on your own
+  machines. Pull requests that change different resources plan and apply in
+  parallel, with no directory locks.
 - **State queries.** Search resource instances across every state of a
   tenant with [CEL](https://cel.dev) filters, count them by type, module and
   provider, diff revisions, and list what depends on a resource.
@@ -105,7 +106,9 @@ tofugraph github workflow --tenant acme > .github/workflows/tofugraph.yml
 ```
 
 Pull requests are planned when they change a project, and `tofugraph apply`
-in a comment applies them once they meet the apply requirements. See
+in a comment applies them once they meet the apply requirements. To run
+them on your own machines instead of GitHub Actions, set `runner: agent` and
+start `tofugraph agent` with an agent key. See
 [docs/pull-requests.md](docs/pull-requests.md).
 
 ## Queries

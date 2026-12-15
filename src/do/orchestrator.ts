@@ -1,6 +1,6 @@
 // Pull request orchestration, run inside the TenantDO. It reacts to GitHub
-// events and comments, keeps the runs of each pull request, dispatches
-// them to GitHub Actions, and keeps the pull request's comment and commit
+// events and comments, keeps the runs of each pull request, hands them to
+// GitHub Actions or to self-hosted agents, and keeps the pull request's comment and commit
 // statuses up to date. Each run is a transaction on its project's state,
 // so pull requests that change different resources run in parallel.
 
@@ -8,7 +8,7 @@ import type { Env } from "../env";
 import { randomId, randomSecret, sha256Hex } from "../lib/crypto";
 import { appJwt, GitHub, GitHubError, githubUrls, importPrivateKey, type ActionsClaims } from "../lib/github";
 import { HttpError } from "../lib/http";
-import type { StateRef } from "../lib/names";
+import { globMatch, type StateRef } from "../lib/names";
 import type { Principal } from "../lib/roles";
 import { HELP, parseCommand, type Command } from "../lib/orch/commands";
 import {
@@ -22,6 +22,7 @@ import {
   type CentralConfig,
   type Project,
   type RepoConfig,
+  type RunnerKind,
 } from "../lib/orch/config";
 import { renderComment, statuses, tail, type CommentInput, type PlanSummary, type ProjectView, type RunStatus, type RunView } from "../lib/orch/render";
 import type { GitHubApp } from "./root";
@@ -40,10 +41,42 @@ CREATE INDEX IF NOT EXISTS runs_by_pull ON runs (repo, number, created_at);
 CREATE INDEX IF NOT EXISTS runs_by_token ON runs (token_hash);
 CREATE INDEX IF NOT EXISTS runs_by_deadline ON runs (deadline);
 CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS runs_by_status ON runs (status, executor);
+CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, name TEXT NOT NULL, repos TEXT NOT NULL, last_seen INTEGER NOT NULL);
 `;
+
+/** Columns added after the tables were first created. */
+const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
+  ["runs", "agent", "TEXT"],
+  ["agents", "concurrency", "INTEGER"],
+];
+
+export function migrateOrchestration(sql: SqlStorage): void {
+  for (const [table, column, type] of ADDED_COLUMNS) {
+    const has = sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().some((c) => c.name === column);
+    if (!has) sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+  }
+}
+
+/** A self-hosted agent, as its agent key describes it. */
+export interface AgentInfo {
+  id: string;
+  name: string;
+  repos: string[];
+  /** How many runs the agent takes at once, as it says when it connects or polls. */
+  concurrency?: number;
+}
+
+/** Whether an agent key covers a repository. GitHub names are case-insensitive, and so is this. */
+export const agentServes = (a: Pick<AgentInfo, "repos">, repo: string) => a.repos.some((g) => globMatch(g.toLowerCase(), repo.toLowerCase()));
+const LAST_SEEN_EVERY = 5 * 60_000;
+/** An agent that polled this recently counts as available. */
+const AGENT_ALIVE = 2 * LAST_SEEN_EVERY;
 
 const MIN = 60_000;
 export const CLAIM_TIMEOUT = 15 * MIN;
+/** The longest a run waits for an agent with a free slot, while one is available. */
+export const MAX_QUEUED = 6 * 60 * MIN;
 export const HEARTBEAT_TIMEOUT = 10 * MIN;
 export const MAX_RUN = 6 * 60 * MIN;
 const OUTPUT_MAX = 64 * 1024;
@@ -84,6 +117,7 @@ export interface RunRow {
   token_hash: string | null;
   deadline: number | null;
   gh_run_id: string | null;
+  agent: string | null;
   log_url: string | null;
   summary: string | null;
   output: string | null;
@@ -95,9 +129,10 @@ export interface RunRow {
   [k: string]: SqlStorageValue;
 }
 
-/** What a runner receives when it claims a run. */
+/** What a runner receives when it claims a run. Agents also get a read-only token to download the commit. */
 export interface ClaimedRun {
   token: string;
+  checkout?: { tarball_url: string; token: string };
   run: {
     id: string;
     tenant: string;
@@ -133,6 +168,14 @@ interface Repo {
   id: number;
 }
 
+interface WorkflowRun {
+  id: number;
+  path?: string;
+  display_title?: string;
+  conclusion: string;
+  html_url: string;
+}
+
 export interface Event {
   name: string;
   payload: Record<string, unknown>;
@@ -148,6 +191,7 @@ export function runView(r: RunRow): RunView & Record<string, unknown> {
     project: r.project,
     command: r.command,
     executor: r.executor,
+    agent: r.agent,
     status: r.status,
     sha: r.sha,
     tx_id: r.tx_id,
@@ -256,7 +300,7 @@ export class Orchestrator {
       if (!parsed) return;
       await this.comment(installation, repo, issue.number, comment.user.login, parsed);
     } else if (e.name === "workflow_run" && p.action === "completed") {
-      await this.workflowRunCompleted(p.workflow_run as { id: number; display_title?: string; conclusion: string; html_url: string });
+      await this.workflowRunCompleted(repo, p.workflow_run as WorkflowRun);
     }
   }
 
@@ -309,6 +353,24 @@ export class Orchestrator {
     return { pull, moved: true };
   }
 
+  /**
+   * The runner of a repository, from .tofugraph.yml on its default branch.
+   * A pull request's author chooses its head and its base, so neither may
+   * move its runs to another executor. Without a valid file there, the
+   * tenant's default.
+   */
+  private async defaultBranchRunner(gh: GitHub, pull: PullRow): Promise<RunnerKind> {
+    const central = this.central();
+    try {
+      // Without a ref, GitHub reads the repository's default branch.
+      const res = await gh.request("GET", `/repos/${pull.repo}/contents/${CONFIG_FILE}`, undefined, "application/vnd.github.raw+json");
+      return parseRepoConfig(await res.text(), central).runner;
+    } catch (e) {
+      if ((e instanceof GitHubError && e.status === 404) || e instanceof ConfigError) return central.runner;
+      throw e;
+    }
+  }
+
   /** Reads .tofugraph.yml at the head commit. Returns null when the repository has none. */
   private async loadConfig(gh: GitHub, pull: PullRow): Promise<RepoConfig | null> {
     let text: string;
@@ -327,6 +389,7 @@ export class Orchestrator {
       const cfg = parseRepoConfig(text, this.central());
       const central = this.central();
       for (const p of cfg.projects) if (!stateAllowed(central, p.state)) throw new ConfigError(`project ${p.name}: state ${p.state} is not allowed in this tenant`);
+      cfg.runner = await this.defaultBranchRunner(gh, pull);
       pull.config = JSON.stringify(cfg);
       pull.config_error = null;
       return cfg;
@@ -550,14 +613,14 @@ export class Orchestrator {
 
   private putRun(r: RunRow): void {
     this.sql.exec(
-      `INSERT INTO runs (id, repo, number, project, project_json, command, executor, status, sha, tx_id, token_hash, deadline, gh_run_id, log_url,
+      `INSERT INTO runs (id, repo, number, project, project_json, command, executor, status, sha, tx_id, token_hash, deadline, gh_run_id, agent, log_url,
          summary, output, error, actor, created_at, started_at, finished_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET status = excluded.status, tx_id = excluded.tx_id, token_hash = excluded.token_hash, deadline = excluded.deadline,
-         gh_run_id = excluded.gh_run_id, log_url = excluded.log_url, summary = excluded.summary, output = excluded.output, error = excluded.error,
+         gh_run_id = excluded.gh_run_id, agent = excluded.agent, log_url = excluded.log_url, summary = excluded.summary, output = excluded.output, error = excluded.error,
          started_at = excluded.started_at, finished_at = excluded.finished_at`,
       r.id, r.repo, r.number, r.project, r.project_json, r.command, r.executor, r.status, r.sha, r.tx_id, r.token_hash, r.deadline, r.gh_run_id,
-      r.log_url, r.summary, r.output, r.error, r.actor, r.created_at, r.started_at, r.finished_at,
+      r.agent, r.log_url, r.summary, r.output, r.error, r.actor, r.created_at, r.started_at, r.finished_at,
     );
   }
 
@@ -590,13 +653,14 @@ export class Orchestrator {
       project: p.name,
       project_json: JSON.stringify(p),
       command,
-      executor: "actions",
+      executor: this.config(pull)?.runner ?? "actions",
       status: "waiting",
       sha: pull.head_sha,
       tx_id: txId,
       token_hash: null,
       deadline: null,
       gh_run_id: null,
+      agent: null,
       log_url: null,
       summary: null,
       output: null,
@@ -632,11 +696,22 @@ export class Orchestrator {
     this.armAlarm();
   }
 
-  /** Starts the workflow for a run. */
+  /** Hands a run to its executor: starts the workflow, or offers the run to the connected agents. */
   private async dispatch(pull: PullRow, r: RunRow): Promise<void> {
-    const workflow = this.central().workflow;
+    const central = this.central();
+    const workflow = central.workflow;
+    if (!central.runners.includes(r.executor as RunnerKind)) {
+      Object.assign(r, { status: "failed", finished_at: Date.now(), error: `runner ${r.executor} is not allowed in this tenant; allowed: ${central.runners.join(", ")}` });
+      this.putRun(r);
+      return;
+    }
     r.status = "dispatched";
-    r.deadline = Date.now() + CLAIM_TIMEOUT;
+    r.deadline = Date.now() + this.claimTimeout();
+    if (r.executor === "agent") {
+      this.putRun(r);
+      this.offer([r]);
+      return;
+    }
     try {
       const gh = await this.gh(pull.installation_id);
       // The workflow is taken from the base branch, never from the pull request's own changes.
@@ -710,39 +785,167 @@ export class Orchestrator {
   /** Claims a dispatched run for a GitHub Actions job, after its OIDC token was verified. */
   async claim(id: string, claims: ActionsClaims, logUrl: string | null): Promise<ClaimedRun> {
     return this.serialize(async () => {
-      const r = this.getRun(id);
-      if (!r) throw new HttpError(404, "no such run");
-      if (r.status !== "dispatched") throw new HttpError(409, `run ${id} is ${r.status}`);
+      const r = this.claimable(id, "actions");
       const pull = this.pull(r.repo, r.number)!;
       if (String(claims.repository_id) !== String(pull.repo_id)) throw new HttpError(403, `this run belongs to ${r.repo}, not ${claims.repository}`);
       const workflow = this.central().workflow;
       if (!claims.workflow_ref?.includes(`/.github/workflows/${workflow}@`)) {
         throw new HttpError(403, `runs must be claimed from .github/workflows/${workflow}`);
       }
-      const p = JSON.parse(r.project_json) as Project;
-      if (r.command === "plan") {
-        const res = await this.stateCall(this.stateRef(p), "POST", "transactions", { label: `${r.repo}#${r.number} (${p.name})` });
-        if (!res.ok) throw new HttpError(502, `opening a transaction on ${p.state}/${p.workspace}: ${((await res.json()) as { error: string }).error}`);
-        r.tx_id = ((await res.json()) as { id: string }).id;
-      }
-      const token = `tgr_${this.tenant()}_${randomSecret()}`;
-      const now = Date.now();
-      Object.assign(r, {
-        status: "running",
-        token_hash: await sha256Hex(token),
-        deadline: now + HEARTBEAT_TIMEOUT,
-        started_at: now,
-        gh_run_id: String(claims.run_id),
-        log_url: logUrl,
-      });
-      this.putRun(r);
-      this.armAlarm();
-      await this.publish(pull);
-      return {
-        token,
-        run: { id: r.id, tenant: this.tenant(), command: r.command, repo: r.repo, number: r.number, sha: r.sha, tx_id: r.tx_id!, state: this.stateRef(p), project: p },
-      };
+      return this.start(r, pull, { gh_run_id: String(claims.run_id), log_url: logUrl });
     });
+  }
+
+  /** Claims a dispatched run for a self-hosted agent whose key covers the run's repository. */
+  async claimForAgent(id: string, agent: AgentInfo): Promise<ClaimedRun> {
+    return this.serialize(async () => {
+      const r = this.claimable(id, "agent");
+      if (!agentServes(agent, r.repo)) throw new HttpError(403, `agent key ${agent.name} does not cover ${r.repo}`);
+      if (!this.central().runners.includes("agent")) {
+        await this.fail(r, "agents are not allowed in this tenant");
+        throw new HttpError(403, "agents are not allowed in this tenant");
+      }
+      const pull = this.pull(r.repo, r.number)!;
+      // A token that can only read this one repository, for downloading the run's commit.
+      const { app, key } = await this.gitHubApp();
+      const urls = githubUrls(this.env);
+      const t = await new GitHub(urls.api, `Bearer ${await appJwt(app.app_id, key)}`).json<{ token: string }>(
+        "POST",
+        `/app/installations/${pull.installation_id}/access_tokens`,
+        { repository_ids: [pull.repo_id], permissions: { contents: "read" } },
+      );
+      this.seen(agent, true);
+      const claimed = await this.start(r, pull, { agent: agent.id });
+      claimed.checkout = { tarball_url: `${urls.api}/repos/${r.repo}/tarball/${r.sha}`, token: t.token };
+      return claimed;
+    });
+  }
+
+  private claimTimeout(): number {
+    const s = Number(this.env.TOFUGRAPH_CLAIM_TIMEOUT_SECONDS);
+    return Number.isFinite(s) && s > 0 ? s * 1000 : CLAIM_TIMEOUT;
+  }
+
+  private claimable(id: string, executor: string): RunRow {
+    const r = this.getRun(id);
+    if (!r) throw new HttpError(404, "no such run");
+    if (r.executor !== executor) throw new HttpError(409, `run ${id} is for ${r.executor === "agent" ? "a self-hosted agent" : "GitHub Actions"}`);
+    if (r.status !== "dispatched") throw new HttpError(409, `run ${id} is ${r.status}`);
+    return r;
+  }
+
+  /** Starts a claimed run: opens a plan's transaction and issues the run token. */
+  private async start(r: RunRow, pull: PullRow, by: Partial<Pick<RunRow, "gh_run_id" | "log_url" | "agent">>): Promise<ClaimedRun> {
+    const p = JSON.parse(r.project_json) as Project;
+    if (r.command === "plan") {
+      const res = await this.stateCall(this.stateRef(p), "POST", "transactions", { label: `${r.repo}#${r.number} (${p.name})` });
+      if (!res.ok) throw new HttpError(502, `opening a transaction on ${p.state}/${p.workspace}: ${((await res.json()) as { error: string }).error}`);
+      r.tx_id = ((await res.json()) as { id: string }).id;
+    }
+    const token = `tgr_${this.tenant()}_${randomSecret()}`;
+    const now = Date.now();
+    Object.assign(r, {
+      status: "running",
+      token_hash: await sha256Hex(token),
+      deadline: now + HEARTBEAT_TIMEOUT,
+      started_at: now,
+      ...by,
+    });
+    this.putRun(r);
+    this.armAlarm();
+    await this.publish(pull);
+    return {
+      token,
+      run: { id: r.id, tenant: this.tenant(), command: r.command, repo: r.repo, number: r.number, sha: r.sha, tx_id: r.tx_id!, state: this.stateRef(p), project: p },
+    };
+  }
+
+  // ---- agents -------------------------------------------------------------------
+
+  /** Runs waiting for an agent, as they are offered to agents. */
+  private offerOf(r: RunRow) {
+    return { run: `${this.tenant()}/${r.id}`, repo: r.repo, number: r.number, project: r.project, command: r.command };
+  }
+
+  /** The runs an agent may claim now. Agents poll this in case a WebSocket message was lost. */
+  queuedFor(agent: AgentInfo) {
+    this.seen(agent, false);
+    return this.sql
+      .exec<RunRow>("SELECT * FROM runs WHERE status = 'dispatched' AND executor = 'agent' ORDER BY created_at, id")
+      .toArray()
+      .filter((r) => agentServes(agent, r.repo))
+      .map((r) => this.offerOf(r));
+  }
+
+  /** Sends new runs to the connected agents whose keys cover them. */
+  private offer(runs: RunRow[]): void {
+    for (const ws of this.ctx.getWebSockets()) {
+      const a = ws.deserializeAttachment() as AgentInfo | null;
+      if (!a) continue;
+      const mine = runs.filter((r) => agentServes(a, r.repo));
+      if (!mine.length) continue;
+      try {
+        ws.send(JSON.stringify({ type: "runs", runs: mine.map((r) => this.offerOf(r)) }));
+      } catch {
+        // A closed socket; the agent's poll picks the run up.
+      }
+    }
+  }
+
+  /** Records when an agent was last seen, at most every few minutes unless forced. */
+  seen(agent: AgentInfo, force: boolean): void {
+    const row = this.sql.exec<{ last_seen: number; concurrency: number | null }>("SELECT last_seen, concurrency FROM agents WHERE id = ?", agent.id).toArray()[0];
+    const now = Date.now();
+    const changed = agent.concurrency !== undefined && agent.concurrency !== row?.concurrency;
+    if (row && !force && !changed && now - row.last_seen < LAST_SEEN_EVERY) return;
+    this.sql.exec(
+      `INSERT INTO agents (id, name, repos, last_seen, concurrency) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO UPDATE SET name = excluded.name, repos = excluded.repos, last_seen = excluded.last_seen,
+         concurrency = COALESCE(excluded.concurrency, agents.concurrency)`,
+      agent.id, agent.name, JSON.stringify(agent.repos), now, agent.concurrency ?? null,
+    );
+  }
+
+  /**
+   * What the agents that cover a repository are doing: "busy" when one of
+   * them has every slot taken by a run in progress, so a waiting run will
+   * get a slot; "idle" when one is around with a free slot but has not
+   * claimed the run, so it cannot run it; otherwise "none".
+   */
+  private agentsFor(repo: string): "busy" | "idle" | "none" {
+    // Slots per agent key: what its open connections said, or else what it said when it last polled.
+    const slots = new Map<string, number>();
+    for (const ws of this.ctx.getWebSockets()) {
+      const a = ws.deserializeAttachment() as AgentInfo | null;
+      if (a && agentServes(a, repo)) slots.set(a.id, (slots.get(a.id) ?? 0) + (a.concurrency ?? 1));
+    }
+    let idle = slots.size > 0;
+    const rows = this.sql.exec<{ id: string; repos: string; last_seen: number; concurrency: number | null }>("SELECT id, repos, last_seen, concurrency FROM agents").toArray();
+    for (const a of rows) {
+      if (!agentServes({ repos: JSON.parse(a.repos) as string[] }, repo)) continue;
+      const running = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM runs WHERE status = 'running' AND agent = ?", a.id).one().n;
+      if (running >= (slots.get(a.id) ?? a.concurrency ?? 1)) return "busy";
+      if (a.last_seen > Date.now() - AGENT_ALIVE) idle = true;
+    }
+    return idle ? "idle" : "none";
+  }
+
+  listAgents() {
+    const connected = new Map<string, number>();
+    for (const ws of this.ctx.getWebSockets()) {
+      const a = ws.deserializeAttachment() as AgentInfo | null;
+      if (a) connected.set(a.id, (connected.get(a.id) ?? 0) + 1);
+    }
+    return this.sql
+      .exec<{ id: string; name: string; last_seen: number }>("SELECT id, name, last_seen FROM agents ORDER BY name, id")
+      .toArray()
+      .map((a) => ({
+        id: a.id,
+        name: a.name,
+        last_seen: iso(a.last_seen),
+        connections: connected.get(a.id) ?? 0,
+        running: this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM runs WHERE status = 'running' AND agent = ?", a.id).one().n,
+      }));
   }
 
   /** Resolves a runner token to the principal its state requests run as. */
@@ -801,19 +1004,28 @@ export class Orchestrator {
     this.armAlarm();
   }
 
-  private async workflowRunCompleted(w: { id: number; display_title?: string; conclusion: string; html_url: string }): Promise<void> {
+  /**
+   * Fails the Actions runs of a workflow run that ended without success. A
+   * run is matched by its title, which anyone who can run workflows can
+   * set, so only an Actions run of the same repository and workflow file
+   * is taken.
+   */
+  private async workflowRunCompleted(repo: Repo, w: WorkflowRun): Promise<void> {
     if (w.conclusion === "success") return;
+    const workflow = `.github/workflows/${this.central().workflow}`;
+    if (w.path !== workflow && !w.path?.startsWith(workflow + "@")) return;
     const title = w.display_title ?? "";
     const m = /^tofugraph ([^/\s]+)\/([A-Za-z0-9_-]+)$/.exec(title);
     const byTitle = m && m[1] === this.tenant() ? this.getRun(m[2]!) : null;
     const byId = this.sql.exec<RunRow>("SELECT * FROM runs WHERE gh_run_id = ? AND status = 'running'", String(w.id)).toArray();
     for (const r of [...(byTitle ? [byTitle] : []), ...byId]) {
+      if (r.executor !== "actions" || r.repo !== repo.full_name) continue;
       if (r.status !== "dispatched" && r.status !== "running") continue;
       await this.fail(r, `the workflow run ended (${w.conclusion}) before the run reported back`, w.html_url);
     }
   }
 
-  /** Fails a run that will not report. A plan's transaction is aborted; an apply's is kept, since it may have changed resources. */
+  /** Fails a run that will not report. A plan's transaction is aborted; a claimed apply's is kept, since it may have changed resources. */
   private async fail(r: RunRow, why: string, logUrl?: string): Promise<void> {
     r.status = "failed";
     r.error = why;
@@ -822,7 +1034,13 @@ export class Orchestrator {
     r.deadline = null;
     if (logUrl) r.log_url ??= logUrl;
     const p = JSON.parse(r.project_json) as Project;
-    if (r.command === "apply" && r.tx_id) {
+    const abort = `tofugraph tx abort ${r.tx_id} --state ${this.tenant()}/${p.state}/${p.workspace}`;
+    if (r.command === "apply" && r.tx_id && r.started_at === null) {
+      r.error +=
+        this.pull(r.repo, r.number)?.state === "open"
+          ? `. The apply never started, so the plan in transaction ${r.tx_id} is kept: comment tofugraph apply to try again, or drop it with ${abort}`
+          : `. The apply never started, so the plan in transaction ${r.tx_id} is still open: drop it with ${abort}`;
+    } else if (r.command === "apply" && r.tx_id) {
       r.error += `. The apply may have changed resources, so transaction ${r.tx_id} on ${p.state}/${p.workspace} is kept open: check the job, then run tofugraph tx commit ${r.tx_id} or tofugraph tx abort ${r.tx_id} with --state ${this.tenant()}/${p.state}/${p.workspace}`;
     }
     this.putRun(r);
@@ -847,11 +1065,27 @@ export class Orchestrator {
 
   async alarm(): Promise<void> {
     await this.serialize(async () => {
-      const due = this.sql.exec<RunRow>("SELECT * FROM runs WHERE deadline IS NOT NULL AND deadline <= ?", Date.now()).toArray();
+      const now = Date.now();
+      const due = this.sql.exec<RunRow>("SELECT * FROM runs WHERE deadline IS NOT NULL AND deadline <= ?", now).toArray();
       for (const r of due) {
+        // A run waits for a free slot while the agents that can take it are busy with other runs.
+        const agents = r.status === "dispatched" && r.executor === "agent" ? this.agentsFor(r.repo) : "none";
+        if (agents === "busy" && r.created_at + MAX_QUEUED > now) {
+          r.deadline = Math.min(now + this.claimTimeout(), r.created_at + MAX_QUEUED);
+          this.putRun(r);
+          continue;
+        }
+        const t = this.claimTimeout();
+        const wait = t >= MIN ? `${Math.round(t / MIN)} minutes` : `${Math.round(t / 1000)} seconds`;
         const why =
           r.status === "dispatched"
-            ? "the workflow did not start within 15 minutes; check the repository's Actions tab"
+            ? r.executor === "agent"
+              ? r.created_at + MAX_QUEUED <= now
+                ? "no agent had a free slot for the run within 6 hours"
+                : agents === "idle"
+                  ? `an agent that covers ${r.repo} had a free slot but did not claim the run within ${wait}; check the agent's log`
+                  : `no agent claimed the run within ${wait}; start tofugraph agent with an agent key that covers ${r.repo}`
+              : `the workflow did not start within ${wait}; check the repository's Actions tab`
             : (r.started_at ?? 0) + MAX_RUN <= Date.now()
               ? "the run took longer than 6 hours"
               : "the runner stopped sending heartbeats";

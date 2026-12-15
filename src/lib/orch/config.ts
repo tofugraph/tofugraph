@@ -9,7 +9,7 @@ export const REQUIREMENTS = ["approved", "mergeable", "checks"] as const;
 export type Requirement = (typeof REQUIREMENTS)[number];
 export const APPLY_MODES = ["before_merge", "on_merge"] as const;
 export type ApplyMode = (typeof APPLY_MODES)[number];
-export const RUNNERS = ["actions"] as const;
+export const RUNNERS = ["actions", "agent"] as const;
 export type RunnerKind = (typeof RUNNERS)[number];
 
 const DEFAULT_WHEN_MODIFIED = ["**/*.tf", "**/*.tfvars", "**/*.tofu"];
@@ -48,7 +48,7 @@ export const DEFAULT_CENTRAL: CentralConfig = {
   require: ["approved", "mergeable"],
   apply: "before_merge",
   runner: "actions",
-  runners: ["actions"],
+  runners: ["actions", "agent"],
   apply_teams: [],
   repos: [],
   states: [],
