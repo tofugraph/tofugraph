@@ -556,7 +556,7 @@ async function claimRun(req: Request, env: Env, url: URL, tenant: string, id: st
   if (h.slice(7).trim().startsWith("tgk_")) {
     const a = await authenticateAgent(env, req);
     if (!a || a.tenant !== tenant) return unauthorized("invalid agent key");
-    const r = await env.TENANT.getByName(tenant).claimRunForAgent(id, a.agent);
+    const r = await env.TENANT.getByName(tenant).claimRunForAgent(id, a.agent, await runnerProtocol(req));
     if ("error" in r) return error(r.status, r.error);
     return json(r, 201);
   }
@@ -569,11 +569,17 @@ async function claimRun(req: Request, env: Env, url: URL, tenant: string, id: st
     if (e instanceof TokenError) return unauthorized(`invalid OIDC token: ${e.message}`);
     throw e;
   }
-  const body = (await req.json().catch(() => ({}))) as { log_url?: string };
+  const body = ((await req.json().catch(() => ({}))) ?? {}) as { log_url?: string; protocol?: unknown };
   const logUrl = typeof body.log_url === "string" && /^https:\/\//.test(body.log_url) ? body.log_url.slice(0, 500) : null;
-  const r = await env.TENANT.getByName(tenant).claimRun(id, claims, logUrl);
+  const r = await env.TENANT.getByName(tenant).claimRun(id, claims, logUrl, typeof body.protocol === "number" ? body.protocol : null);
   if ("error" in r) return error(r.status, r.error);
   return json(r, 201);
+}
+
+/** The runner protocol a claim says its runner speaks; null when it does not say. */
+async function runnerProtocol(req: Request): Promise<number | null> {
+  const body = (await req.json().catch(() => null)) as { protocol?: unknown } | null;
+  return typeof body?.protocol === "number" ? body.protocol : null;
 }
 
 // ---- self-hosted agents -------------------------------------------------------
