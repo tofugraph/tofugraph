@@ -137,6 +137,8 @@ The resource endpoints return `{resources: [...], next}`. Pass `next` back as
 - `type`, `module`, `mode`, `provider`: exact matches.
 - `address`: a glob on the instance address (one state only).
 - `state`, `workspace`: a glob on state names and an exact workspace (tenant only).
+  Globs here are at most 256 characters with at most 16 wildcards (`*` or
+  `?`); the globs of a key's `states` or `repos` at most 200 characters.
 - `where`: a [CEL](https://cel.dev) expression over each instance.
 - `limit`: page size, up to 1000 (default 100).
 - `show_sensitive=true`: unmask sensitive attributes (applier).

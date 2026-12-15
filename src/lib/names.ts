@@ -35,8 +35,4 @@ export function parseRef(s: string): StateRef | null {
   return validRef(ref) ? ref : null;
 }
 
-/** Matches a state name against a glob with * and ?. */
-export function globMatch(glob: string, s: string): boolean {
-  const re = new RegExp("^" + glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$");
-  return re.test(s);
-}
+export { globMatch } from "./glob";

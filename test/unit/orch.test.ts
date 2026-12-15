@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parseCommand } from "../../src/lib/orch/commands";
-import { ConfigError, DEFAULT_CENTRAL, globRegex, parseCentral, parseRepoConfig, projectMatches, repoStateGlobs } from "../../src/lib/orch/config";
+import { ConfigError, DEFAULT_CENTRAL, parseCentral, parseRepoConfig, projectMatches, repoStateGlobs } from "../../src/lib/orch/config";
 import { renderComment, statuses, tail, type ProjectView } from "../../src/lib/orch/render";
 
 describe("repository config", () => {
@@ -75,11 +75,12 @@ projects:
     expect(() => parseCentral({ repo_states: { "acme/*": "app" } })).toThrow(/list of strings/);
   });
 
-  it("compiles globs", () => {
-    expect(globRegex("a/**/b.tf").test("a/b.tf")).toBe(true);
-    expect(globRegex("a/**/b.tf").test("a/x/y/b.tf")).toBe(true);
-    expect(globRegex("a/*.tf").test("a/x/b.tf")).toBe(false);
-    expect(globRegex("acme/*").test("acme/infra")).toBe(true);
+  it("refuses globs that are too long or have too many wildcards", () => {
+    const many = "*a".repeat(17);
+    expect(() => parseRepoConfig(`version: 1\nprojects:\n  - dir: x\n    state: s\n    when_modified: ["${many}"]\n`, DEFAULT_CENTRAL)).toThrow(/more than 16 wildcards/);
+    expect(() => parseCentral({ states: ["a".repeat(257)] })).toThrow(/longer than 256/);
+    expect(() => parseCentral({ repo_states: { [many]: ["x"] } })).toThrow(/wildcards/);
+    expect(() => parseCentral({ repos: Array.from({ length: 101 }, (_, i) => `acme/r${i}`) })).toThrow(/at most 100 globs/);
   });
 });
 

@@ -1,5 +1,5 @@
 // Searching a whole tenant page by page returns every resource exactly once,
-// whatever the page size.
+// whatever the page size, and globs stay within their limits.
 
 import type { Miniflare } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -60,5 +60,16 @@ describe("tenant search paging", () => {
     }
     expect(cursor).toBeUndefined();
     expect(seen.sort()).toEqual([...expected].sort());
+  });
+
+  it("refuses globs over the limits", async () => {
+    const auth = { authorization: `Bearer ${ROOT_KEY}` };
+    const many = "*a".repeat(17);
+    expect((await fetch(`${url}/api/v1/tenants/acme/resources?state=${encodeURIComponent(many)}`, { headers: auth })).status).toBe(400);
+    expect((await fetch(`${url}/api/v1/tenants/acme/resources/summary?state=${encodeURIComponent(many)}`, { headers: auth })).status).toBe(400);
+    expect((await fetch(`${url}/api/v1/states/acme/s0/default/resources?address=${encodeURIComponent(many)}`, { headers: auth })).status).toBe(400);
+    const key = await fetch(`${url}/api/v1/tenants/acme/keys`, { method: "POST", headers: auth, body: JSON.stringify({ name: "k", role: "viewer", states: [many] }) });
+    expect(key.status).toBe(400);
+    expect((await fetch(`${url}/api/v1/tenants/acme/resources?state=${encodeURIComponent("s*")}`, { headers: auth })).status).toBe(200);
   });
 });

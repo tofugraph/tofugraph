@@ -91,7 +91,8 @@ projects:
   runner points it at the project's state.
 - `when_modified` globs are relative to `dir`, may use `**`, and a glob
   starting with `!` excludes. The default is `["**/*.tf", "**/*.tfvars",
-  "**/*.tofu"]`.
+  "**/*.tofu"]`. Here and in the tenant's settings, a glob is at most 256
+  characters with at most 16 wildcards, and a list has at most 100 globs.
 - `name` defaults to `dir`. `autoplan: false` plans only on request.
 - `runner` picks the executor for every project of the repository; the
   default is the tenant's `runner` setting.

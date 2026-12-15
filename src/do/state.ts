@@ -29,6 +29,7 @@ import { error, HttpError, intParam, json } from "../lib/http";
 import { refString, type StateRef } from "../lib/names";
 import { allows, isRole, type Role } from "../lib/roles";
 import { AUDIT_HEADER, auditHeader, backendMethods, backendPermission, stateRoute, validTxId, type BackendOp, type StateOp } from "../lib/access";
+import { globError } from "../lib/glob";
 import { effectivePolicy, floorError, parsePolicy, revisionsToDelete, validatePolicy, type RetentionPolicy } from "../lib/retention";
 import { compileFilter, maskSensitive, type SearchItem } from "../lib/search";
 
@@ -1201,6 +1202,8 @@ export class StateDO extends DurableObject<Env> {
     }
     const addr = q.get("address");
     if (addr) {
+      const msg = globError(addr);
+      if (msg) throw new HttpError(400, `address: ${msg}`);
       where.push("address GLOB ?");
       args.push(addr);
     }

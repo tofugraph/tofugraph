@@ -9,6 +9,7 @@ import { randomId, randomSecret, sha256Hex } from "../lib/crypto";
 import { appJwt, GitHub, GitHubError, githubUrls, importPrivateKey, type ActionsClaims } from "../lib/github";
 import { HttpError } from "../lib/http";
 import { globMatch, type StateRef } from "../lib/names";
+import { pathGlob } from "../lib/glob";
 import type { Principal } from "../lib/roles";
 import { HELP, parseCommand, type Command } from "../lib/orch/commands";
 import {
@@ -20,7 +21,6 @@ import {
   repoAllowed,
   repoStateGlobs,
   stateAllowed,
-  globRegex,
   type ApplyMode,
   type CentralConfig,
   type Project,
@@ -528,7 +528,7 @@ export class Orchestrator {
     const shared = allowed === null && this.sql.exec("SELECT 1 FROM pulls WHERE repo != ? LIMIT 1", repo).toArray().length > 0;
     for (const p of cfg.projects) {
       if (!stateAllowed(central, p.state)) throw new ConfigError(`project ${p.name}: state ${p.state} is not allowed in this tenant`);
-      if (allowed && !allowed.some((g) => globRegex(g).test(p.state))) {
+      if (allowed && !allowed.some((g) => pathGlob(g).test(p.state))) {
         throw new ConfigError(`project ${p.name}: state ${p.state} is not one of the states the tenant's repo_states setting allows for ${repo}`);
       }
       if (shared) {

@@ -2,6 +2,7 @@
 // the tenant's central config, which a repository can only make stricter.
 
 import { parse } from "yaml";
+import { globError, pathGlob } from "../glob";
 import { DEFAULT_WORKSPACE, validName } from "../names";
 
 export const CONFIG_FILE = ".tofugraph.yml";
@@ -68,6 +69,20 @@ function strList(v: unknown, what: string): string[] {
   return v as string[];
 }
 
+/** The most globs a list in a configuration may have. */
+const MAX_GLOBS = 100;
+
+/** A list of globs, each within the length and wildcard limits. */
+function globList(v: unknown, what: string): string[] {
+  const l = strList(v, what);
+  if (l.length > MAX_GLOBS) throw new ConfigError(`${what}: at most ${MAX_GLOBS} globs`);
+  for (const g of l) {
+    const msg = globError(g);
+    if (msg) throw new ConfigError(`${what}: ${msg}`);
+  }
+  return l;
+}
+
 function oneOf<T extends string>(v: unknown, allowed: readonly T[], what: string, def: T): T {
   if (v === undefined || v === null) return def;
   if (typeof v !== "string" || !(allowed as readonly string[]).includes(v)) throw new ConfigError(`${what} must be one of ${allowed.join(", ")}`);
@@ -99,7 +114,9 @@ function repoStates(v: unknown): Record<string, string[]> {
   const out: Record<string, string[]> = {};
   for (const [repo, l] of Object.entries(v as Record<string, unknown>)) {
     if (!repo) throw new ConfigError("repo_states: a repository glob is empty");
-    const states = strList(l, `repo_states.${repo}`);
+    const bad = globError(repo);
+    if (bad) throw new ConfigError(`repo_states: ${bad}`);
+    const states = globList(l, `repo_states.${repo}`);
     if (!states.length) throw new ConfigError(`repo_states.${repo} must name at least one state glob`);
     out[repo] = states;
   }
@@ -129,8 +146,8 @@ export function parseCentral(v: unknown): CentralConfig {
     runner,
     runners: [...new Set(runners)],
     apply_teams: strList(o.apply_teams, "apply_teams"),
-    repos: strList(o.repos, "repos"),
-    states: strList(o.states, "states"),
+    repos: globList(o.repos, "repos"),
+    states: globList(o.states, "states"),
     repo_states: repoStates(o.repo_states),
     workflow,
   };
@@ -176,7 +193,7 @@ export function parseRepoConfig(text: string, central: CentralConfig): RepoConfi
     if (q.autoplan !== undefined && typeof q.autoplan !== "boolean") throw new ConfigError(`${where}: autoplan must be true or false`);
     const varFiles = strList(q.var_files, `${where}.var_files`);
     for (const f of varFiles) if (f.startsWith("/") || f.split("/").includes("..")) throw new ConfigError(`${where}: var_files must be paths inside dir`);
-    const when = q.when_modified === undefined ? DEFAULT_WHEN_MODIFIED : strList(q.when_modified, `${where}.when_modified`);
+    const when = q.when_modified === undefined ? DEFAULT_WHEN_MODIFIED : globList(q.when_modified, `${where}.when_modified`);
     return { name, dir, state: q.state, workspace, when_modified: when, autoplan: q.autoplan !== false, var_files: varFiles };
   });
   return { runner, apply, require, projects };
@@ -184,29 +201,12 @@ export function parseRepoConfig(text: string, central: CentralConfig): RepoConfi
 
 // ---- matching changed files ---------------------------------------------------
 
-/** Compiles a glob with **, * and ? into a regular expression over "/"-separated paths. */
-export function globRegex(glob: string): RegExp {
-  let re = "";
-  for (let i = 0; i < glob.length; i++) {
-    const c = glob[i]!;
-    if (c === "*") {
-      if (glob[i + 1] === "*") {
-        const slash = glob[i + 2] === "/";
-        re += slash ? "(?:.*/)?" : ".*";
-        i += slash ? 2 : 1;
-      } else re += "[^/]*";
-    } else if (c === "?") re += "[^/]";
-    else re += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-  }
-  return new RegExp(`^${re}$`);
-}
-
 /** Whether a project's when_modified globs, relative to its dir, match any changed file. */
 export function projectMatches(p: Project, files: string[]): boolean {
   const res = p.when_modified.map((g) => {
     const neg = g.startsWith("!");
     const full = cleanPath((p.dir ? p.dir + "/" : "") + (neg ? g.slice(1) : g));
-    return { neg, re: full === null ? null : globRegex(full) };
+    return { neg, re: full === null ? null : pathGlob(full) };
   });
   return files.some((f) => {
     let hit = false;
@@ -218,16 +218,16 @@ export function projectMatches(p: Project, files: string[]): boolean {
 /** Whether a repository (owner/name) is allowed by the central config. */
 export function repoAllowed(central: CentralConfig, repo: string): boolean {
   if (!central.repos.length) return true;
-  return central.repos.some((g) => globRegex(g.toLowerCase()).test(repo.toLowerCase()));
+  return central.repos.some((g) => pathGlob(g.toLowerCase()).test(repo.toLowerCase()));
 }
 
 export function stateAllowed(central: CentralConfig, state: string): boolean {
   if (!central.states.length) return true;
-  return central.states.some((g) => globRegex(g).test(state));
+  return central.states.some((g) => pathGlob(g).test(state));
 }
 
 /** The state globs that the repo_states entries matching a repository (owner/name) allow, or null when none matches. */
 export function repoStateGlobs(central: CentralConfig, repo: string): string[] | null {
-  const hits = Object.entries(central.repo_states).filter(([g]) => globRegex(g.toLowerCase()).test(repo.toLowerCase()));
+  const hits = Object.entries(central.repo_states).filter(([g]) => pathGlob(g.toLowerCase()).test(repo.toLowerCase()));
   return hits.length ? hits.flatMap(([, states]) => states) : null;
 }

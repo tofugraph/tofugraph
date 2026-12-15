@@ -4,6 +4,7 @@ import type { Env } from "./env";
 import { sha256Hex, timingSafeEqual } from "./lib/crypto";
 import { error, HttpError, intParam, json } from "./lib/http";
 import { DEFAULT_WORKSPACE, globMatch, validRef, validTenant, type StateRef } from "./lib/names";
+import { globError } from "./lib/glob";
 import { allows, type Permission, type Principal } from "./lib/roles";
 import { AUDIT_HEADER, backendPermission, pathSegment, pathSegments, readAuditHeader, stateRoute, validTxId, type BackendOp } from "./lib/access";
 import type { SearchItem } from "./lib/search";
@@ -525,9 +526,17 @@ const MAX_STATES_PER_PAGE = 40;
  * "state/workspace" plus, when a state was cut short, a newline and the
  * last instance key returned from it.
  */
+/** The state glob of a query, if it is within the limits. */
+function stateGlobParam(q: URLSearchParams): string | null {
+  const g = q.get("state");
+  const msg = g === null ? null : globError(g);
+  if (msg) throw new HttpError(400, `state: ${msg}`);
+  return g;
+}
+
 async function tenantSearch(env: Env, p: Principal, tenant: string, q: URLSearchParams) {
   const limit = Math.max(1, Math.min(intParam(q.get("limit"), "limit", 100)!, 1000));
-  const stateGlob = q.get("state");
+  const stateGlob = stateGlobParam(q);
   const ws = q.get("workspace");
   let states = (await env.TENANT.getByName(tenant).listStates()).filter(
     (s) => canReach(p, tenant, s.state) && (!stateGlob || globMatch(stateGlob, s.state)) && (!ws || s.workspace === ws),
@@ -588,7 +597,7 @@ async function tenantSearch(env: Env, p: Principal, tenant: string, q: URLSearch
 }
 
 async function tenantSummary(env: Env, p: Principal, tenant: string, q: URLSearchParams) {
-  const stateGlob = q.get("state");
+  const stateGlob = stateGlobParam(q);
   const states = (await env.TENANT.getByName(tenant).listStates()).filter((s) => canReach(p, tenant, s.state) && (!stateGlob || globMatch(stateGlob, s.state)));
   const total = { instances: 0, by_type: {} as Record<string, number>, by_module: {} as Record<string, number>, by_provider: {} as Record<string, number>, by_state: {} as Record<string, number> };
   for (let i = 0; i < states.length; i += FANOUT) {
