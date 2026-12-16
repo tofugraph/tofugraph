@@ -1020,7 +1020,9 @@ export class Orchestrator {
   private async refresh(installation: number, repo: Repo, pr: PullPayload, actor: string, again = false): Promise<boolean> {
     const up = this.upsertPull(installation, repo, pr);
     const pull = up.pull;
-    const moved = up.moved || again;
+    // Settings not read at this head, as when handling its push was cut short after the head was recorded, leave
+    // this head's plans, projects and autoplan to do: the head is handled as a new one.
+    const moved = up.moved || again || this.config(pull)?.sha !== pull.head_sha;
     if (pull.fork) {
       pull.note = "Pull requests from forks are not planned.";
       this.savePull(pull);
@@ -1042,7 +1044,7 @@ export class Orchestrator {
       if (!(e instanceof Stale)) throw e;
       // The settings recorded were read at the commit recorded before: they are not this head's, and nothing
       // may run under them. The next event reads them at the head it brings.
-      if (up.moved) Object.assign(pull, { config: null, config_error: null, projects: "[]" });
+      if (moved) Object.assign(pull, { config: null, config_error: null, projects: "[]" });
       this.savePull(pull);
       return false;
     }
@@ -1275,7 +1277,7 @@ export class Orchestrator {
       // Settings read at an earlier head, as when handling a push was cut short, are not this head's, nor are the
       // projects listed with them.
       const stored = this.config(pull);
-      const current = stored !== null && (stored.sha === undefined || stored.sha === pull.head_sha);
+      const current = stored !== null && stored.sha === pull.head_sha;
       const had = current && !pull.config_error;
       let now: RepoConfig | null;
       try {
@@ -1618,13 +1620,13 @@ export class Orchestrator {
     // The last attempt was sent, and the time a workflow it started had to claim the run has passed: nothing more is
     // sent, even when this object stopped while it waited for GitHub's answer.
     if (this.dispatchExhausted(r)) {
-      return this.fail(r, `could not start .github/workflows/${workflow}: GitHub did not confirm any of ${DISPATCH_TRIES} attempts, and no workflow claimed the run`);
+      return this.fail(r, `could not start .github/workflows/${workflow}: GitHub did not confirm any of ${DISPATCH_TRIES} attempts, and no workflow claimed the run`, undefined, false, pull);
     }
     if (!central.runners.includes(r.executor as RunnerKind)) {
-      return this.fail(r, `runner ${r.executor} is not allowed in this tenant; allowed: ${central.runners.join(", ")}`);
+      return this.fail(r, `runner ${r.executor} is not allowed in this tenant; allowed: ${central.runners.join(", ")}`, undefined, false, pull);
     }
     const refusal = this.runRefusal(r.repo, [JSON.parse(r.project_json) as Project]);
-    if (refusal) return this.fail(r, refusal.replace(/\.$/, ""));
+    if (refusal) return this.fail(r, refusal.replace(/\.$/, ""), undefined, false, pull);
     try {
       // The run is bound to the App and installation it is first dispatched under, as the root object names them: it
       // is claimed only while they are the tenant's. A workflow that an earlier attempt started runs under those, so
@@ -1633,11 +1635,11 @@ export class Orchestrator {
       if (app === null) throw new Error("no GitHub App is set up; run tofugraph github setup");
       const binding = `${app}/${pull.installation_id}`;
       if (r.installation !== null && r.installation !== binding) {
-        return this.fail(r, "the GitHub App or its installation changed after the run was queued; run the command again");
+        return this.fail(r, "the GitHub App or its installation changed after the run was queued; run the command again", undefined, false, pull);
       }
       r.installation = binding;
     } catch (e) {
-      return this.fail(r, (e as Error).message);
+      return this.fail(r, (e as Error).message, undefined, false, pull);
     }
     if (r.executor === "agent") {
       r.status = "dispatched";
@@ -1675,6 +1677,9 @@ export class Orchestrator {
         e instanceof GitHubError && e.status === 404
           ? `could not start .github/workflows/${workflow} on ${branch}; add it with: tofugraph github workflow`
           : `could not start .github/workflows/${workflow} on ${branch}: ${(e as Error).message}`,
+        undefined,
+        false,
+        pull,
       );
     }
     r.status = "dispatched";
@@ -1858,6 +1863,8 @@ export class Orchestrator {
       pull.held = JSON.stringify(latest);
       this.savePull(pull);
     }
+    // Plans that waited for an apply cancelled above are due now (see putRun).
+    this.armAlarm();
   }
 
   private async stateCall(ref: StateRef, method: string, path: string, body?: unknown): Promise<Response> {
@@ -2756,7 +2763,7 @@ export class Orchestrator {
    * apply's token keeps working for its transaction for a while, since its
    * job may still be running.
    */
-  private async fail(r: RunRow, why: string, logUrl?: string, ended = false): Promise<void> {
+  private async fail(r: RunRow, why: string, logUrl?: string, ended = false, caller?: PullRow): Promise<void> {
     const applying = r.command === "apply" && r.started_at !== null && r.status === "running";
     r.status = "failed";
     r.error = why;
@@ -2770,7 +2777,9 @@ export class Orchestrator {
     else if (r.command === "apply" && r.tx_id) {
       r.error += `. The apply may have changed resources, so transaction ${r.tx_id} on ${p.state}/${p.workspace} is kept open: check the job, then run tofugraph tx commit ${r.tx_id} or tofugraph tx abort ${r.tx_id} with --state ${this.tenant()}/${p.state}/${p.workspace}`;
     }
-    const pull = this.pull(r.repo, r.number)!;
+    // The caller's copy of the pull request, when it has one, so that the comment this posts is the one the caller
+    // updates after: a copy read here would post its own.
+    const pull = caller ?? this.pull(r.repo, r.number)!;
     // Held first, with the change, so that it is listed whatever happens below.
     if (applying && r.tx_id) this.hold(pull, r, r.tx_id, `apply run ${r.id} stopped reporting: ${why}`);
     if (r.command === "plan" && r.tx_id) this.pendAbort(pull, r, r.tx_id, why);
@@ -2969,8 +2978,9 @@ export class Orchestrator {
         )
         .map((v) => v.name);
     }
-    // Settings recorded at an earlier head, as when handling a push was cut short, do not say what this head changes.
-    const stale = !!cfg && cfg.sha !== undefined && cfg.sha !== pull.head_sha;
+    // Settings recorded at an earlier head, as when handling a push was cut short, or before the head they were read at
+    // was recorded, do not say what this head changes.
+    const stale = !!cfg && cfg.sha !== pull.head_sha;
     const input: CommentInput = { sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects: views, note: pull.note, configError: pull.config_error, unread: stale, held, replan };
     let failed: unknown = null;
     if (comment) {

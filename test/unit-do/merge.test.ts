@@ -6,7 +6,7 @@ import { addPull, addRun, json, orchDb, pullRow, type OrchDb } from "./orchdb";
 
 const repo = { full_name: "acme/infra", id: 1 };
 const app = { name: "app", dir: "infra/app", state: "app", workspace: "default" };
-const stored = { apply: "on_merge", runner: "actions", require: [], base_require: [], policy: 1, projects: [app] };
+const stored = { apply: "on_merge", runner: "actions", require: [], base_require: [], policy: 1, projects: [app], sha: "s1" };
 const merged = (n: number) => ({
   number: n,
   state: "closed",
