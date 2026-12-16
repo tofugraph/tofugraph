@@ -150,9 +150,26 @@ export function migrateOrchestration(sql: SqlStorage, claimMs = CLAIM_TIMEOUT): 
   // whose handing it over was cut short: nothing would take it up. It is due now, and the alarm hands it over, or ends
   // it if it may no longer run. A plan that waits for its pull request's applies to end keeps waiting for them.
   once("orphaned-runs", () => {
+    // A plan that waits on a pull request that was merged or closed is not run: handling the close discards its plans,
+    // and one started after that would reserve what nothing discards. It has no transaction yet: one is opened when
+    // the plan is claimed.
+    sql.exec(
+      `UPDATE runs SET status = 'cancelled', error = CASE WHEN (SELECT p.state FROM pulls p WHERE p.repo = runs.repo AND p.number = runs.number) = 'merged'
+           THEN 'the pull request was merged' ELSE 'the pull request was closed' END, finished_at = ?, deadline = NULL, token_hash = NULL
+         WHERE command = 'plan' AND status = 'waiting'
+           AND EXISTS (SELECT 1 FROM pulls p WHERE p.repo = runs.repo AND p.number = runs.number AND p.state IN ('merged', 'closed'))`,
+      now,
+    );
     const orphaned = `status = 'waiting' AND deadline IS NULL AND NOT (command = 'plan' AND EXISTS (SELECT 1 FROM runs a
       WHERE a.repo = runs.repo AND a.number = runs.number AND a.command = 'apply' AND a.status IN ('waiting', 'dispatched', 'running')))`;
     if (!sql.exec(`SELECT 1 FROM runs WHERE ${orphaned}`).toArray().length) return;
+    // That server may have started the workflow of such a run before its handing over was cut short, without counting
+    // it: it counts as an attempt, so that the workflow may still claim the run, and its end alone does not end the
+    // run once it is handed over again (see workflowRunCompleted).
+    sql.exec(
+      `UPDATE runs SET dispatch_tries = 1, claim_by = MAX(COALESCE(claim_by, 0), ?) WHERE executor = 'actions' AND dispatch_tries = 0 AND ${orphaned}`,
+      now + claimMs,
+    );
     sql.exec(`UPDATE runs SET deadline = ? WHERE ${orphaned}`, now);
     added.add("runs.due");
   });
