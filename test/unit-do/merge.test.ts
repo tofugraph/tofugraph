@@ -97,6 +97,9 @@ describe("a merge that applies on merge", () => {
     // settings it was approved under, the apply cannot be claimed.
     addRun(t, { id: "p-db", number: 8, project: "db", command: "plan", status: "succeeded", tx: "DB", changes: 1 });
     addRun(t, { id: "a-db", number: 8, project: "db", command: "apply", status: "dispatched", tx: "DB" });
+    // Nor can one such a server left waiting to be handed over.
+    addRun(t, { id: "p-net", number: 8, project: "net", command: "plan", status: "succeeded", tx: "NET", changes: 1 });
+    addRun(t, { id: "a-net", number: 8, project: "net", command: "apply", status: "waiting", tx: "NET" });
     // An apply the merge started under them is kept, with its plan.
     addRun(t, { id: "p-app", number: 8, project: "app", command: "plan", status: "succeeded", tx: "APP", changes: 1 });
     addRun(t, { id: "a-app", number: 8, project: "app", command: "apply", status: "dispatched", tx: "APP" });
@@ -104,8 +107,9 @@ describe("a merge that applies on merge", () => {
     t.db.prepare("UPDATE runs SET policy = ? WHERE id = 'a-app'").run(policy);
     await t.o.closed(1, repo, merged(8));
     expect(t.o.getRun("a-db")).toMatchObject({ status: "cancelled" });
+    expect(t.o.getRun("a-net")).toMatchObject({ status: "cancelled" });
     expect(t.o.getRun("a-app")).toMatchObject({ status: "dispatched" });
-    expect(aborted).toEqual(["DB"]);
+    expect(aborted.sort()).toEqual(["DB", "NET"]);
   });
 });
 
