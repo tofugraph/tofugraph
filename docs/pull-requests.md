@@ -131,7 +131,8 @@ Comments on pull requests from forks are ignored.
 - **Apply:** the runner downloads the saved plan, applies it, and commits
   the transaction, which merges the changed instances into the latest state.
 - **Merged:** with `apply: on_merge`, the plans made at the merged commit
-  are applied. Otherwise, and when closed, the plans are discarded.
+  are applied, and the pull request's other plans are discarded. Otherwise,
+  and when closed, the plans are discarded.
 
 The pull request has one comment that Tofugraph keeps editing, with a row
 per project and each plan's output, and two commit statuses:

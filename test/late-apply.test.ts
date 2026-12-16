@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Dispatch } from "./fakegithub";
-import { Harness, until } from "./harness";
+import { Harness, type Run, TOFUGRAPH_YML, until } from "./harness";
 
 const h = new Harness();
 const S = "/api/v1/states/acme/app/default";
@@ -389,6 +389,12 @@ describe("an apply that stops sending heartbeats", () => {
         }
       }
     });
+    // The running run's token is taken as applying its transaction once it uses it: a commit before anything was
+    // written is refused, since the apply may have changed resources it has not recorded yet.
+    const early = await h.api<{ applied: string }>("POST", T(tx, "/commit"), run.token, {});
+    expect(early.status, JSON.stringify(early.body)).toBe(409);
+    expect(early.body.applied).toBe("apply");
+    expect((await h.api<{ status: string; apply_started_by: string }>("GET", T(tx), h.adminKey)).body).toMatchObject({ status: "open", apply_started_by: `run:${run.id}` });
     // The failed run's token may not discard the apply someone else started.
     const discard = await h.api("POST", T(other, "/abort"), failed.token, { discard_state: true });
     expect(discard.status).toBe(409);
@@ -409,5 +415,124 @@ describe("an apply that stops sending heartbeats", () => {
     await until("a plan of r10b", async () => (await h.runsOf(10)).some((r) => r.sha === "r10b" && r.command === "plan"));
     expect((await h.api<{ status: string }>("GET", T(tx), h.adminKey)).body.status).toBe("open");
     expect(h.gh.comment(10)).toContain(`transaction \`${tx}\``);
+  });
+
+  it("keeps an apply from before the upgrade that failed long before it, also when only the state object wakes", async () => {
+    const quiet = (await planned(12, "r12", "a14", "terraform_data.c")).tx;
+    const q = await applyJob(12);
+    const pushed = (await planned(13, "r13", "a15", "terraform_data.d")).tx;
+    const p = await applyJob(13);
+    // Both applies failed two days before the upgrade, without state written; nothing woke the tenant since. The
+    // transaction of the first expires a moment after the upgrade, and the state object's alarm fires just after that.
+    const expiresAt = Date.now() + 4000;
+    const alarmAt = BigInt(expiresAt + 100) * 1_000_000n;
+    await h.restart((persist) => {
+      const root = join(persist, "do");
+      for (const dir of readdirSync(root).filter((d) => d.endsWith("TenantDO") || d.endsWith("StateDO"))) {
+        for (const f of readdirSync(join(root, dir)).filter((x) => x.endsWith(".sqlite"))) {
+          const db = new DatabaseSync(join(root, dir, f));
+          try {
+            if (db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'runs'").get()) {
+              const longAgo = Date.now() - 2 * 86_400_000;
+              db.prepare("UPDATE runs SET status = 'failed', finished_at = ?, deadline = NULL, token_hash = NULL WHERE id IN (?, ?)").run(longAgo, q.id, p.id);
+              db.exec("ALTER TABLE runs DROP COLUMN protocol");
+            }
+            if (db.prepare("SELECT 1 FROM transactions WHERE id = ?").get(quiet)) {
+              db.prepare("UPDATE transactions SET expires_at = ? WHERE id = ?").run(expiresAt, quiet);
+              db.prepare("UPDATE transactions SET expires_at = ? WHERE id = ?").run(Date.now() + 3_600_000, pushed);
+              db.exec("ALTER TABLE transactions DROP COLUMN legacy_wait; ALTER TABLE transactions DROP COLUMN apply_started_at; ALTER TABLE transactions DROP COLUMN apply_started_by");
+              db.prepare("UPDATE _cf_METADATA SET value = ? WHERE key = 1").run(alarmAt);
+            }
+          } catch {
+            // Not a database with these tables.
+          } finally {
+            db.close();
+          }
+        }
+      }
+      // Miniflare keeps alarms, in nanoseconds, beside the objects: the tenant has none that would wake it, and the
+      // state object's wakes it when the first transaction expires.
+      for (const [dir, at] of [["tofugraph-TenantDO", null], ["tofugraph-StateDO", alarmAt]] as const) {
+        const db = new DatabaseSync(join(root, dir, "metadata.sqlite"));
+        try {
+          if (at === null) db.exec("DELETE FROM _cf_ALARM");
+          else db.prepare("UPDATE _cf_ALARM SET scheduled_time = ?").run(at);
+        } finally {
+          db.close();
+        }
+      }
+    });
+    // Only the state object wakes, for its alarm, when the first one expires.
+    const ns = await h.mf.getDurableObjectNamespace("STATE");
+    const stub = ns.get(ns.idFromName("acme/app/default"));
+    const admin = { "x-tg-ref": JSON.stringify({ tenant: "acme", state: "app", workspace: "default" }), "x-tg-actor": "test", "x-tg-principal": "test", "x-tg-role": "admin" };
+    const view = async (id: string) => (await (await stub.fetch(`http://state/api/transactions/${id}`, { headers: admin })).json()) as { status: string; applied: string | null; apply_started_by: string | null };
+    // Nothing else is asked until then. It asks the tenant before it ends the transaction, and the run is taken as
+    // having applied it.
+    await new Promise((r) => setTimeout(r, 6000));
+    await until("the expired transaction to be settled", async () => (await view(quiet)).applied === "apply" || (await view(quiet)).status !== "open", 20_000);
+    expect(await view(quiet)).toMatchObject({ status: "open", applied: "apply", apply_started_by: `run:${q.id}` });
+    await until("the comment to list it", async () => h.gh.comment(12).includes(`transaction \`${quiet}\``));
+    // A push to the other pull request does not abort its transaction either.
+    h.commit("r13b", "a16", "b1");
+    h.gh.pulls.get(13)!.sha = "r13b";
+    await h.gh.webhook(h.url, "pull_request", h.gh.pullEvent("synchronize", 13));
+    await until("a plan of r13b", async () => (await h.runsOf(13)).some((r) => r.sha === "r13b" && r.command === "plan"));
+    await until("the comment to list it", async () => h.gh.comment(13).includes(`transaction \`${pushed}\``));
+    expect((await h.api<{ status: string }>("GET", T(pushed), h.adminKey)).body.status).toBe("open");
+  });
+
+  it("releases a plan from before plans were frozen when another project of the pull request is applied on merge", async () => {
+    const yml = `${TOFUGRAPH_YML}  - name: other\n    dir: infra/app\n    state: other\napply: on_merge\n`;
+    expect((await h.api("POST", "/acme/other", h.adminKey, stateFile(1, "o1"))).status).toBe(200);
+    h.commit("r14", "a17", "b1", yml);
+    h.gh.pulls.set(14, { number: 14, sha: "r14", ref: "pr14", files: ["infra/app/main.tf"], mergeable: true, reviews: [{ user: "alice", state: "APPROVED" }] });
+    const seen = h.gh.dispatches.length;
+    await h.gh.webhook(h.url, "pull_request", h.gh.pullEvent("opened", 14));
+    await until("both plans' dispatches", async () => h.gh.dispatches.length >= seen + 2);
+    const txOf: Record<string, string> = {};
+    for (const d of h.gh.dispatches.slice(seen, seen + 2)) {
+      const plan = await claim(d);
+      const project = ((await h.runsOf(14)) as (Run & { project: string })[]).find((r) => r.id === plan.id)!.project;
+      const tx = plan.run.tx_id;
+      txOf[project] = tx;
+      const base = `/api/v1/states/acme/${project === "app" ? "app" : "other"}/default/transactions/${tx}`;
+      const reserved = await h.api<{ intent: string[] }>("PUT", `${base}/intent`, plan.token, { addresses: ["terraform_data.e"] });
+      expect(reserved.status).toBe(200);
+      const saved = await fetch(h.url + `${base}/plan`, { method: "PUT", headers: { authorization: `Bearer ${plan.token}` }, body: `PLAN 14 ${project}` });
+      const planSha = ((await saved.json()) as { plan_sha256: string }).plan_sha256;
+      const reported = await h.api<{ status: string }>("POST", `/api/v1/tenants/acme/runs/${plan.id}/report`, plan.token, {
+        ok: true,
+        summary: { add: 0, change: 1, destroy: 0, instances: 1 },
+        plan_sha256: planSha,
+        intent_sha256: sha256(JSON.stringify(reserved.body.intent)),
+      });
+      expect(reported.body.status).toBe("succeeded");
+    }
+    // The plan of other is from before plans were frozen for their apply: the server never learned its plan file.
+    await h.restart((persist) => {
+      const root = join(persist, "do");
+      for (const dir of readdirSync(root).filter((d) => d.endsWith("TenantDO"))) {
+        for (const f of readdirSync(join(root, dir)).filter((x) => x.endsWith(".sqlite") && x !== "metadata.sqlite")) {
+          const db = new DatabaseSync(join(root, dir, f));
+          try {
+            if (db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'runs'").get()) db.prepare("UPDATE runs SET plan_sha256 = NULL WHERE tx_id = ?").run(txOf.other!);
+          } finally {
+            db.close();
+          }
+        }
+      }
+    });
+    const pull = h.gh.pulls.get(14)!;
+    pull.merged = true;
+    pull.state = "closed";
+    await h.gh.webhook(h.url, "pull_request", h.gh.pullEvent("closed", 14));
+    // app is applied; other is not, and what its plan reserved is released now rather than when it expires.
+    await until("the apply of app", async () => ((await h.runsOf(14)) as (Run & { project: string })[]).some((r) => r.command === "apply" && r.project === "app"));
+    const other = `/api/v1/states/acme/other/default/transactions/${txOf.other}`;
+    await until("other's plan to be released", async () => (await h.api<{ status: string }>("GET", other, h.adminKey)).body.status !== "open", 10_000);
+    expect((await h.api<{ status: string }>("GET", other, h.adminKey)).body.status).toBe("aborted");
+    expect((await h.api<{ status: string }>("GET", T(txOf.app!), h.adminKey)).body.status).toBe("open");
+    await until("the note", async () => h.gh.comment(14).includes("planned before plans were frozen for their apply: other"));
   });
 });

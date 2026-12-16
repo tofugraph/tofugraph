@@ -82,16 +82,13 @@ describe("an upgrade", () => {
     const refused = await call("POST", `${S}/transactions/${held}/abort`, applier, {});
     expect(refused.status).toBe(409);
     expect(refused.json.applied).toBe("state");
-    // One without state may be in an apply that has not written its first state yet: it does not expire before the
-    // token of a run from before the upgrade stops working, a day later.
-    const p = (await call("GET", `${S}/transactions/${plain}`, applier)).json;
-    expect(p.apply_started_at).toBeNull();
-    expect(Date.parse(p.expires_at)).toBeGreaterThan(Date.now() + 23 * 3_600_000);
-    await new Promise((r) => setTimeout(r, 3000));
-    expect((await call("GET", `${S}/transactions/${plain}`, applier)).json.status).toBe("open");
+    // One without state may be in an apply that has not written its first state yet: when it expires, the tenant is
+    // asked whether an apply run from before the upgrade may be applying it. None is, so it ends as usual.
+    expect((await call("GET", `${S}/transactions/${plain}`, applier)).json.apply_started_at).toBeNull();
+    const deadline = Date.now() + 20_000;
+    while ((await call("GET", `${S}/transactions/${plain}`, applier)).json.status === "open" && Date.now() < deadline) await new Promise((r) => setTimeout(r, 250));
+    expect((await call("GET", `${S}/transactions/${plain}`, applier)).json.status).toBe("aborted");
     expect((await call("GET", `${S}/transactions/${held}`, applier)).json.status).toBe("open");
-    // Anyone who may abort it still can.
-    expect((await call("POST", `${S}/transactions/${plain}/abort`, applier, {})).status).toBe(200);
     // The run that wrote it, from before runners asked first, is taken as the one applying it: its token may write
     // the state its apply ends with.
     const fenced = await call("POST", `${S}/transactions/${run}/fence`, ROOT_KEY, { principal: "run:old", legacy: true });

@@ -92,9 +92,11 @@ reservations, and `tofugraph tx list` shows why in its `attention` column.
 A server upgraded from a version that did not record when an apply started
 treats every open transaction that holds state this way; the pull request
 apply run of such a transaction is taken as the one that applied it. An
-open transaction without state does not expire within a day of such an
-upgrade, so that an apply that has not written its first state yet is not
-ended under it.
+open transaction without state may be in an apply that has not written its
+first state yet: when it expires, the server first asks whether an apply run
+from before the upgrade, running or failed, used it. If one did, the
+transaction is kept for a person in the same way; if the server cannot tell,
+it asks again ten minutes later.
 Commit it with `tofugraph tx commit ID`. If the apply changed nothing, an
 applier can discard it with `tofugraph tx abort ID --discard-state`; the
 state it held stays readable with `tofugraph tx state ID` for 30 days.
