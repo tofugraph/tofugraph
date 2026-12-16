@@ -1322,6 +1322,10 @@ export class Orchestrator {
       const stored = this.config(pull);
       const current = stored !== null && stored.sha === pull.head_sha;
       const had = current && !pull.config_error;
+      // Plans made under settings not read at this head are discarded first, as the event of its push does (see
+      // refresh): the projects listed below are this head's, and a plan of one no longer listed would keep its
+      // reservations unseen. Applies that run, and their plans, are kept.
+      if (!current) await this.discardPlans(pull, null, "the settings were read again at the pull request's head");
       let now: RepoConfig | null;
       try {
         now = await this.loadConfig(gh, pull);
