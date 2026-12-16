@@ -673,6 +673,11 @@ export class Orchestrator {
   /** The webhook delivery being handled, which the runs it queues record. */
   private delivery: string | null = null;
   /**
+   * Set when the delivery being handled left its pull request's head to plan, because the settings could not be read
+   * there: the delivery is not remembered as handled, so that GitHub sending it again plans the head (see drainEvents).
+   */
+  private headLeft = false;
+  /**
    * Set while a comment brings a pull request to its new head: the plans that head gets are not what the comment
    * asked for, so they are not recorded as the delivery's (see handle).
    */
@@ -815,13 +820,16 @@ export class Orchestrator {
         this.sql.exec("UPDATE events SET attempts = ?, next_at = ? WHERE delivery = ?", attempts, Date.now() + this.retryDelay(attempts), ev.delivery);
         try {
           this.delivery = ev.delivery;
+          this.headLeft = false;
           try {
             await this.handle({ name: ev.name, payload: JSON.parse(ev.payload) as Record<string, unknown> }, ev.attempts > 0, attempts >= EVENT_ATTEMPTS);
           } finally {
             this.delivery = null;
           }
           this.sql.exec("DELETE FROM events WHERE delivery = ?", ev.delivery);
-          this.sql.exec("INSERT INTO deliveries (id, at) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET at = excluded.at", ev.delivery, Date.now());
+          if (!this.headLeft) {
+            this.sql.exec("INSERT INTO deliveries (id, at) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET at = excluded.at", ev.delivery, Date.now());
+          }
         } catch (err) {
           const msg = (err instanceof Error ? err.message : String(err)).slice(0, 500);
           if (attempts >= EVENT_ATTEMPTS || permanentFailure(err)) {
@@ -891,6 +899,10 @@ export class Orchestrator {
         // An earlier attempt that moved the pull request to this head may have been cut short before it planned it,
         // so it is planned afresh; a late event for the head as it is changes nothing that was started for it.
         await this.refresh(installation, repo, live, "autoplan", (!!known && known.state !== "open") || this.deliveryMoved());
+        // Settings that could not be read leave the head to plan once they can be: the next event or command for it
+        // plans it, and so does this delivery sent again, as when the push or reopen is the head's last event.
+        const after = this.pull(repo.full_name, live.number);
+        this.headLeft = !!after?.config_error && this.config(after)?.sha !== after.head_sha;
       } else if (action === "closed") await this.closed(installation, repo, pr, retry, last);
     } else if (e.name === "issue_comment" && p.action === "created") {
       const issue = p.issue as { number: number; pull_request?: unknown };

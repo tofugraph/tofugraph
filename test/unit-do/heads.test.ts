@@ -42,21 +42,33 @@ function handledInPart(n: number, recorded: object): { t: OrchDb; aborted: strin
 }
 
 describe("a pull request reopened at the same commit while the default branch's settings cannot be read", () => {
+  const reopen = (n: number) => ({ name: "pull_request", payload: { action: "reopened", installation: { id: 1 }, repository: repo, pull_request: open(n, "s2") } });
+  /** Reads the settings as reading them does while the default branch's file is invalid: settings read at this head are kept. */
+  const broken = async (_: unknown, pull: { head_sha: string; config: string | null; config_error: string | null }) => {
+    if ((JSON.parse(pull.config ?? "null") as { sha?: string } | null)?.sha !== pull.head_sha) pull.config = null;
+    pull.config_error = "the default branch's file is invalid";
+    return null;
+  };
+  const delivered = (t: OrchDb) => (t.db.prepare("SELECT id FROM deliveries ORDER BY id").all() as { id: string }[]).map((r) => r.id);
+  /** Delivers event e as delivery id, as GitHub sends it, and waits until it is handled. */
+  async function deliver(t: OrchDb, id: string, e: object): Promise<void> {
+    const handling: Promise<unknown>[] = [];
+    t.o.ctx.waitUntil = (p: Promise<unknown>) => void handling.push(p);
+    await t.o.event(id, e);
+    await Promise.all(handling);
+  }
+
   /** Pull request n, closed at s2 with its autoplan's plan cancelled, and reopened while the default branch's file is invalid. */
   async function reopenedBroken(n: number): Promise<{ t: OrchDb; planned: string[][] }> {
     const { t, planned } = handledInPart(n, settings("s2"));
     t.db.prepare(`UPDATE pulls SET state = 'closed', projects = '["db"]' WHERE number = ?`).run(n);
     t.db.prepare("UPDATE runs SET status = 'cancelled' WHERE number = ?").run(n);
     const read = t.o.loadConfig;
-    t.o.loadConfig = async (_: unknown, pull: { head_sha: string; config: string | null; config_error: string | null }) => {
-      // As reading them does while the file is invalid: settings read at this head are kept.
-      if ((JSON.parse(pull.config ?? "null") as { sha?: string } | null)?.sha !== pull.head_sha) pull.config = null;
-      pull.config_error = "the default branch's file is invalid";
-      return null;
-    };
-    await t.o.handle({ name: "pull_request", payload: { action: "reopened", installation: { id: 1 }, repository: repo, pull_request: open(n, "s2") } });
+    t.o.loadConfig = broken;
+    await deliver(t, `reopen-${n}`, reopen(n));
     expect(pullRow(t, n).state).toBe("open");
     expect(planned).toEqual([]);
+    expect(delivered(t)).toEqual([]);
     // The file is fixed.
     t.o.loadConfig = read;
     return { t, planned };
@@ -72,9 +84,28 @@ describe("a pull request reopened at the same commit while the default branch's 
 
   it("has its plans started by its reopen event sent again once they can be read", async () => {
     const { t, planned } = await reopenedBroken(23);
-    await t.o.handle({ name: "pull_request", payload: { action: "reopened", installation: { id: 1 }, repository: repo, pull_request: open(23, "s2") } });
+    // GitHub sends the same delivery again.
+    await deliver(t, "reopen-23", reopen(23));
     expect(planned).toEqual([["db"]]);
     expect(JSON.parse(pullRow(t, 23).config!).sha).toBe("s2");
+    // Handled now, it is remembered.
+    expect(delivered(t)).toEqual(["reopen-23"]);
+  });
+
+  it("is remembered as handled when its head's settings were read before, though they cannot be read now", async () => {
+    const { t, planned } = handledInPart(24, settings("s2"));
+    t.o.loadConfig = broken;
+    await deliver(t, "sync-24", { name: "pull_request", payload: { action: "synchronize", installation: { id: 1 }, repository: repo, pull_request: open(24, "s2") } });
+    expect(planned).toEqual([]);
+    expect(delivered(t)).toEqual(["sync-24"]);
+  });
+
+  it("is remembered as handled when the repository has no settings file", async () => {
+    const { t, planned } = handledInPart(25, settings("s1"));
+    t.o.loadConfig = async (_: unknown, pull: { config: string | null; config_error: string | null }) => Object.assign(pull, { config: null, config_error: null }) && null;
+    await deliver(t, "sync-25", { name: "pull_request", payload: { action: "synchronize", installation: { id: 1 }, repository: repo, pull_request: open(25, "s2") } });
+    expect(planned).toEqual([]);
+    expect(delivered(t)).toEqual(["sync-25"]);
   });
 });
 
