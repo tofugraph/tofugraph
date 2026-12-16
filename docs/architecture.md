@@ -76,8 +76,9 @@ seen). Self-hosted agents hold hibernatable WebSockets to the TenantDO,
 which pushes queued runs to them; an idle connection costs no Durable
 Object duration.
 
-A webhook delivery is stored before the server answers GitHub, then
-handled. Only the fields Tofugraph reads are stored, so every delivery fits
+A webhook delivery is stored, with the alarm that picks it up, before the
+server answers GitHub, then handled, at most 50 at a time; the alarm goes on
+with the rest. Only the fields Tofugraph reads are stored, so every delivery fits
 whatever GitHub sent. GitHub events for one tenant are handled one at a
 time. A delivery that fails, for example because GitHub's API is down, or
 whose handling was cut short, is tried again after 1, 2, 4 and up to 30
@@ -89,9 +90,19 @@ or that GitHub refused with 400, 404, 410 or 422, is dropped and logged;
 GitHub's Redeliver button sends it again.
 
 Starting a run's workflow is retried the same way, as the same run, up to 6
-times; a dispatch that was cut short is picked up by the alarm. Before an
-apply is dispatched again, it is checked again as a comment or a merge would
-be now: the tenant's settings, the apply teams and the requirements.
+times. The runs that one comment or merge starts are all recorded before the
+first is dispatched, and each attempt is recorded before its request is
+sent, so a dispatch that was cut short is picked up by the alarm. A request
+whose answer was lost may have started the workflow anyway: that workflow
+can still claim the run, and of two workflows started for one run the first
+to claim it runs it. A workflow that ends
+without claiming its run ends the run only when it was the only one started
+for it; otherwise the claim deadline does. Before an apply is dispatched
+again, it is checked again as a comment or a merge would be now, under the
+settings it was approved under: the person's write access, the apply teams,
+the requirements (for a merge, also those of the configuration at the merge
+commit), and that the pull request is still open, or merged when it applies
+on merge.
 
 The object's alarm fires at the earliest run deadline or retry, fails runs
 that stopped reporting, dispatches runs again and retries deliveries.

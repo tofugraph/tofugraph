@@ -283,22 +283,39 @@ async function stateApi(env: Env, ref: StateRef, p: Principal, method: string, p
 // ---- REST API ---------------------------------------------------------------
 
 async function readJson<T>(req: Request): Promise<T> {
+  let v: unknown;
   try {
-    return (await req.json()) as T;
+    v = await req.json();
   } catch {
     throw new HttpError(400, "invalid JSON body");
   }
+  return finiteJson(v) as T;
 }
 
 /** A JSON body, where an empty body counts as {}. */
 async function readJsonOrEmpty(req: Request): Promise<unknown> {
   const text = await req.text();
   if (text.trim() === "") return {};
+  let v: unknown;
   try {
-    return JSON.parse(text) as unknown;
+    v = JSON.parse(text) as unknown;
   } catch {
     throw new HttpError(400, "invalid JSON body");
   }
+  return finiteJson(v);
+}
+
+/**
+ * Refuses a number too large for a double, such as 1e400, which JSON.parse reads as Infinity: written out again to
+ * pass it on, it would become null and mean something else.
+ */
+function finiteJson(v: unknown): unknown {
+  const walk = (x: unknown): void => {
+    if (typeof x === "number" && !Number.isFinite(x)) throw new HttpError(400, "invalid JSON body: a number is out of range");
+    if (x && typeof x === "object") for (const y of Object.values(x)) walk(y);
+  };
+  walk(v);
+  return v;
 }
 
 async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Response> {

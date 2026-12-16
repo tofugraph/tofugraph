@@ -32,8 +32,8 @@ const stateFile = (serial: number, a: string) => ({
 });
 
 /** Runs fn on the stopped server's SQLite file of the state object that has transaction id. */
-function onStateFile(id: string, fn: (db: DatabaseSync) => void): void {
-  const root = join(persist, "do");
+function onStateFile(id: string, fn: (db: DatabaseSync) => void, dirOf = persist): void {
+  const root = join(dirOf, "do");
   const dir = readdirSync(root).find((d) => d.endsWith("StateDO"))!;
   for (const f of readdirSync(join(root, dir)).filter((x) => x.endsWith(".sqlite"))) {
     const db = new DatabaseSync(join(root, dir, f));
@@ -87,5 +87,43 @@ describe("an upgrade", () => {
     const c = await call("POST", `${S}/transactions/${held}/commit`, applier, {});
     expect(c.status, c.text).toBe(200);
     expect(c.json.attention).toBeNull();
+  });
+
+  it("ends transactions that began before a state delete that an older server made", async () => {
+    await mf?.dispose();
+    const dir = mkdtempSync(join(tmpdir(), "tofugraph-upgrade-"));
+    ({ mf, url } = await startServer({}, 0, dir));
+    expect((await call("POST", "/api/v1/tenants", ROOT_KEY, { name: "acme" })).status).toBe(201);
+    const applier = (await call("POST", "/api/v1/tenants/acme/keys", ROOT_KEY, { name: "applier", role: "applier" })).json.secret as string;
+    const two = stateFile(1, "a1");
+    two.resources.push({ ...two.resources[0]!, name: "b" });
+    expect((await call("POST", "/acme/d", applier, two)).status).toBe(200);
+    // b is removed on its own, which leaves a tombstone of that write.
+    expect((await call("POST", "/acme/d", applier, stateFile(2, "a2"))).status).toBe(200);
+    const S = "/api/v1/states/acme/d/default";
+    const old = (await call("POST", `${S}/transactions`, applier, {})).json.id as string;
+    expect((await call("PUT", `${S}/transactions/${old}/intent`, applier, { addresses: ["terraform_data.a"] })).status).toBe(200);
+    await mf!.dispose();
+    mf = null;
+
+    // The state is deleted as an older server deleted it: tombstones for what was left, a delete in the
+    // history, the reservations kept, and no generations.
+    onStateFile(old, (db) => {
+      db.exec("UPDATE instances SET deleted = 1, last_rev = 3, last_tx = 'delete' WHERE deleted = 0");
+      db.exec("DELETE FROM edges; DELETE FROM outputs");
+      db.exec("INSERT INTO transactions (id, kind, status, base_revision, revision, changes, actor, created_at, committed_at, log) VALUES ('olddelete', 'delete', 'committed', 2, NULL, '[]', 'x', 0, 0, '[]')");
+      db.exec(`UPDATE meta SET data = json_remove(json_set(data, '$.deleted', json('true'), '$.resources', 0, '$.instances', 0), '$.generation')`);
+      db.exec("ALTER TABLE transactions DROP COLUMN generation");
+    }, dir);
+
+    ({ mf, url } = await startServer({}, 0, dir));
+    // A transaction on the deleted state is not held up by what came before the delete.
+    const fresh = (await call("POST", `${S}/transactions`, applier, {})).json.id as string;
+    const intent = await call("PUT", `${S}/transactions/${fresh}/intent`, applier, { addresses: ["terraform_data.a", "terraform_data.b"] });
+    expect(intent.status, intent.text).toBe(200);
+    // The one that began before the delete can no longer commit.
+    const commit = await call("POST", `${S}/transactions/${old}/commit`, applier, {});
+    expect(commit.status, commit.text).toBe(409);
+    expect(commit.json.deleted).toBe(true);
   });
 });
