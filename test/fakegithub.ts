@@ -69,7 +69,7 @@ export class FakeGitHub {
   appSlug = "tofugraph-test";
   /** Organization roles by "org/login": "admin" or "member". */
   orgRoles = new Map<string, string>([["acme/acme-owner", "admin"]]);
-  /** .tofugraph.yml by commit. */
+  /** .tofugraph.yml by commit or branch; without a ref, the default branch's. */
   configs = new Map<string, string>();
   /** The checkout of each commit, served as its tarball. */
   trees = new Map<string, string>();
@@ -242,7 +242,9 @@ export class FakeGitHub {
     if (rest === "" && m === "GET") return this.send(res, 200, repo);
     if (rest === "/contents/.tofugraph.yml") {
       const ref = u.searchParams.get("ref");
-      const text = this.configs.get(ref ?? (repo === this.repo ? "main" : `${repo.full_name}:main`));
+      // Another repository's branches are keyed "<owner/name>:<branch>"; commits by their SHA alone.
+      const at = ref ?? repo.default_branch;
+      const text = repo === this.repo ? this.configs.get(at) : (this.configs.get(`${repo.full_name}:${at}`) ?? (ref ? this.configs.get(ref) : undefined));
       if (text === undefined) return this.send(res, 404, { message: "Not Found" });
       res.writeHead(200, { "content-type": "application/vnd.github.raw" });
       return res.end(text);

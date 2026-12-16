@@ -129,8 +129,13 @@ const ACTIVE: RunStatus[] = ["waiting", "dispatched", "running"];
  */
 const POLICY = 1;
 
-/** A pull request's configuration as stored: the head's projects under the default branch's policy. */
-type StoredConfig = RepoConfig & { policy?: number };
+/**
+ * A pull request's configuration as stored: the head's projects under the
+ * default branch's policy. require holds the requirements of both;
+ * base_require those of the default branch alone, so that one it drops
+ * changes the policy digest although the head still names it.
+ */
+type StoredConfig = RepoConfig & { policy?: number; base_require?: RepoConfig["require"] };
 
 /** The pull request was closed or merged after the event that is being handled. */
 class Stale extends Error {}
@@ -374,14 +379,50 @@ export class Orchestrator {
     return this.app;
   }
 
+  /**
+   * The App as the root object holds it now. The copy kept here, and the
+   * tokens it minted, are dropped when the App was replaced or its key
+   * changed.
+   */
+  private async currentApp(): Promise<GitHubApp> {
+    const app = await this.env.ROOT.getByName("root").gitHubApp();
+    if (!app) throw new Error("no GitHub App is set up; run tofugraph github setup");
+    if (this.app && (this.app.app.app_id !== app.app_id || this.app.app.private_key !== app.private_key)) {
+      this.app = null;
+      this.tokens.clear();
+    }
+    return app;
+  }
+
+  /**
+   * Mints a token for an installation of the App. The App kept here for a
+   * minute may have been replaced, and an old App cannot mint tokens for
+   * the installations of the new one: when GitHub refuses, the App is read
+   * again from the root object and the token asked for once more.
+   */
+  private async installationToken(installation: number, body?: unknown): Promise<{ token: string; expires_at: string }> {
+    const mint = async () => {
+      const { app, key } = await this.gitHubApp();
+      const jwt = await appJwt(app.app_id, key);
+      return new GitHub(githubUrls(this.env).api, `Bearer ${jwt}`).json<{ token: string; expires_at: string }>("POST", `/app/installations/${installation}/access_tokens`, body);
+    };
+    const cached = !!this.app && this.app.exp > Date.now();
+    try {
+      return await mint();
+    } catch (e) {
+      if (!cached || !(e instanceof GitHubError) || ![401, 403, 404].includes(e.status)) throw e;
+      await this.currentApp();
+      this.app = null;
+      return mint();
+    }
+  }
+
   /** A client authenticated as the App's installation. */
   private async gh(installation: number): Promise<GitHub> {
     const urls = githubUrls(this.env);
     const hit = this.tokens.get(installation);
     if (hit && hit.exp > Date.now() + 5 * MIN) return new GitHub(urls.api, `token ${hit.token}`);
-    const { app, key } = await this.gitHubApp();
-    const jwt = await appJwt(app.app_id, key);
-    const r = await new GitHub(urls.api, `Bearer ${jwt}`).json<{ token: string; expires_at: string }>("POST", `/app/installations/${installation}/access_tokens`);
+    const r = await this.installationToken(installation);
     this.tokens.set(installation, { token: r.token, exp: Date.parse(r.expires_at) });
     return new GitHub(urls.api, `token ${r.token}`);
   }
@@ -495,13 +536,16 @@ export class Orchestrator {
    * change how its own runs execute or when and under what conditions they
    * apply. Without a file there, the tenant's defaults. An invalid file
    * there is an error: nothing runs until the default branch is fixed, so
-   * that a broken file cannot drop the repository's requirements.
+   * that a broken file cannot drop the repository's requirements. branch,
+   * when given, is the default branch as it was read; the caller checks
+   * that it still is once this returns.
    */
-  private async defaultBranchPolicy(gh: GitHub, pull: PullRow): Promise<{ runner: RunnerKind; apply: ApplyMode; require: RepoConfig["require"] }> {
+  private async defaultBranchPolicy(gh: GitHub, pull: PullRow, branch: string | null = null): Promise<{ runner: RunnerKind; apply: ApplyMode; require: RepoConfig["require"] }> {
     const central = this.central();
     try {
       // Without a ref, GitHub reads the repository's default branch.
-      const res = await gh.request("GET", `/repos/${pull.repo}/contents/${CONFIG_FILE}`, undefined, "application/vnd.github.raw+json");
+      const ref = branch === null ? "" : `?ref=${encodeURIComponent(branch)}`;
+      const res = await gh.request("GET", `/repos/${pull.repo}/contents/${CONFIG_FILE}${ref}`, undefined, "application/vnd.github.raw+json");
       const text = await res.text();
       let c: RepoConfig;
       try {
@@ -619,7 +663,8 @@ export class Orchestrator {
   /**
    * The digest of everything that decides whether and how a pull request's
    * plans apply: the runner, apply mode and requirements of its stored
-   * configuration, and the tenant's requirements, apply teams, apply modes
+   * configuration, the default branch's own requirements among them, and
+   * the tenant's requirements, apply teams, apply modes
    * and runners. A plan applies only while the digest is the one it was
    * planned under, and an apply run starts only while it is the one the
    * apply was approved under, so a change to any of them needs a new plan
@@ -635,6 +680,7 @@ export class Orchestrator {
         runner: cfg.runner,
         apply: cfg.apply,
         require: sorted([...cfg.require, ...c.require]),
+        base_require: sorted(cfg.base_require ?? []),
         apply_teams: sorted(c.apply_teams),
         apply_modes: sorted(c.apply_modes),
         runners: sorted(c.runners),
@@ -683,6 +729,7 @@ export class Orchestrator {
       cfg.runner = policy.runner;
       cfg.apply = policy.apply;
       cfg.require = [...new Set([...policy.require, ...cfg.require])];
+      cfg.base_require = policy.require;
       cfg.policy = POLICY;
       pull.config = JSON.stringify(cfg);
       pull.config_error = null;
@@ -754,7 +801,9 @@ export class Orchestrator {
       return false;
     }
     if (!cfg) {
-      pull.projects = "[]";
+      // On the same head, the projects planned by name stay recorded, though none is shown while the settings
+      // cannot be read: once they can again, those projects can still be applied, and are applied on merge.
+      if (moved) pull.projects = "[]";
       this.savePull(pull);
       if (pull.config_error || this.heldOf(pull).length) await this.publish(pull);
       return true;
@@ -822,7 +871,13 @@ export class Orchestrator {
               // The apply runs are claimed under the default branch's settings as they are now, as an apply that a
               // comment approved is (see start): a plan made before the default branch changed how it applies is
               // not applied, and is discarded below, so that its reservations do not stay.
-              effective = await this.policyDigest({ ...cfg, runner: after.live.runner, apply: after.live.apply, require: [...new Set([...after.live.require, ...cfg.require])] });
+              effective = await this.policyDigest({
+                ...cfg,
+                runner: after.live.runner,
+                apply: after.live.apply,
+                require: [...new Set([...after.live.require, ...cfg.require])],
+                base_require: after.live.require,
+              });
               const changed = ready.filter((v) => this.planPolicy(pull, v.plan!.tx_id) !== effective).map((v) => v.name);
               if (changed.length) {
                 notes.push(`These projects were not applied on merge, because the default branch changed how this pull request applies after they were planned: ${changed.join(", ")}. Apply them from a new pull request.`);
@@ -907,9 +962,10 @@ export class Orchestrator {
     };
     const perm = await this.permission(gh, pull.repo, user);
     if (perm !== "admin" && perm !== "write") return refuse("it needs write access to the repository.");
-    if (!fresh && !reopened && (cmd.name === "plan" || cmd.name === "apply")) {
+    if (cmd.name === "plan" || cmd.name === "apply") {
       // The default branch's settings, and through them how this pull request applies, may have changed since
-      // they were read: a plan or apply goes by them as they are now.
+      // they were read, even while the commenter's access was: a plan or apply goes by them as they are now.
+      // Reading them also checks that the head is still the one this comment is for.
       const had = pull.config !== null;
       let now: RepoConfig | null;
       try {
@@ -920,9 +976,10 @@ export class Orchestrator {
         return;
       }
       if (now && !had) {
-        // Settings that were invalid until now listed no changed projects.
+        // Settings that were invalid until now listed no changed projects. Those planned by name stay listed.
         const files = await this.changedFiles(gh, pull);
-        pull.projects = JSON.stringify(now.projects.filter((p) => projectMatches(p, files)).map((p) => p.name));
+        const shown = new Set(JSON.parse(pull.projects) as string[]);
+        pull.projects = JSON.stringify(now.projects.filter((p) => shown.has(p.name) || projectMatches(p, files)).map((p) => p.name));
       }
       this.savePull(pull);
     }
@@ -1218,7 +1275,8 @@ export class Orchestrator {
     }
     try {
       // The run is bound to the App and installation it is dispatched under: it is claimed only while they are the tenant's.
-      r.installation = `${(await this.gitHubApp()).app.app_id}/${pull.installation_id}`;
+      // The App is read from the root object, as the claim reads it: the copy kept here may be of an App replaced since.
+      r.installation = `${(await this.currentApp()).app_id}/${pull.installation_id}`;
     } catch (e) {
       Object.assign(r, { status: "failed", finished_at: Date.now(), error: (e as Error).message });
       this.putRun(r);
@@ -1612,6 +1670,8 @@ export class Orchestrator {
       const r = this.claimable(id, "actions");
       const pull = this.pull(r.repo, r.number)!;
       if (String(claims.repository_id) !== String(pull.repo_id)) throw new HttpError(403, `this run belongs to ${r.repo}, not ${claims.repository}`);
+      // The workflow is checked under the settings as they are now: a change while GitHub is asked is caught by start.
+      const generation = this.settingsGeneration;
       const workflow = this.central().workflow;
       // Only the tenant's workflow, as it is on the default branch, may claim: not a copy started on another branch.
       const branch = await this.defaultBranch(pull);
@@ -1625,7 +1685,7 @@ export class Orchestrator {
         await this.fail(r, why);
         throw new HttpError(426, why);
       }
-      return this.start(r, pull, { gh_run_id: String(claims.run_id), log_url: logUrl, protocol: Number(protocol) });
+      return this.start(r, pull, { gh_run_id: String(claims.run_id), log_url: logUrl, protocol: Number(protocol) }, generation, branch);
     });
   }
 
@@ -1638,6 +1698,8 @@ export class Orchestrator {
     return this.serialize(async () => {
       const r = this.claimable(id, "agent");
       if (!agentServes(agent, r.repo)) throw new HttpError(403, `agent key ${agent.name} does not cover ${r.repo}`);
+      // Checked under the settings as they are now: a change while GitHub is asked is caught by start.
+      const generation = this.settingsGeneration;
       if (!this.central().runners.includes("agent")) {
         await this.fail(r, "agents are not allowed in this tenant");
         throw new HttpError(403, "agents are not allowed in this tenant");
@@ -1645,15 +1707,10 @@ export class Orchestrator {
       if (!compatible(protocol)) throw new HttpError(426, "this tofugraph agent is older than the server; upgrade it");
       const pull = this.pull(r.repo, r.number)!;
       // A token that can only read this one repository, for downloading the run's commit.
-      const { app, key } = await this.gitHubApp();
       const urls = githubUrls(this.env);
-      const t = await new GitHub(urls.api, `Bearer ${await appJwt(app.app_id, key)}`).json<{ token: string }>(
-        "POST",
-        `/app/installations/${pull.installation_id}/access_tokens`,
-        { repository_ids: [pull.repo_id], permissions: { contents: "read" } },
-      );
+      const t = await this.installationToken(pull.installation_id, { repository_ids: [pull.repo_id], permissions: { contents: "read" } });
       this.seen(agent, true);
-      const claimed = await this.start(r, pull, { agent: agent.id, protocol: Number(protocol) });
+      const claimed = await this.start(r, pull, { agent: agent.id, protocol: Number(protocol) }, generation, null);
       claimed.checkout = { tarball_url: `${urls.api}/repos/${r.repo}/tarball/${r.sha}`, token: t.token };
       return claimed;
     });
@@ -1698,11 +1755,19 @@ export class Orchestrator {
   /**
    * Starts a claimed run. A plan gets a new transaction that only its run
    * token can use. An apply is told the SHA-256 of the plan it must apply.
+   * generation is the tenant's settings generation when the claim began
+   * checking the run, and branch the default branch an Actions claim
+   * checked its workflow on.
    */
-  private async start(r: RunRow, pull: PullRow, by: Partial<Pick<RunRow, "gh_run_id" | "log_url" | "agent" | "protocol">>): Promise<ClaimedRun> {
+  private async start(
+    r: RunRow,
+    pull: PullRow,
+    by: Partial<Pick<RunRow, "gh_run_id" | "log_url" | "agent" | "protocol">>,
+    generation: number,
+    branch: string | null,
+  ): Promise<ClaimedRun> {
     const p = JSON.parse(r.project_json) as Project;
     // The tenant's settings, its GitHub App and the default branch may have changed since the run was dispatched.
-    const generation = this.settingsGeneration;
     let refusal = await this.bindingRefusal(pull, r);
     const central = this.central();
     if (!refusal && !central.runners.includes(r.executor as RunnerKind)) refusal = `runner ${r.executor} is no longer allowed in this tenant; allowed: ${central.runners.join(", ")}.`;
@@ -1716,8 +1781,11 @@ export class Orchestrator {
     if (!refusal && r.command === "apply") {
       let now: StoredConfig | null = null;
       try {
-        const live = await this.defaultBranchPolicy(await this.gh(pull.installation_id), pull);
-        now = { ...cfg!, runner: live.runner, apply: live.apply, require: [...new Set([...live.require, ...cfg!.require])] };
+        // An Actions claim reads the settings of the branch its workflow was checked on, which must still be the
+        // default once they are read: the workflow and the settings are then the same branch's.
+        const live = await this.defaultBranchPolicy(await this.gh(pull.installation_id), pull, branch);
+        if (branch !== null && (await this.defaultBranch(pull)) !== branch) refusal = "the repository's default branch changed while the run was claimed; run the command again.";
+        now = { ...cfg!, runner: live.runner, apply: live.apply, require: [...new Set([...live.require, ...cfg!.require])], base_require: live.require };
       } catch (e) {
         if (!(e instanceof ConfigError)) throw e;
         refusal = `${e.message}.`;

@@ -140,14 +140,18 @@ projects:
   merged into the default branch. Projects are read from the head. While
   the file on the default branch is invalid, nothing is planned or applied.
 - A `tofugraph plan` or `tofugraph apply` comment reads the default
-  branch's file again. Each plan records the settings it was planned
-  under: the runner, apply mode and requirements from the default branch,
-  and the tenant's `require`, `apply_teams`, `apply_modes` and `runners`.
+  branch's file again once the commenter's access was checked. Each plan
+  records the settings it was planned under: the runner, apply mode and
+  requirements from the default branch, and the tenant's `require`,
+  `apply_teams`, `apply_modes` and `runners`. A requirement the default
+  branch drops changes them too, even when the head still names it.
   A plan applies, by comment or on merge, only while these are unchanged;
   otherwise it must be planned again. An apply run starts only while they
   are the ones its apply was approved under, so a requirement or apply
   team added after the approval stops it. When a runner claims an apply,
-  the default branch's file is read again for this. A change to the
+  the default branch's file is read again for this, on the branch the
+  claim checked the workflow on; the claim is refused if that branch is no
+  longer the default once the file is read. A change to the
   tenant's settings while a comment or merge is checked refuses it, even
   if the settings were changed back.
 - On merge, the file is also read at the commit the merge made, and on the
@@ -176,11 +180,16 @@ projects:
   An apply is refused if the pull request's head moved while it was
   checked, and a comment is dropped if the head moves while the comment
   reads the settings of a new head. A late event for the current head
-  keeps a project planned by name listed.
+  keeps a project planned by name listed, and so does a time when the
+  settings cannot be read.
 - Workflows are started on, and claimed from, the default branch as GitHub
   names it when the run starts and when it is claimed, not as a webhook
   named it. A claim checks the App, its installation and the tenant's
-  settings again last, just before it issues the run's token.
+  settings again last, just before it issues the run's token; a change to
+  the tenant's settings from when the claim began, the workflow file
+  among them, refuses it. A run is bound to the App as the server's root
+  holds it when the run is dispatched, so a run dispatched right after the
+  App was replaced is claimed under the new App.
 - A repository without `.tofugraph.yml` is ignored.
 
 ## Commands
