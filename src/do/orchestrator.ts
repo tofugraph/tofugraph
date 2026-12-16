@@ -77,8 +77,11 @@ const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["pulls", "close_handled", "TEXT"],
 ];
 
-/** Adds the columns that are missing. Returns them, as "table.column". */
-export function migrateOrchestration(sql: SqlStorage): Set<string> {
+/**
+ * Adds the columns that are missing, and repairs what builds before this one left. Returns the columns added, as
+ * "table.column". claimMs is how long a workflow has to claim its run.
+ */
+export function migrateOrchestration(sql: SqlStorage, claimMs = CLAIM_TIMEOUT): Set<string> {
   const added = new Set<string>();
   for (const [table, column, type] of ADDED_COLUMNS) {
     const has = sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().some((c) => c.name === column);
@@ -87,26 +90,41 @@ export function migrateOrchestration(sql: SqlStorage): Set<string> {
       added.add(`${table}.${column}`);
     }
   }
+  const columns = (table: string) => sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().map((c) => c.name);
+  const now = Date.now();
+  // A repair of what builds before this one left is made once, the first time this build or one after it starts:
+  // what this build records after that is right as it is.
+  sql.exec("CREATE TABLE IF NOT EXISTS repairs (name TEXT PRIMARY KEY, at INTEGER NOT NULL)");
+  const once = (name: string, repair: () => void) => {
+    if (sql.exec("SELECT 1 FROM repairs WHERE name = ?", name).toArray().length) return;
+    repair();
+    sql.exec("INSERT INTO repairs (name, at) VALUES (?, ?)", name, now);
+  };
   // A delivery tried before the server recorded whether an attempt moved the pull request may have moved it: it plans
   // afresh when it is tried again, as it did before.
   if (added.has("events.moved")) sql.exec("UPDATE events SET moved = 1 WHERE attempts > 0");
-  // A run that waits, bound to its App and installation, by a server from before attempts were counted, may have
-  // started its workflow: it was bound before the request was sent. That counts as an attempt, so its workflow may
-  // claim it.
-  if (added.has("runs.dispatch_tries")) {
-    sql.exec("UPDATE runs SET dispatch_tries = 1 WHERE executor = 'actions' AND status = 'waiting' AND installation IS NOT NULL");
-  }
-  // A pull request recorded as merged or closed had its close handled, as the server before this one took it, unless
-  // that server was still trying it again.
-  if (added.has("pulls.close_handled")) {
-    const pending = sql.exec<{ name: string }>("PRAGMA table_info(pulls)").toArray().some((c) => c.name === "close_at");
-    // Nor is one whose close is still queued as a delivery to try again.
+  // A pull request recorded as merged or closed had its close handled, as the server before this one took it,
+  // unless that close is still to be tried again: see below.
+  if (added.has("pulls.close_handled")) sql.exec("UPDATE pulls SET close_handled = state WHERE state IN ('merged', 'closed')");
+  // Whether a close still to be tried again was handled is read from what handling it recorded, and not from a mark
+  // that a build before this one may have set before it was done. A merge whose applies were recorded was handled:
+  // this build records them in the same step as the mark (see closed), and handling it again would discard the
+  // plans of those applies that failed before they started. The applies a merge records are those of its merger,
+  // recorded after the merge's entry in the audit log. Any other close is handled when it is tried again.
+  once("pending-closes", () => {
+    const audited = sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'audit'").toArray().length > 0;
+    const merged = audited
+      ? `EXISTS (SELECT 1 FROM audit a JOIN runs r ON r.repo = pulls.repo AND r.number = pulls.number AND r.command = 'apply'
+           AND r.actor = substr(a.actor, 8) AND r.created_at >= a.time
+           WHERE a.target = pulls.repo || '#' || pulls.number AND a.action = 'pull.apply' AND a.actor LIKE 'github:%' AND a.detail LIKE 'on merge:%')`
+      : "0";
+    const retried = columns("pulls").includes("close_at") ? "close_at IS NOT NULL OR " : "";
     sql.exec(
-      `UPDATE pulls SET close_handled = state WHERE state IN ('merged', 'closed')${pending ? " AND close_at IS NULL" : ""}
-         AND NOT EXISTS (SELECT 1 FROM events e WHERE e.key = pulls.repo || '#' || pulls.number AND e.name = 'pull_request'
-           AND json_extract(e.payload, '$.action') = 'closed')`,
+      `UPDATE pulls SET close_handled = CASE WHEN state = 'merged' AND ${merged} THEN 'merged' ELSE NULL END
+         WHERE state IN ('merged', 'closed') AND (${retried}EXISTS (SELECT 1 FROM events e WHERE e.key = pulls.repo || '#' || pulls.number
+           AND e.name = 'pull_request' AND json_extract(e.payload, '$.action') = 'closed'))`,
     );
-  }
+  });
   // How long a workflow may claim its run was told by deadline alone. A run whose workflow was confirmed, or whose last
   // attempt was sent, keeps that time. One that waits to be tried again, or for its pull request's applies, may have
   // started a workflow at any of its attempts: that workflow has a whole claim time from now.
@@ -114,14 +132,35 @@ export function migrateOrchestration(sql: SqlStorage): Set<string> {
     sql.exec(
       `UPDATE runs SET claim_by = CASE WHEN status = 'dispatched' OR dispatch_tries >= ? THEN COALESCE(deadline, ?) ELSE ? END
          WHERE executor = 'actions' AND status IN ('waiting', 'dispatched')`,
-      DISPATCH_TRIES, Date.now() + CLAIM_TIMEOUT, Date.now() + CLAIM_TIMEOUT,
+      DISPATCH_TRIES, now + claimMs, now + claimMs,
     );
   }
-  // A build that kept the head an apply comment was first read at on its delivery's queued event: the heads of the
-  // deliveries still queued are kept as every head is now, so that an attempt after the upgrade applies no other.
-  // That head is the first one the comment was read at: a build after it that kept heads apart, and did not read it,
-  // recorded the head of a later attempt, which no one approved.
-  if (sql.exec<{ name: string }>("PRAGMA table_info(events)").toArray().some((c) => c.name === "head")) {
+  // A run that waits, bound to its App and installation, by a server from before attempts were counted, may have
+  // started its workflow: it was bound before the request was sent. That counts as an attempt, so its workflow may
+  // claim it, until the deadline that server gave it if that is later than the time it has. This build counts the
+  // attempt in the same step that binds the run.
+  once("bound-runs", () =>
+    sql.exec(
+      `UPDATE runs SET dispatch_tries = 1, claim_by = MAX(COALESCE(claim_by, 0), COALESCE(deadline, 0))
+         WHERE executor = 'actions' AND status = 'waiting' AND installation IS NOT NULL AND dispatch_tries = 0`,
+    ),
+  );
+  if (columns("events").includes("head")) {
+    // A build kept the head an apply comment was first read at on its delivery's queued event, and a build after it
+    // kept heads apart and did not read it: an attempt that build made after a push recorded the head of that
+    // attempt, which no one approved, and a build after that, carrying heads over, kept that one and dropped the
+    // first. A head recorded by an attempt, for a delivery whose event no longer says its first head, may be such a
+    // one: that comment applies nothing, and is asked for again (see comment). A head carried over from the event
+    // was recorded as the delivery's own time, and is its first.
+    once("comment-heads", () =>
+      sql.exec(
+        `UPDATE comment_heads SET head = '' WHERE EXISTS (SELECT 1 FROM events e WHERE e.delivery = comment_heads.delivery
+           AND e.head IS NULL AND comment_heads.at > e.received_at)`,
+      ),
+    );
+    // The heads that queued deliveries still keep on their events are kept as every head is now, so that an attempt
+    // after the upgrade applies no other. That head is the first one the comment was read at: a build after it that
+    // kept heads apart, and did not read it, recorded the head of a later attempt, which no one approved.
     sql.exec(
       `INSERT INTO comment_heads (delivery, head, at) SELECT delivery, head, received_at FROM events WHERE head IS NOT NULL
          ON CONFLICT (delivery) DO UPDATE SET head = excluded.head`,
@@ -170,6 +209,11 @@ const IDLE_RECHECK = 30_000;
 
 const MIN = 60_000;
 export const CLAIM_TIMEOUT = 15 * MIN;
+/** How long a workflow has to claim its run, as the deployment sets it. */
+export function claimTimeoutOf(env: Pick<Env, "TOFUGRAPH_CLAIM_TIMEOUT_SECONDS">): number {
+  const s = Number(env.TOFUGRAPH_CLAIM_TIMEOUT_SECONDS);
+  return Number.isFinite(s) && s > 0 ? s * 1000 : CLAIM_TIMEOUT;
+}
 /** The longest a run waits for an agent with a free slot, while one is available. */
 export const MAX_QUEUED = 6 * 60 * MIN;
 export const HEARTBEAT_TIMEOUT = 10 * MIN;
@@ -1374,6 +1418,9 @@ export class Orchestrator {
     }
     // apply
     const approved = this.delivery ? (this.sql.exec<{ head: string }>("SELECT head FROM comment_heads WHERE delivery = ?", this.delivery).toArray()[0]?.head ?? null) : null;
+    // A comment first read by a server before this one, at a head no longer known for sure, applies nothing (see
+    // migrateOrchestration).
+    if (approved === "") return refuse(`the head this comment was first read at, before the server was upgraded, is not known for sure; comment again to apply ${pull.head_sha.slice(0, 7)}.`);
     if (approved !== null && approved !== pull.head_sha) return refuse(`a commit was pushed after this comment was first read at ${approved.slice(0, 7)}; comment again to apply ${pull.head_sha.slice(0, 7)}.`);
     if (cfg.apply === "on_merge") return refuse("this repository applies when the pull request is merged.");
     const refusal = this.applyRefusal(pull, cfg, selected.projects);
@@ -2370,8 +2417,7 @@ export class Orchestrator {
   }
 
   private claimTimeout(): number {
-    const s = Number(this.env.TOFUGRAPH_CLAIM_TIMEOUT_SECONDS);
-    return Number.isFinite(s) && s > 0 ? s * 1000 : CLAIM_TIMEOUT;
+    return claimTimeoutOf(this.env);
   }
 
   /** The claim time, in words. */

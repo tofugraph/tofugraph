@@ -11,7 +11,7 @@ import { isRole, type Principal, type Role } from "../lib/roles";
 import type { ActionsClaims } from "../lib/github";
 import { HttpError } from "../lib/http";
 import type { CentralConfig } from "../lib/orch/config";
-import { migrateOrchestration, ORCH_SCHEMA, Orchestrator, runView, type AgentInfo, type ClaimedRun, type Event, type RunReport } from "./orchestrator";
+import { claimTimeoutOf, migrateOrchestration, ORCH_SCHEMA, Orchestrator, runView, type AgentInfo, type ClaimedRun, type Event, type RunReport } from "./orchestrator";
 
 export interface StateSummary {
   state: string;
@@ -88,7 +88,7 @@ export class TenantDO extends DurableObject<Env> {
         }
       }
       // Applies that were running when the server learned to fence them are listed until they are confirmed.
-      if (migrateOrchestration(this.sql).has("runs.protocol")) this.orch.adoptLegacyRuns();
+      if (migrateOrchestration(this.sql, claimTimeoutOf(env)).has("runs.protocol")) this.orch.adoptLegacyRuns();
       this.orch.adoptPendingCloses();
       this.sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS audit_by_ref ON audit (ref)");
     });
