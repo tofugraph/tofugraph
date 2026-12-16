@@ -122,7 +122,7 @@ program
       if (!set) throw new UsageError(`set TOFUGRAPH_URL to the server ${planPath} was planned on (${planned || "unknown"})`);
       if (set !== planned) throw new UsageError(`${planPath} was planned on ${planned || "an unknown server"}, but TOFUGRAPH_URL is ${set}`);
       const c = connect(refString(pf.state), true, { ...process.env, TOFUGRAPH_URL: set });
-      await new Runner(c, tfCommand(), err).apply(planPath, pf.tx_id, rest.slice(1));
+      await new Runner(c, tfCommand(), err).apply(planPath, pf.tx_id, rest.slice(1), undefined, undefined, true);
       return;
     }
     await new Runner(conn(o, true), tfCommand(), err).planAndApply(rest, !!o.autoApprove);

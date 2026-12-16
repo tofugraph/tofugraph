@@ -2,12 +2,12 @@
 // to its transaction: another plan into the same path meanwhile cannot pair its file with this plan's changes.
 
 import { createHash } from "node:crypto";
-import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Client } from "../../src/cli/client";
-import { readPlanFile, Runner } from "../../src/cli/run";
+import { dropSidecar, publishPlan, readPlanFile, Runner, sidecar } from "../../src/cli/run";
 
 describe("a plan saved to a path that another plan also writes", () => {
   const cwd = process.cwd();
@@ -46,8 +46,83 @@ esac
     expect(tx.hasChanges).toBe(true);
     expect(intents).toEqual([{ addresses: ["terraform_data.a"], plan_sha256: createHash("sha256").update("a").digest("hex") }]);
     expect(readFileSync(shared, "utf8")).toBe("a");
-    expect(readPlanFile(shared).tx_id).toBe("T1");
+    expect(readPlanFile(shared)).toMatchObject({ tx_id: "T1", plan_sha256: createHash("sha256").update("a").digest("hex") });
     // Its own directory is gone.
     expect(readdirSync(".").filter((n) => n.startsWith(".tofugraph-plan-"))).toEqual([]);
+  });
+});
+
+const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+const state = { tenant: "acme", state: "app", workspace: "default" };
+
+describe("a saved plan whose path another plan is saved to", () => {
+  const cwd = process.cwd();
+  let dir = "";
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "tofugraph-saved-"));
+    process.chdir(dir);
+  });
+  afterEach(() => {
+    process.chdir(cwd);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** A runner whose server records what it is asked, and answers nothing. */
+  const runner = () => {
+    const asked: string[] = [];
+    const client = new Client("http://127.0.0.1:1", "tg_acme_x");
+    (client as unknown as { json: unknown }).json = async (method: string, path: string) => {
+      asked.push(`${method} ${path}`);
+      throw new Error(`unexpected ${method} ${path}`);
+    };
+    return { r: new Runner({ client, state }, "/bin/false", () => undefined), asked };
+  };
+  const save = (path: string, plan: string, pf: object) => {
+    writeFileSync(path, plan);
+    writeFileSync(sidecar(path), JSON.stringify({ state, url: "http://127.0.0.1:1", ...pf }));
+  };
+
+  it("is saved sidecar first, with the plan's digest", () => {
+    const moves: string[][] = [];
+    publishPlan("own/plan.tfplan", "shared.tfplan", (from, to) => void moves.push([from, to]));
+    expect(moves).toEqual([
+      ["own/plan.tfplan.tofugraph.json", "shared.tfplan.tofugraph.json"],
+      ["own/plan.tfplan", "shared.tfplan"],
+    ]);
+  });
+
+  it("is not applied when another plan was saved there after its sidecar was read", async () => {
+    // The apply found A's sidecar; by the time it reads the plan, B's plan and sidecar are there.
+    save("shared.tfplan", "b", { tx_id: "B", plan_sha256: sha("b") });
+    const { r, asked } = runner();
+    await expect(r.apply(resolve("shared.tfplan"), "A", [], undefined, undefined, true)).rejects.toThrow(
+      /another tofugraph plan was saved to .*shared\.tfplan while it was read; check which plan it holds now, then apply it again; nothing was applied/,
+    );
+    // Nor when the plan read is not the one the sidecar names, as while B's plan is being moved into place.
+    save("shared.tfplan", "a", { tx_id: "B", plan_sha256: sha("b") });
+    await expect(r.apply(resolve("shared.tfplan"), "B", [], undefined, undefined, true)).rejects.toThrow(/another tofugraph plan was saved to/);
+    expect(asked).toEqual([]);
+    // B's sidecar stays.
+    expect(readPlanFile("shared.tfplan").tx_id).toBe("B");
+  });
+
+  it("is applied as before when its sidecar, from before digests were recorded, still names its transaction", async () => {
+    save("shared.tfplan", "not a plan", { tx_id: "A" });
+    const { r } = runner();
+    // What stops it is the plan itself, which is not one: the sidecar was taken.
+    const e = await r.apply(resolve("shared.tfplan"), "A", [], undefined, undefined, true).catch((x: Error) => x);
+    expect((e as Error).message).not.toMatch(/another tofugraph plan/);
+    expect((e as Error).message).toMatch(/nothing was applied/);
+  });
+
+  it("keeps its sidecar when the plan applied before it removes its own", () => {
+    save("shared.tfplan", "b", { tx_id: "B", plan_sha256: sha("b") });
+    dropSidecar(resolve("shared.tfplan"), "A");
+    expect(readPlanFile("shared.tfplan")).toMatchObject({ tx_id: "B", plan_sha256: sha("b") });
+    dropSidecar(resolve("shared.tfplan"), "B");
+    expect(existsSync(sidecar("shared.tfplan"))).toBe(false);
+    // Nothing is left aside, and a sidecar already gone is no error.
+    dropSidecar(resolve("shared.tfplan"), "B");
+    expect(readdirSync(".")).toEqual(["shared.tfplan"]);
   });
 });

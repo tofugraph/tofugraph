@@ -8,7 +8,7 @@
 // same time.
 
 import { spawn } from "node:child_process";
-import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, constants, copyFileSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -32,6 +32,8 @@ interface PlanFile {
   tx_id: string;
   state: StateRef;
   url: string;
+  /** The digest of the plan saved with this sidecar; sidecars from before it was recorded have none. */
+  plan_sha256?: string;
 }
 
 /** The OpenTofu or Terraform binary: TF_CMD, or tofu, or terraform. */
@@ -227,18 +229,19 @@ export class Runner {
       const hasChanges = planned.code === 2;
       showJson = await this.run(tx.id, ["show", "-json", own], true);
       const keys = plannedChanges(showJson);
+      const digest = fileSha256(own);
       try {
         // The plan file is bound to the transaction with its digest: only this plan can be applied in it.
-        tx = await this.client.json<Tx>("PUT", this.txPath(tx.id, "/intent"), { addresses: keys, plan_sha256: fileSha256(own) });
+        tx = await this.client.json<Tx>("PUT", this.txPath(tx.id, "/intent"), { addresses: keys, plan_sha256: digest });
       } catch (e) {
         if (e instanceof ApiError && e.status === 409) throw new Error(`the plan conflicts with other changes to this state; nothing was applied:\n${e.message}`);
         throw e;
       }
-      const pf: PlanFile = { tx_id: tx.id, state: this.state, url: this.client.url };
+      const pf: PlanFile = { tx_id: tx.id, state: this.state, url: this.client.url, plan_sha256: digest };
       writeFileSync(sidecar(own), JSON.stringify(pf, null, 2) + "\n", { mode: 0o600 });
-      // A plan and a sidecar of two different plans are refused when applied: the server checks the plan's digest.
-      renameSync(own, planPath);
-      renameSync(sidecar(own), sidecar(planPath));
+      // The sidecar goes into place before the plan: an apply checks the sidecar after it reads the plan (see
+      // checkSaved), so an apply that read this plan finds this plan's sidecar, and not an earlier plan's.
+      publishPlan(own, planPath);
       this.log(`\ntofugraph: transaction ${tx.id} reserves ${keys.length} planned changes on ${refString(this.state)}.`);
       return { ...tx, showJson, hasChanges };
     } catch (e) {
@@ -255,20 +258,24 @@ export class Runner {
    * committed and marks the transaction as being applied, so it is kept
    * until someone commits or discards it, whatever happens to this process.
    */
-  async apply(planPath: string, txId: string, extra: string[], tee?: (s: string) => void, starting?: () => void): Promise<Tx> {
+  async apply(planPath: string, txId: string, extra: string[], tee?: (s: string) => void, starting?: () => void, saved = false): Promise<Tx> {
     // One apply at a time in a working directory: an apply takes the errored.tfstate it finds there for its own.
-    if (this.held?.dir === process.cwd()) return this.applyLocked(planPath, txId, extra, tee, starting);
+    if (this.held?.dir === process.cwd()) return this.applyLocked(planPath, txId, extra, tee, starting, saved);
     const hold = lockApplyDir(txId);
     this.held = { dir: process.cwd(), hold };
     try {
-      return await this.applyLocked(planPath, txId, extra, tee, starting);
+      return await this.applyLocked(planPath, txId, extra, tee, starting, saved);
     } finally {
       this.held = null;
       hold.release();
     }
   }
 
-  private async applyLocked(planPath: string, txId: string, extra: string[], tee?: (s: string) => void, starting?: () => void): Promise<Tx> {
+  /**
+   * saved says that planPath is a plan that tofugraph plan saved there, whose sidecar named txId when it was read:
+   * another plan may be saved to the same path since, and only the plan of txId is applied in it.
+   */
+  private async applyLocked(planPath: string, txId: string, extra: string[], tee?: (s: string) => void, starting?: () => void, saved = false): Promise<Tx> {
     // The plan is applied from a copy that only this process writes: whatever replaces the file meanwhile, for
     // example another plan into the same path, the bytes that are checked and hashed are the bytes applied.
     const copyDir = mkdtempSync(join(tmpdir(), "tofugraph-apply-"));
@@ -280,11 +287,12 @@ export class Runner {
       try {
         const plan = readFileSync(planPath);
         writeFileSync(copy, plan, { flag: "wx", mode: 0o600 });
+        planSha = createHash("sha256").update(plan).digest("hex");
+        if (saved) checkSaved(planPath, txId, planSha);
         // A saved plan carries its own backend addresses, which apply uses instead of the working directory's, and
         // the key goes to them. Whoever made the plan, it must name this state, and an address it leaves out comes
         // from the environment, which apply sets to this state's addresses whatever it held before.
         checkPlanBackend(plan, this.acceptedAddresses(), this.addresses());
-        planSha = createHash("sha256").update(plan).digest("hex");
       } catch (e) {
         throw new Error(`${(e as Error).message}; nothing was applied`);
       }
@@ -328,11 +336,7 @@ export class Runner {
     for (const l of tx.log) if (l.level === "warn") this.log(`tofugraph: warning: ${l.message}`);
     if (tx.revision) this.log(`tofugraph: committed transaction ${txId} as revision ${tx.revision} (${tx.changes.length} instances changed).`);
     else this.log(`tofugraph: committed transaction ${txId} with no state changes.`);
-    try {
-      unlinkSync(sidecar(planPath));
-    } catch {
-      /* already gone */
-    }
+    dropSidecar(planPath, txId);
     if (applyErr) throw new Error(`apply failed: ${(applyErr as Error).message}`);
     return tx;
   }
@@ -715,6 +719,65 @@ export function fileState(file: string): "present" | "absent" | "unknown" {
 /** The exit code for an error that ends the CLI. */
 export function exitCode(e: unknown): number {
   return e instanceof UnsavedStateError ? KEEP_DIR_EXIT : e instanceof ReportLostError ? REPORT_LOST_EXIT : 1;
+}
+
+/** Moves a plan made in a directory of its own, and its sidecar, to planPath: the sidecar first (see checkSaved). */
+export function publishPlan(own: string, planPath: string, move: (from: string, to: string) => void = renameSync): void {
+  move(sidecar(own), sidecar(planPath));
+  move(own, planPath);
+}
+
+/**
+ * Checks that the plan read from planPath, whose digest is planSha, is the plan of transaction txId that tofugraph
+ * plan saved there. Another plan may be saved to the same path at any time; it moves its sidecar into place before
+ * its plan. The sidecar is read here, after the plan: if it still names txId, no later plan had moved its sidecar into
+ * place yet when the plan was read, so the plan read was not a later one; a later plan's sidecar names its own
+ * transaction. The digest a sidecar carries must match the bytes read as well.
+ */
+export function checkSaved(planPath: string, txId: string, planSha: string): void {
+  const pf = readPlanFile(planPath);
+  if (pf.tx_id !== txId || (pf.plan_sha256 !== undefined && pf.plan_sha256 !== planSha)) {
+    throw new UsageError(`another tofugraph plan was saved to ${planPath} while it was read; check which plan it holds now, then apply it again`);
+  }
+}
+
+/**
+ * Removes the sidecar of planPath once the plan of transaction txId is applied, but only while it is that plan's:
+ * another plan saved to the same path meanwhile keeps its own. The sidecar is moved aside first, so that what is
+ * checked is what is removed, and another plan's is put back unless a still newer one took its place meanwhile.
+ */
+export function dropSidecar(planPath: string, txId: string): void {
+  const file = sidecar(planPath);
+  const aside = `${file}.${randomUUID()}`;
+  try {
+    renameSync(file, aside);
+  } catch {
+    return; // already gone
+  }
+  try {
+    let tx: unknown;
+    try {
+      tx = (JSON.parse(readFileSync(aside, "utf8")) as Partial<PlanFile>).tx_id;
+    } catch {
+      tx = undefined;
+    }
+    if (tx === txId) return;
+    try {
+      linkSync(aside, file);
+    } catch (e) {
+      // A newer plan's sidecar is there now; where hard links are not supported, it is copied back, also only
+      // when there is none.
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") {
+        try {
+          copyFileSync(aside, file, constants.COPYFILE_EXCL);
+        } catch {
+          /* a newer plan's is there */
+        }
+      }
+    }
+  } finally {
+    rmSync(aside, { force: true });
+  }
 }
 
 /** Reads the sidecar of a saved plan. */

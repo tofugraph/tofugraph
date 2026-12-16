@@ -114,7 +114,11 @@ failure report would mark a finished run as failed, and the server times
 the run out instead.
 
 The plan file's transaction is recorded next to it in
-`FILE.tofugraph.json`, so plan and apply can run in different jobs. A
+`FILE.tofugraph.json`, so plan and apply can run in different jobs. It
+also records the plan's digest. When another plan is saved to the same
+file while `tofugraph apply FILE` reads it, the apply stops without
+changing anything, and it removes the `.tofugraph.json` file only while
+that file still names the transaction it applied. A
 transaction can also hold the plan file itself (`PUT
 .../transactions/{id}/plan`), which is how pull request runs pass plans
 from the plan job to the apply job. It is deleted when the transaction
