@@ -3,7 +3,8 @@
 
 import { describe, expect, it } from "vitest";
 import { GitHubError } from "../../src/lib/github";
-import { addPull, addRun, json, orchDb, pullRow, type OrchDb } from "./orchdb";
+import { migrateOrchestration } from "../../src/do/orchestrator";
+import { addPull, addRun, json, orchDb, pullRow, sqlStorage, type OrchDb } from "./orchdb";
 
 const REPO = { full_name: "acme/infra", id: 1 };
 
@@ -149,7 +150,11 @@ describe("a merge that a late close saw first", () => {
     t.o.gh = async () => github(merged);
     t.o.mergedPolicy = async () => ({ require: [], live: { runner: "actions", apply: "on_merge", require: [] } });
     const started: string[] = [];
-    t.o.startApplies = async (_: unknown, names: string[]) => void started.push(...names);
+    // Recording the applies records the merge as handled.
+    t.o.startApplies = async (_: unknown, names: string[], __: unknown, ___: unknown, recorded: () => void) => {
+      started.push(...names);
+      recorded();
+    };
     await t.o.closed(1, REPO, merged, false, false);
     expect(started).toEqual(["app"]);
     // Handled once: the same merge delivered again starts nothing more.
@@ -206,5 +211,54 @@ describe("a merge tried again", () => {
     expect(started).toEqual(["db"]);
     expect(t.o.getRun("a-app")).toMatchObject({ status: "dispatched" });
     expect(aborted).toEqual([]);
+  });
+});
+
+describe("a merge whose applies were recorded", () => {
+  it("is handled once, also when it stopped before handing them over and the merge is delivered again", async () => {
+    const { t, aborted } = withAborts();
+    addPull(t, 14, "s1");
+    const app = { name: "app", dir: "infra/app", state: "app", workspace: "default" };
+    const stored = { apply: "on_merge", runner: "actions", require: [], base_require: [], policy: 1, projects: [app], sha: "s1" };
+    t.db.prepare(`UPDATE pulls SET projects = '["app"]' WHERE number = 14`).run();
+    addRun(t, { id: "p14", number: 14, project: "app", command: "plan", status: "succeeded", tx: "T14", changes: 1 });
+    t.o.config = () => stored;
+    t.db.prepare("UPDATE runs SET plan_sha256 = 'f00d', policy = ? WHERE id = 'p14'").run(await t.o.policyDigest(stored));
+    const merged = { ...closeEvent(14, "s1", true), merged_by: { login: "dave" }, merge_commit_sha: "m14" };
+    t.o.gh = async () => github(merged);
+    t.o.mergedPolicy = async () => ({ require: [], live: { runner: "actions", apply: "on_merge", require: [] } });
+    t.o.requirements = async () => [];
+    t.o.applyRefusal = () => null;
+    t.o.publish = async () => undefined;
+    // The object stops while it hands over the apply, after recording it.
+    t.o.dispatch = async () => {
+      throw new Error("the object stopped");
+    };
+    await expect(t.o.closed(1, REPO, merged, false, false)).rejects.toThrow("the object stopped");
+    const apply = () => t.db.prepare("SELECT status FROM runs WHERE command = 'apply'").get() as { status: string };
+    expect(apply().status).toBe("waiting");
+    // The apply cannot be handed over after all and fails before it started: its plan stays open, as it says.
+    t.db.prepare("UPDATE runs SET status = 'failed', deadline = NULL WHERE command = 'apply'").run();
+    // The merge delivered again, and an attempt tried again, change nothing.
+    await t.o.closed(1, REPO, merged, false, false);
+    await t.o.closed(1, REPO, merged, true, false);
+    expect(aborted).toEqual([]);
+    expect(t.o.getRun("p14")).toMatchObject({ status: "succeeded" });
+    expect(apply().status).toBe("failed");
+  });
+});
+
+describe("closes recorded by the server before the one that records them as handled", () => {
+  it("are handled, except one that server was still trying again", async () => {
+    const { t } = withAborts();
+    t.db.exec("ALTER TABLE pulls DROP COLUMN close_handled");
+    t.db.exec("ALTER TABLE pulls ADD COLUMN close_at INTEGER");
+    addPull(t, 15, "s1");
+    addPull(t, 16, "s1");
+    t.db.prepare("UPDATE pulls SET state = 'merged' WHERE number IN (15, 16)").run();
+    t.db.prepare("UPDATE pulls SET close_at = ? WHERE number = 16").run(Date.now() + 60_000);
+    migrateOrchestration(sqlStorage(t.db));
+    expect(pullRow(t, 15)).toMatchObject({ close_handled: "merged" });
+    expect(pullRow(t, 16)).toMatchObject({ close_handled: null });
   });
 });

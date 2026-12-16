@@ -90,8 +90,12 @@ export function migrateOrchestration(sql: SqlStorage): Set<string> {
   // A delivery tried before the server recorded whether an attempt moved the pull request may have moved it: it plans
   // afresh when it is tried again, as it did before.
   if (added.has("events.moved")) sql.exec("UPDATE events SET moved = 1 WHERE attempts > 0");
-  // A pull request recorded as merged or closed had its close handled, as the server before this one took it.
-  if (added.has("pulls.close_handled")) sql.exec("UPDATE pulls SET close_handled = state WHERE state IN ('merged', 'closed')");
+  // A pull request recorded as merged or closed had its close handled, as the server before this one took it, unless
+  // that server was still trying it again.
+  if (added.has("pulls.close_handled")) {
+    const pending = sql.exec<{ name: string }>("PRAGMA table_info(pulls)").toArray().some((c) => c.name === "close_at");
+    sql.exec(`UPDATE pulls SET close_handled = state WHERE state IN ('merged', 'closed')${pending ? " AND close_at IS NULL" : ""}`);
+  }
   // How long a workflow may claim its run was told by deadline alone. A run whose workflow was confirmed, or whose last
   // attempt was sent, keeps that time. One that waits to be tried again, or for its pull request's applies, may have
   // started a workflow at any of its attempts: that workflow has a whole claim time from now.
@@ -1095,11 +1099,12 @@ export class Orchestrator {
     if (pr.state === "open" && !pr.merged) return;
     // A merged pull request stays merged: a close that says otherwise is older than the merge.
     if (cur.state === "merged" && !pr.merged) return;
-    // Each close is handled once: a second delivery for a merge already handled must not apply or discard again.
-    // A retry goes on, since the attempt before it may have stopped before it finished. Whether it was handled is
-    // recorded apart from the state seen: a late close that saw the merge and never finished handling it does not
-    // make the merge's own delivery skip it.
-    if (!retry && cur.close_handled === (pr.merged ? "merged" : "closed")) return;
+    // Each close is handled once: a second delivery for a merge already handled must not apply or discard again, nor
+    // may an attempt tried again, of this delivery or of another. It is recorded as handled once handling it is done,
+    // with the applies it starts or after the plans it discards, so an attempt that stopped before then goes on.
+    // Whether it was handled is recorded apart from the state seen: a late close that saw the merge and never finished
+    // handling it does not make the merge's own delivery skip it.
+    if (cur.close_handled === (pr.merged ? "merged" : "closed")) return;
     const { pull } = this.upsertPull(installation, repo, pr);
     const cfg = this.config(pull);
     if (pr.merged && cfg?.apply === "on_merge") {
@@ -1177,8 +1182,9 @@ export class Orchestrator {
           // A merge tried again may have started applies before it stopped, also a server before this one that started
           // them one by one: they are kept, with the plans they apply.
           await this.discardPlans(pull, null, "the pull request was merged", retry, new Set(ready.map((v) => v.plan!.tx_id!)));
-          await this.startApplies(pull, ready.map((v) => v.name), merger!, effective!);
-          this.closeHandled(pull);
+          // The merge is handled once its applies are recorded, in the same step: an attempt tried again after that
+          // leaves them to the alarm, which hands over any not handed over yet.
+          await this.startApplies(pull, ready.map((v) => v.name), merger!, effective!, () => this.closeHandled(pull));
           await this.publish(pull);
           return;
         }
@@ -1585,9 +1591,10 @@ export class Orchestrator {
    * while it dispatches one, the others are recorded already, and the alarm dispatches them as it would a run
    * whose dispatch failed: what started the runs need not be done again.
    */
-  private async queueRuns(pull: PullRow, runs: RunRow[], dispatch: boolean): Promise<void> {
+  private async queueRuns(pull: PullRow, runs: RunRow[], dispatch: boolean, recorded?: () => void): Promise<void> {
     this.ctx.storage.transactionSync(() => {
       for (const r of runs) this.putRun(r);
+      recorded?.();
     });
     this.armAlarm();
     if (!dispatch) return;
@@ -1599,12 +1606,12 @@ export class Orchestrator {
   }
 
   /** Queues apply runs, approved under the settings whose digest is policy. */
-  private async startApplies(pull: PullRow, names: string[], actor: string, policy: string): Promise<void> {
+  private async startApplies(pull: PullRow, names: string[], actor: string, policy: string, recorded?: () => void): Promise<void> {
     const cfg = this.config(pull)!;
     const runs = this.views(pull)
       .filter((x) => names.includes(x.name))
       .map((v) => this.newRun(pull, cfg.projects.find((x) => x.name === v.name)!, "apply", actor, v.plan!.tx_id!, policy));
-    await this.queueRuns(pull, runs, true);
+    await this.queueRuns(pull, runs, true, recorded);
   }
 
   /**
