@@ -155,12 +155,16 @@ projects:
   into: each must still say `apply: on_merge` with the runner the plans ran
   on, and their requirements are added to those read before the merge.
   This catches a change to the default branch that the server did not see
-  while the pull request was open.
+  while the pull request was open. A plan made before the default branch
+  changed its runner, apply mode or requirements is not applied on merge,
+  and is discarded.
 - The `checks` requirement reads every commit status and check run of the
   head commit, up to 1,000 of each, and fails when there are more. Only
   statuses named `tofugraph/plan` and `tofugraph/apply` that the App set
-  itself are left out, before the newest status of each name is taken, so
-  a newer one the App set cannot hide another producer's.
+  itself, or that an App it replaced set, are left out, before the newest
+  status of each name is taken, so a newer one the App set cannot hide
+  another producer's. Apps replaced by a server older than this are not
+  known; a status they left on a commit counts as a check.
 - When it applies, a pull request's projects must still be on states that
   `states` and `repo_states` allow. Each run is checked against `repos`,
   `states` and `repo_states` again when it is dispatched and when a runner
@@ -170,7 +174,13 @@ projects:
   reopened, a late close of a pull request that was reopened and merged
   since is taken for the merge, and each close or merge is handled once.
   An apply is refused if the pull request's head moved while it was
-  checked.
+  checked, and a comment is dropped if the head moves while the comment
+  reads the settings of a new head. A late event for the current head
+  keeps a project planned by name listed.
+- Workflows are started on, and claimed from, the default branch as GitHub
+  names it when the run starts and when it is claimed, not as a webhook
+  named it. A claim checks the App, its installation and the tenant's
+  settings again last, just before it issues the run's token.
 - A repository without `.tofugraph.yml` is ignored.
 
 ## Commands
@@ -256,8 +266,14 @@ An apply that stops reporting before it told the server that its apply
 started cannot start it any more: the server settles that with the state
 object at once, so nothing is listed, its token stops working, and
 `tofugraph apply` can try again. Applies that were running when the server
-was upgraded to this check are listed until the state object says how
-they ended.
+was upgraded to this check are recorded as started in the state object,
+even if their job ended before the server got to them, and are listed
+until someone commits or discards their transaction.
+
+A new push, `tofugraph unlock` or closing the pull request discards the
+plan of a listed transaction only once the server knows that nothing was
+applied in it: the transaction is aborted then, which frees what it
+reserved.
 
 A plan that reports no changes must reserve none; its transaction is then
 closed. A plan whose transaction reserves changes fails instead.

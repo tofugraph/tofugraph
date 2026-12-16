@@ -65,6 +65,8 @@ export interface HeldTx {
   state: string;
   workspace: string;
   why: string;
+  /** Why its plan was discarded while it was held: the transaction is aborted once the hold is dropped with nothing applied. */
+  discard?: string;
 }
 
 export interface CommentInput {

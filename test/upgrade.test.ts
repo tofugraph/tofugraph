@@ -63,11 +63,14 @@ describe("an upgrade", () => {
     const w = await fetch(`${url}/acme/s`, { method: "POST", headers: { authorization: `Bearer ${applier}#${held}` }, body: JSON.stringify(stateFile(2, "a2")) });
     expect(w.status).toBe(200);
     const plain = (await call("POST", `${S}/transactions`, applier, {})).json.id as string;
+    // A pull request run's transaction, with state its apply wrote.
+    const run = (await call("POST", `${S}/transactions`, applier, {})).json.id as string;
+    expect((await fetch(`${url}/acme/s`, { method: "POST", headers: { authorization: `Bearer ${applier}#${run}` }, body: JSON.stringify(stateFile(2, "a2")) })).status).toBe(200);
     await mf!.dispose();
     mf = null;
 
-    // As an older server left it: no column for when an apply started.
-    onStateFile(held, (db) => db.exec("ALTER TABLE transactions DROP COLUMN apply_started_at"));
+    // As an older server left it: no columns for when and by whom an apply started.
+    onStateFile(held, (db) => db.exec("ALTER TABLE transactions DROP COLUMN apply_started_at; ALTER TABLE transactions DROP COLUMN apply_started_by"));
 
     ({ mf, url } = await startServer({ TOFUGRAPH_TX_TTL_HOURS: String(2 / 3600) }, 0, persist));
     const t = (await call("GET", `${S}/transactions/${held}`, applier)).json;
@@ -83,6 +86,30 @@ describe("an upgrade", () => {
     for (let i = 0; i < 100 && (await call("GET", `${S}/transactions/${plain}`, applier)).json.status === "open"; i++) await new Promise((r) => setTimeout(r, 200));
     expect((await call("GET", `${S}/transactions/${plain}`, applier)).json.status).toBe("aborted");
     expect((await call("GET", `${S}/transactions/${held}`, applier)).json.status).toBe("open");
+    // The run that wrote it, from before runners asked first, is taken as the one applying it: its token may write
+    // the state its apply ends with.
+    const fenced = await call("POST", `${S}/transactions/${run}/fence`, ROOT_KEY, { principal: "run:old", legacy: true });
+    expect(fenced.json, fenced.text).toEqual({ status: "open", applied: "state", started_by_run: true });
+    const state = mf!.getDurableObjectNamespace("STATE");
+    const stub = (await state).get((await state).idFromName("acme/s/default"));
+    const write = (principal: string) =>
+      stub.fetch("http://state/backend/put", {
+        method: "POST",
+        headers: {
+          "x-tg-ref": JSON.stringify({ tenant: "acme", state: "s", workspace: "default" }),
+          "x-tg-actor": principal,
+          "x-tg-principal": principal,
+          "x-tg-role": "applier",
+          "x-tg-bound-tx": run,
+          "x-tg-tx": run,
+          "x-tg-recovery-only": "1",
+          "x-tg-legacy-run": "1",
+        },
+        body: JSON.stringify(stateFile(3, "a3")),
+      });
+    expect((await write("run:old")).status).toBe(200);
+    expect((await write("run:someone")).status).toBe(409);
+    expect((await call("POST", `${S}/transactions/${run}/abort`, applier, { discard_state: true })).status).toBe(200);
     // It can be committed.
     const c = await call("POST", `${S}/transactions/${held}/commit`, applier, {});
     expect(c.status, c.text).toBe(200);

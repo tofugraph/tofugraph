@@ -131,7 +131,9 @@ its apply as started too. A run token writes state only to an apply it
 started itself. A run that `fence` stopped cannot start the apply either
 way. The token of an apply run that stopped reporting may use only a
 transaction whose apply that run started (`apply_started_by`); anything
-else gets 409.
+else gets 409. A run from before runners told the server that they started
+is taken as applying its own transaction when it uses it, unless someone
+else started an apply in it.
 
 A transaction that holds state written by an apply, or whose apply
 started, may stand for resources that now exist. `abort` refuses it with
