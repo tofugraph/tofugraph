@@ -192,6 +192,8 @@ describe("runs left waiting with no time to be handed over again, by a server fr
     expect(deadline("a30")).toBeGreaterThanOrEqual(before);
     expect(deadline("q31")).toBeGreaterThanOrEqual(before);
     expect([deadline("q30"), deadline("q32")]).toEqual([null, null]);
+    // Those were never handed over: the server that left them hands a plan over only once its applies end.
+    expect([t.o.getRun("q30").dispatch_tries, t.o.getRun("q32").dispatch_tries]).toEqual([0, 0]);
     const handed: string[] = [];
     t.o.dispatchAgain = async (r: { id: string }) => void handed.push(r.id);
     await t.o.alarm();
@@ -200,5 +202,55 @@ describe("runs left waiting with no time to be handed over again, by a server fr
     t.db.prepare("UPDATE runs SET deadline = NULL WHERE id = 'q31'").run();
     expect(migrateOrchestration(sqlStorage(t.db)).has("runs.due")).toBe(false);
     expect(deadline("q31")).toBeNull();
+  });
+
+  it("cancels instead a plan that waits on a pull request that was merged or closed, also one that waits for an apply", async () => {
+    const t = orchDb(() => json({ error: "unexpected" }, 500));
+    t.db.exec("DROP TABLE repairs");
+    for (const n of [33, 34]) addPull(t, n, "s1");
+    t.db.prepare("UPDATE pulls SET state = 'merged', close_handled = 'merged' WHERE number = 33").run();
+    t.db.prepare("UPDATE pulls SET state = 'closed', close_handled = 'closed' WHERE number = 34").run();
+    // #33: a merge whose apply of another project failed to start, and a plan left waiting for it.
+    addRun(t, { id: "a33", number: 33, project: "app", command: "apply", status: "failed", tx: "T33" });
+    addRun(t, { id: "q33", number: 33, project: "db", command: "plan", status: "waiting", tx: null });
+    // #34: a plan that waits for an apply that runs.
+    addRun(t, { id: "a34", number: 34, project: "app", command: "apply", status: "running", tx: "T34" });
+    addRun(t, { id: "q34", number: 34, project: "db", command: "plan", status: "waiting", tx: null });
+    t.db.prepare("UPDATE runs SET deadline = NULL, started_at = NULL, finished_at = NULL WHERE status = 'waiting'").run();
+    expect(migrateOrchestration(sqlStorage(t.db)).has("runs.due")).toBe(false);
+    expect(t.o.getRun("q33")).toMatchObject({ status: "cancelled", error: "the pull request was merged", deadline: null });
+    expect(t.o.getRun("q34")).toMatchObject({ status: "cancelled", error: "the pull request was closed", deadline: null });
+    expect(t.o.getRun("a34")).toMatchObject({ status: "running" });
+    const handed: string[] = [];
+    t.o.dispatchAgain = async (r: { id: string }) => void handed.push(r.id);
+    await t.o.alarm();
+    expect(handed).toEqual([]);
+  });
+
+  it("count the attempt that server may have made: its workflow may claim the run, and its end alone does not end the run handed over again", async () => {
+    const t = orchDb(() => json({ error: "unexpected" }, 500));
+    t.db.exec("DROP TABLE repairs");
+    addPull(t, 36, "s1");
+    addRun(t, { id: "q36", number: 36, project: "app", command: "plan", status: "waiting", tx: null });
+    t.db.prepare("UPDATE runs SET deadline = NULL, started_at = NULL, finished_at = NULL, dispatch_tries = 0, installation = NULL, claim_by = NULL").run();
+    const before = Date.now();
+    migrateOrchestration(sqlStorage(t.db), 20 * 60_000);
+    expect(t.o.getRun("q36")).toMatchObject({ dispatch_tries: 1 });
+    expect(t.o.getRun("q36").claim_by).toBeGreaterThanOrEqual(before + 20 * 60_000);
+    expect(t.o.claimable("q36", "actions")).toMatchObject({ id: "q36" });
+    // Handed over again: the workflow that server started then ends without claiming the run, which the new one
+    // still may.
+    t.db.prepare("UPDATE runs SET dispatch_tries = dispatch_tries + 1 WHERE id = 'q36'").run();
+    const failed: string[] = [];
+    t.o.fail = async (r: { id: string }) => void failed.push(r.id);
+    await t.o.workflowRunCompleted(
+      { full_name: "acme/infra", id: 1, default_branch: "main" },
+      {
+        id: 99, display_title: "tofugraph acme/q36", path: `.github/workflows/${t.o.central().workflow}`, event: "workflow_dispatch",
+        head_branch: "main", head_repository: { full_name: "acme/infra" }, conclusion: "cancelled", html_url: "https://github.com/acme/infra/actions/runs/99",
+      },
+    );
+    expect(failed).toEqual([]);
+    expect(t.o.getRun("q36")).toMatchObject({ status: "waiting" });
   });
 });
