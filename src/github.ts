@@ -192,6 +192,7 @@ export async function handleGitHub(req: Request, url: URL, env: Env): Promise<Re
     if (!Number.isInteger(id) || id <= 0) return page("Missing installation", "<p>GitHub did not say which installation this is.</p>", 400);
     const app = await gitHubApp(env);
     if (!app) return page("No GitHub App", "<p>Run <code>tofugraph github setup</code> first.</p>", 400);
+    if (t.app_id !== app.app_id) return page("Link expired", "<p>The GitHub App was replaced since this link was made. Open the link from <code>tofugraph github install</code> again.</p>", 400);
     if (!app.client_id || !app.client_secret) {
       return page("GitHub App too old", "<p>This GitHub App was created without the sign-in that confirms who links an installation. Replace it with <code>tofugraph github setup --replace</code>.</p>", 409);
     }
@@ -267,11 +268,9 @@ export async function handleGitHub(req: Request, url: URL, env: Env): Promise<Re
     if (typeof confirm !== "string" || !confirm || !bind) return NOT_LINKED();
     const r = await root.completeLink(confirm, await sha256Hex(bind));
     if ("error" in r) return page("Not linked", `<p>The installation was not linked: ${esc(r.error)}. Open the link from <code>tofugraph github install</code> again.</p>`, r.status);
-    try {
-      await env.TENANT.getByName(r.tenant).recordAudit(r.actor, "github.install", String(r.installation_id), `${r.account}, confirmed by github:${r.user}`);
-    } catch (e) {
-      console.error("recording the link of installation", r.installation_id, e);
-    }
+    // The link is in the tenant's audit log before the page says it is done, unless the tenant cannot be reached; then
+    // the root object's alarm sends it later.
+    await root.sendAudit();
     const res = page(
       "Installed",
       `<p>Pull requests in <code>${esc(r.account)}</code> now run for tenant <code>${esc(r.tenant)}</code>. Add the workflow to each repository with <code>tofugraph github workflow</code>, and describe its projects in <code>.tofugraph.yml</code>.</p>`,

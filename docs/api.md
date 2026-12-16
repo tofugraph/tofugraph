@@ -42,8 +42,9 @@ a minute, because lookups are cached.
 
 A tenant key limited to some states reaches only those states, and only
 their pull request runs. It cannot read or change the tenant's retention or
-pull request settings, list its agents, install the GitHub App or read the
-audit log, because those cover every state. An admin key limited to some states sees, creates
+pull request settings, list its agents, install the GitHub App, read its
+installations or workflow file, or read the audit log, because those cover
+every state. An admin key limited to some states sees, creates
 and deletes only keys limited to states within its own: each of their globs
 must be one of its globs, or a plain state name that one of them matches.
 It cannot create agent keys.
@@ -88,14 +89,14 @@ It cannot create agent keys.
 | `GET /tenants/{t}/github` | admin | the GitHub App and the tenant's installations |
 | `POST /tenants/{t}/github/install` `{account}` | admin | a link that installs the App on a GitHub account for the tenant |
 | `GET /tenants/{t}/github/workflow` | admin | the workflow file for repositories |
-| `GET /tenants/{t}/runs[?repo=&pr=&limit=]`, `GET /tenants/{t}/runs/{id}` | viewer | pull request runs, newest first, with the `state` and `workspace` each runs on |
+| `GET /tenants/{t}/runs[?repo=&pr=&limit=]`, `GET /tenants/{t}/runs/{id}` | viewer | pull request runs, newest first, with the `state` and `workspace` each runs on; a list leaves out each run's `output`, which reading the run gives |
 | `GET, HEAD /runner.js` | none | the runner that pull request jobs run with `node`, as JavaScript with its dependencies bundled; the `x-tofugraph-sha256` header gives its SHA-256 and `x-tofugraph-version` the server version |
 | `POST /tenants/{t}/runs/{id}/claim` `{protocol, log_url}` | GitHub OIDC token or agent key | claim a run; returns a run token, how often to send heartbeats (`heartbeat_seconds`), and for an agent a read-only GitHub token and tarball URL for the run's commit; a runner whose `protocol` is older than the server's gets 426 |
 | `GET /agent/runs` | agent key | the runs waiting for this agent |
 | `GET /agent/connect` | agent key | a WebSocket on which the server sends `{"type": "runs", "runs": [...]}` as runs are queued; send `ping` to keep it open |
 | `GET /tenants/{t}/agents` | viewer | the tenant's agents: open connections, runs in progress, last seen |
 | `POST /tenants/{t}/runs/{id}/heartbeat`, `POST /tenants/{t}/runs/{id}/report` | the run's token | keep a run alive, report its result |
-| `GET /github`, `POST /github/setup` `{name, org, public}` | root | the GitHub App; a link that creates it |
+| `GET /github`, `POST /github/setup` `{name, org, public, replace}` | root | the GitHub App; a link that creates it, or with `replace` one that replaces the App this server has |
 
 ### Transaction owners
 

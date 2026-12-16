@@ -104,6 +104,8 @@ export class Harness {
     ({ mf: this.mf, url: this.url } = await startServer({ TOFUGRAPH_GITHUB_URL: gh, TOFUGRAPH_GITHUB_API_URL: gh, TOFUGRAPH_GITHUB_OIDC_ISSUER: gh, ...vars }));
     expect((await this.api("POST", "/api/v1/tenants", ROOT_KEY, { name: "acme" })).status).toBe(201);
     this.adminKey = (await this.api<{ secret: string }>("POST", "/api/v1/tenants/acme/keys", ROOT_KEY, { name: "admin", role: "admin" })).body.secret;
+    // Pull requests of acme/infra may use the tenant's states.
+    expect((await this.api("PUT", "/api/v1/tenants/acme/orchestration", this.adminKey, { repos: ["acme/infra"] })).status).toBe(200);
   }
 
   async stop(): Promise<void> {

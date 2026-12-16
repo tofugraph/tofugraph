@@ -25,6 +25,8 @@ export interface FakePull {
   base?: string;
   /** The repository (owner/name); the installation's first one unless set. */
   repo?: string;
+  /** The commit a merge made. */
+  mergeCommit?: string;
 }
 
 export interface FakeRepo {
@@ -74,7 +76,10 @@ export class FakeGitHub {
   permissions = new Map<string, string>();
   /** Members of each team, by "org/slug". */
   teams = new Map<string, Set<string>>();
-  statuses: { sha: string; context: string; state: string; description: string }[] = [];
+  /** Commit statuses, oldest first; creator is who set each, the App's bot user for those the App set. */
+  statuses: { sha: string; context: string; state: string; description: string; creator?: string }[] = [];
+  /** Check runs by commit. */
+  checkRuns = new Map<string, { name: string; status: string; conclusion: string | null }[]>();
   comments = new Map<number, { id: number; issue: number; body: string }>();
   dispatches: Dispatch[] = [];
   onDispatch: (d: Dispatch) => void = () => undefined;
@@ -133,6 +138,7 @@ export class FakeGitHub {
       state: p.state ?? "open",
       merged: !!p.merged,
       merged_by: p.merged && p.mergedBy ? { login: p.mergedBy } : null,
+      merge_commit_sha: p.merged ? (p.mergeCommit ?? null) : null,
       mergeable: p.mergeable,
       head: { sha: p.sha, ref: p.ref, repo: { full_name: p.fork ? "mallory/infra" : repo.full_name } },
       base: { ref: p.base ?? "main", repo },
@@ -241,7 +247,7 @@ export class FakeGitHub {
       const p = this.pulls.get(Number(r[1]));
       if (!p || this.repoOf(p) !== repo) return this.send(res, 404, { message: "Not Found" });
       if (r[2] === "/files") return this.send(res, 200, page > 1 ? [] : p.files.map((f) => ({ filename: f })));
-      if (r[2] === "/reviews") return this.send(res, 200, page > 1 ? [] : p.reviews.map((x) => ({ user: { login: x.user }, state: x.state, commit_id: x.commit ?? p.sha, author_association: x.association ?? "COLLABORATOR" })));
+      if (r[2] === "/reviews") return this.send(res, 200, this.page(p.reviews.map((x) => ({ user: { login: x.user }, state: x.state, commit_id: x.commit ?? p.sha, author_association: x.association ?? "COLLABORATOR" })), page));
       return this.send(res, 200, this.pullJson(p));
     }
     if (rest === "/collaborators") {
@@ -250,10 +256,14 @@ export class FakeGitHub {
     }
     if ((r = /^\/collaborators\/([^/]+)\/permission$/.exec(rest))) return this.send(res, 200, { permission: this.permissions.get(r[1]!) ?? "read" });
     if ((r = /^\/commits\/([^/]+)\/status$/.exec(rest))) return this.send(res, 200, { statuses: this.latestStatuses(r[1]!) });
-    if ((r = /^\/commits\/([^/]+)\/check-runs$/.exec(rest))) return this.send(res, 200, { check_runs: [] });
+    if ((r = /^\/commits\/([^/]+)\/statuses$/.exec(rest))) {
+      const all = this.statuses.filter((x) => x.sha === r![1]).reverse();
+      return this.send(res, 200, this.page(all.map((x) => ({ context: x.context, state: x.state, description: x.description, creator: { login: x.creator ?? "someone" } })), page));
+    }
+    if ((r = /^\/commits\/([^/]+)\/check-runs$/.exec(rest))) return this.send(res, 200, { check_runs: this.page(this.checkRuns.get(r[1]!) ?? [], page) });
     if ((r = /^\/statuses\/([^/]+)$/.exec(rest)) && m === "POST") {
       const b = JSON.parse(body) as { state: string; context: string; description: string };
-      this.statuses.push({ sha: r[1]!, ...b });
+      this.statuses.push({ sha: r[1]!, ...b, creator: "tofugraph-test[bot]" });
       return this.send(res, 201, {});
     }
     if ((r = /^\/issues\/(\d+)\/comments$/.exec(rest)) && m === "POST") {
@@ -277,9 +287,14 @@ export class FakeGitHub {
     return this.send(res, 404, { message: `Not Found: ${m} ${path}` });
   }
 
+  /** One page of 100 of a list. */
+  private page<T>(all: T[], page: number): T[] {
+    return all.slice((page - 1) * 100, page * 100);
+  }
+
   latestStatuses(sha: string) {
     const out = new Map<string, { context: string; state: string; description: string }>();
-    for (const s of this.statuses) if (s.sha === sha) out.set(s.context, s);
+    for (const s of this.statuses) if (s.sha === sha) out.set(s.context, { context: s.context, state: s.state, description: s.description });
     return [...out.values()];
   }
 
