@@ -1128,6 +1128,15 @@ export class Orchestrator {
     // Settings not read at this head, as when handling its push was cut short after the head was recorded, leave
     // this head's plans, projects and autoplan to do: the head is handled as a new one.
     const moved = up.moved || again || this.config(pull)?.sha !== pull.head_sha;
+    // A head handled anew while its settings are recorded as read at it, as when the pull request is reopened at the
+    // same commit, counts as not read at it until its plans are recorded again, in the step that records it as open:
+    // should reading them fail, or this object stop first, the next event or command for the head handles it as a new
+    // one, instead of finding it handled without its plans.
+    const stored = moved ? this.config(pull) : null;
+    if (stored?.sha === pull.head_sha) {
+      delete stored.sha;
+      pull.config = JSON.stringify(stored);
+    }
     if (pull.fork) {
       pull.note = "Pull requests from forks are not planned.";
       this.savePull(pull);
