@@ -95,7 +95,8 @@ describe.skipIf(!BIN)("webhook deliveries", () => {
     expect(plan!.status, plan!.error ?? "").toBe("succeeded");
     const dispatched = gh.dispatches.length;
     gh.failDispatches = 3;
-    Object.assign(gh.pulls.get(4)!, { state: "closed", merged: true, mergedBy: "carol" });
+    gh.configs.set("merge-w4", onMerge);
+    Object.assign(gh.pulls.get(4)!, { state: "closed", merged: true, mergedBy: "carol", mergeCommit: "merge-w4" });
     await gh.webhook(h.url, "pull_request", gh.pullEvent("closed", 4));
     await until("the apply waiting to be dispatched again", async () => (await h.runsOf(4)).some((r) => r.command === "apply" && r.status === "waiting"));
     // While it waits, a reviewer with write access requests changes.
@@ -108,5 +109,6 @@ describe.skipIf(!BIN)("webhook deliveries", () => {
     expect(await h.state()).toMatchObject({ "terraform_data.a": "a1" });
     gh.failDispatches = 0;
     gh.configs.delete("main");
+    gh.configs.delete("merge-w4");
   });
 });

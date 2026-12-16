@@ -30,6 +30,7 @@ import {
 import { planHasChanges, renderComment, statuses, tail, type CommentInput, type HeldTx, type PlanSummary, type ProjectView, type RunStatus, type RunView } from "../lib/orch/render";
 import { slimPayload } from "../lib/orch/events";
 import { heartbeatEvery, MIN_RUNNER_PROTOCOL } from "../lib/orch/protocol";
+import { checksProblem, MAX_CHECKS, type CheckRun, type CommitStatus } from "../lib/orch/checks";
 import type { GitHubApp } from "./root";
 
 export const ORCH_SCHEMA = `
@@ -66,6 +67,7 @@ const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["runs", "state", "TEXT"],
   ["runs", "dispatch_tries", "INTEGER NOT NULL DEFAULT 0"],
   ["runs", "protocol", "INTEGER"],
+  ["runs", "policy", "TEXT"],
 ];
 
 /** Adds the columns that are missing. Returns them, as "table.column". */
@@ -81,6 +83,10 @@ export function migrateOrchestration(sql: SqlStorage): Set<string> {
   // The state a run is on, so that runs can be listed by state without reading each run.
   sql.exec("UPDATE runs SET state = json_extract(project_json, '$.state') WHERE state IS NULL");
   sql.exec("CREATE INDEX IF NOT EXISTS runs_by_state ON runs (state, created_at)");
+  // The states that have runs, so that a list of runs limited to some states does not read every run to find them.
+  const listed = sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'run_states'").toArray().length > 0;
+  sql.exec("CREATE TABLE IF NOT EXISTS run_states (state TEXT PRIMARY KEY)");
+  if (!listed) sql.exec("INSERT OR IGNORE INTO run_states (state) SELECT DISTINCT state FROM runs WHERE state IS NOT NULL");
   return added;
 }
 
@@ -213,6 +219,12 @@ export interface RunRow {
   dispatch_tries: number;
   /** The runner protocol of the runner that claimed the run; null for runs claimed before it was recorded. */
   protocol: number | null;
+  /**
+   * The digest of the settings that decide how the pull request applies, as
+   * they were when the run was queued (see policyDigest); null for runs
+   * queued before it was recorded, or under settings the head chose.
+   */
+  policy: string | null;
   [k: string]: SqlStorageValue;
 }
 
@@ -255,6 +267,8 @@ interface PullPayload {
   state: string;
   merged?: boolean;
   merged_by?: { login: string } | null;
+  /** For a merged pull request, the commit the merge made on the base branch. */
+  merge_commit_sha?: string | null;
   head: { sha: string; ref: string; repo: { full_name: string } | null };
   base: { ref: string; repo: { full_name: string; id: number } };
 }
@@ -351,6 +365,8 @@ export class Orchestrator {
   private app: { app: GitHubApp; key: CryptoKey; exp: number } | null = null;
   /** When the alarm this object last set goes off; null when unknown. */
   private armed: number | null = null;
+  /** The columns of runs that lists read: all but the output. */
+  private listColumns: string | null = null;
   private tokens = new Map<number, { token: string; exp: number }>();
 
   constructor(
@@ -502,8 +518,14 @@ export class Orchestrator {
     if (e.name === "pull_request") {
       const pr = p.pull_request as PullPayload;
       const action = p.action as string;
-      if (["opened", "reopened", "synchronize"].includes(action)) await this.refresh(installation, repo, pr, "autoplan", action === "reopened" || retry);
-      else if (action === "closed") await this.closed(installation, repo, pr, last);
+      if (["opened", "reopened", "synchronize"].includes(action)) {
+        // Deliveries can arrive late and out of order: the pull request is read as it is now, so an old event
+        // cannot move it back to an older commit and discard the plans of a newer one.
+        const live = await (await this.gh(installation)).json<PullPayload>("GET", `/repos/${repo.full_name}/pulls/${pr.number}`);
+        // Closed or merged since: its "closed" event decides what happens.
+        if (live.state !== "open" || live.merged) return;
+        await this.refresh(installation, repo, live, "autoplan", action === "reopened" || retry);
+      } else if (action === "closed") await this.closed(installation, repo, pr, last);
     } else if (e.name === "issue_comment" && p.action === "created") {
       const issue = p.issue as { number: number; pull_request?: unknown };
       const comment = p.comment as { body: string; user: { login: string; type: string } };
@@ -597,36 +619,61 @@ export class Orchestrator {
   }
 
   /**
+   * The default branch's policy right after a merge, read at the commit the
+   * merge made. The settings read while the pull request was open are the
+   * default branch's as they were then; a change to the default branch since
+   * is in this commit too. The pull request's own changes to the file are
+   * as well, so this only adds to what was read before: the merge applies
+   * only if both say to apply on merge, and must meet the requirements of
+   * both.
+   */
+  private async mergedPolicy(gh: GitHub, pull: PullRow, pr: PullPayload): Promise<{ require: RepoConfig["require"] } | { error: string }> {
+    if (!pr.merge_commit_sha) return { error: "GitHub did not say which commit the merge made." };
+    const central = this.central();
+    let c: { apply: ApplyMode; require: RepoConfig["require"] };
+    try {
+      const res = await gh.request("GET", `/repos/${pull.repo}/contents/${CONFIG_FILE}?ref=${pr.merge_commit_sha}`, undefined, "application/vnd.github.raw+json");
+      c = parseRepoConfig(await res.text(), central);
+    } catch (e) {
+      if (e instanceof GitHubError && e.status === 404) c = { apply: central.apply, require: central.require };
+      else if (e instanceof ConfigError) return { error: `after the merge, the default branch's ${CONFIG_FILE} is invalid: ${e.message}` };
+      else throw e;
+    }
+    if (c.apply !== "on_merge") return { error: `after the merge, the default branch's ${CONFIG_FILE} does not apply on merge.` };
+    return { require: c.require };
+  }
+
+  /**
    * Refuses projects on states the repository may not name. With repo_states
    * entries that match the repository, its projects must be on states they
    * allow. Once the tenant has any repo_states entry, a repository that no
-   * entry matches may name none. Without entries, any state the tenant
-   * allows, but only while no other repository has pull requests in this
-   * tenant: then each repository needs its entry, so that write access to
-   * one repository is not access to the states of all.
+   * entry matches may name none. Without entries, a repository may use any
+   * state the tenant allows only when the tenant's repos setting names that
+   * one repository, without wildcards: the installation may cover other
+   * repositories, and write access to one of them must not be access to the
+   * states of all.
    */
   private checkStates(central: CentralConfig, repo: string, projects: Project[]): void {
     const allowed = repoStateGlobs(central, repo);
     const listed = Object.keys(central.repo_states).length > 0;
-    const shared = allowed === null && !listed && this.sql.exec("SELECT 1 FROM pulls WHERE repo != ? LIMIT 1", repo).toArray().length > 0;
+    const only = central.repos.length === 1 && !/[*?]/.test(central.repos[0]!) && central.repos[0]!.toLowerCase() === repo.toLowerCase();
     for (const p of projects) {
       if (!stateAllowed(central, p.state)) throw new ConfigError(`project ${p.name}: state ${p.state} is not allowed in this tenant`);
       if (allowed === null && listed) throw new ConfigError(`project ${p.name}: the tenant's repo_states setting names no states for ${repo}`);
+      if (allowed === null && !only) {
+        throw new ConfigError(`project ${p.name}: the tenant's repo_states setting must name the states ${repo} may use, or its repos setting must name ${repo} alone`);
+      }
       if (allowed && !allowed.some((g) => globRegex(g).test(p.state))) {
         throw new ConfigError(`project ${p.name}: state ${p.state} is not one of the states the tenant's repo_states setting allows for ${repo}`);
-      }
-      if (shared) {
-        throw new ConfigError(`project ${p.name}: this tenant has pull requests from more than one repository, so its repo_states setting must name the states ${repo} may use`);
       }
     }
   }
 
   /**
    * Why the tenant's settings, as they are now, refuse running these
-   * projects of a repository, or null. The settings can change, and other
-   * repositories can start sending pull requests, after a pull request's
-   * configuration was read, so each run is checked again when it is
-   * dispatched and when it is claimed.
+   * projects of a repository, or null. The settings can change after a pull
+   * request's configuration was read, so each run is checked again when it
+   * is dispatched and when it is claimed.
    */
   private runRefusal(repo: string, projects: Project[]): string | null {
     const central = this.central();
@@ -651,6 +698,32 @@ export class Orchestrator {
     const central = this.central();
     if (!central.apply_modes.includes(cfg.apply)) return `the tenant no longer allows the apply mode ${cfg.apply}; allowed: ${central.apply_modes.join(", ")}.`;
     return this.runRefusal(pull.repo, projects);
+  }
+
+  /**
+   * The digest of everything that decides whether and how a pull request's
+   * plans apply: the runner, apply mode and requirements of its stored
+   * configuration, and the tenant's requirements, apply teams, apply modes
+   * and runners. A plan applies only while the digest is the one it was
+   * planned under, and an apply run starts only while it is the one the
+   * apply was approved under, so a change to any of them needs a new plan
+   * or a new approval. null for a configuration whose policy the head chose.
+   */
+  private async policyDigest(cfg: StoredConfig): Promise<string | null> {
+    if (cfg.policy !== POLICY) return null;
+    const c = this.central();
+    const sorted = (xs: readonly string[]) => [...new Set(xs)].sort();
+    return sha256Hex(
+      JSON.stringify({
+        policy: POLICY,
+        runner: cfg.runner,
+        apply: cfg.apply,
+        require: sorted([...cfg.require, ...c.require]),
+        apply_teams: sorted(c.apply_teams),
+        apply_modes: sorted(c.apply_modes),
+        runners: sorted(c.runners),
+      }),
+    );
   }
 
   /** The repository's default branch: from the webhook that recorded the pull request, else from GitHub. */
@@ -765,19 +838,34 @@ export class Orchestrator {
   private async closed(installation: number, repo: Repo, pr: PullPayload, last: boolean): Promise<void> {
     const cur = this.pull(repo.full_name, pr.number);
     if (!cur) return;
+    // A late delivery of the event that closed a pull request that was reopened since changes nothing. When GitHub
+    // cannot say on the last try, the event is taken as it is, so the plans are not left open.
+    let live: PullPayload | null = null;
+    try {
+      live = await (await this.gh(installation)).json<PullPayload>("GET", `/repos/${repo.full_name}/pulls/${pr.number}`);
+    } catch (e) {
+      if (!last && !permanentFailure(e)) throw e;
+    }
+    if (live && live.state === "open" && !live.merged) return;
     const { pull } = this.upsertPull(installation, repo, pr);
     const cfg = this.config(pull);
     if (pr.merged && cfg?.apply === "on_merge") {
       const planned = this.views(pull).filter((v) => v.plan?.status === "succeeded" && planHasChanges(v.plan.summary) && !v.apply);
       const notes: string[] = [];
+      const policy = await this.policyDigest(cfg);
       let ready = planned;
-      if (planned.length && cfg.policy !== POLICY) {
+      if (planned.length && !policy) {
         ready = [];
         notes.push(`Nothing was applied on merge, because this pull request's settings were read before the default branch decided how it applies. Apply ${planned.map((v) => v.name).join(", ")} from a new pull request.`);
       }
       const legacy = ready.filter((v) => !this.frozenPlan(pull, v.plan!.tx_id)).map((v) => v.name);
       ready = ready.filter((v) => this.frozenPlan(pull, v.plan!.tx_id));
       if (legacy.length) notes.push(`These projects were not applied on merge, because they were planned before plans were frozen for their apply: ${legacy.join(", ")}. Apply them from a new pull request.`);
+      const stale = ready.filter((v) => this.planPolicy(pull, v.plan!.tx_id) !== policy).map((v) => v.name);
+      ready = ready.filter((v) => this.planPolicy(pull, v.plan!.tx_id) === policy);
+      if (stale.length) {
+        notes.push(`These projects were not applied on merge, because how this pull request applies changed after they were planned: ${stale.join(", ")}. Apply them from a new pull request.`);
+      }
       pull.note = notes.join("\n\n") || null;
       this.savePull(pull);
       if (ready.length) {
@@ -791,7 +879,13 @@ export class Orchestrator {
           if (refusal) why = [refusal];
           else if (!merger) why = ["GitHub did not say who merged it."];
           else if (teams.length && !(await this.inTeams(gh, teams, merger))) why = [`@${merger} merged it and is not a member of ${teams.join(" or ")}.`];
-          else why = await this.requirements(gh, pull, cfg, true);
+          else {
+            const after = await this.mergedPolicy(gh, pull, pr);
+            if ("error" in after) why = [after.error];
+            else why = await this.requirements(gh, pull, { ...cfg, require: [...new Set([...cfg.require, ...after.require])] }, true);
+          }
+          // The tenant's settings can change while GitHub is asked; what was checked must be what applies.
+          if (!why.length && (await this.policyDigest(cfg)) !== policy) why = ["the tenant's settings changed while the merge was checked."];
         } catch (e) {
           // The delivery is tried again while it can be; after that, what could not be checked is not applied.
           if (!last && !permanentFailure(e)) throw e;
@@ -799,7 +893,7 @@ export class Orchestrator {
         }
         if (!why.length) {
           this.audit(`github:${merger}`, "pull.apply", `${pull.repo}#${pull.number}`, `on merge: ${ready.map((v) => v.name).join(", ")}`);
-          await this.startApplies(pull, ready.map((v) => v.name), merger!);
+          await this.startApplies(pull, ready.map((v) => v.name), merger!, policy!);
           await this.publish(pull);
           return;
         }
@@ -823,9 +917,8 @@ export class Orchestrator {
     const pr = await gh.json<PullPayload & { mergeable: boolean | null }>("GET", `/repos/${repo.full_name}/pulls/${number}`);
     if (pr.state !== "open") return;
     const known = this.pull(repo.full_name, number);
-    // A configuration stored before the default branch decided how pull requests apply is read again.
-    const legacy = !!known?.config && this.config(known)!.policy !== POLICY;
-    if (!known || known.head_sha !== pr.head.sha || legacy) await this.refresh(installation, repo, pr, "autoplan");
+    const fresh = !known || known.head_sha !== pr.head.sha;
+    if (fresh) await this.refresh(installation, repo, pr, "autoplan");
     const pull = this.pull(repo.full_name, number);
     if (!pull) return;
     if ("error" in parsed) {
@@ -849,6 +942,25 @@ export class Orchestrator {
     };
     const perm = await this.permission(gh, pull.repo, user);
     if (perm !== "admin" && perm !== "write") return refuse("it needs write access to the repository.");
+    if (!fresh && (cmd.name === "plan" || cmd.name === "apply")) {
+      // The default branch's settings, and through them how this pull request applies, may have changed since
+      // they were read: a plan or apply goes by them as they are now.
+      const had = pull.config !== null;
+      let now: RepoConfig | null;
+      try {
+        now = await this.loadConfig(gh, pull);
+      } catch (e) {
+        if (!(e instanceof Stale)) throw e;
+        this.savePull(pull);
+        return;
+      }
+      if (now && !had) {
+        // Settings that were invalid until now listed no changed projects.
+        const files = await this.changedFiles(gh, pull);
+        pull.projects = JSON.stringify(now.projects.filter((p) => projectMatches(p, files)).map((p) => p.name));
+      }
+      this.savePull(pull);
+    }
     const cfg = this.config(pull);
     if (!cfg) return refuse(pull.config_error ? "the configuration is invalid." : `the repository has no ${CONFIG_FILE}.`);
     pull.note = null;
@@ -888,6 +1000,10 @@ export class Orchestrator {
     if (!todo.length) return refuse("there is nothing to apply.");
     const unfrozen = todo.filter((v) => !this.frozenPlan(pull, v.plan!.tx_id)).map((v) => v.name);
     if (unfrozen.length) return refuse(`these projects were planned before plans were frozen for their apply; plan them again: ${unfrozen.join(", ")}.`);
+    const policy = await this.policyDigest(cfg);
+    if (!policy) return refuse(`this pull request's settings were read before the default branch decided how it applies; comment \`tofugraph plan\` to read them again.`);
+    const stale = todo.filter((v) => this.planPolicy(pull, v.plan!.tx_id) !== policy).map((v) => v.name);
+    if (stale.length) return refuse(`how this pull request applies changed since these projects were planned, in the default branch's ${CONFIG_FILE} or the tenant's settings; plan them again: ${stale.join(", ")}.`);
     // An apply runs once per plan: one that may have changed resources must be committed or discarded first.
     const held = new Set((await this.refreshHeld(pull)).held.map((h) => h.tx_id));
     const again = todo.filter((v) => held.has(v.plan!.tx_id!)).map((v) => v.name);
@@ -896,9 +1012,11 @@ export class Orchestrator {
     if (teams.length && !(await this.inTeams(gh, teams, user))) return refuse(`it needs membership of ${teams.join(" or ")}.`);
     const failed = await this.requirements(gh, pull, cfg, pr.mergeable);
     if (failed.length) return refuse(failed.join(" "));
+    // The tenant's settings can change while GitHub is asked; what was checked must be what applies.
+    if ((await this.policyDigest(cfg)) !== policy) return refuse("the tenant's settings changed while the apply was checked; comment again.");
     this.audit(`github:${user}`, "pull.apply", `${pull.repo}#${pull.number}`, todo.map((v) => v.name).join(", "));
     this.savePull(pull);
-    await this.startApplies(pull, todo.map((v) => v.name), user);
+    await this.startApplies(pull, todo.map((v) => v.name), user, policy);
     await this.publish(pull);
   }
 
@@ -964,7 +1082,10 @@ export class Orchestrator {
     if (require.has("approved")) {
       const reviews = await gh.list<{ user: { login: string } | null; state: string; commit_id?: string }>(
         `/repos/${pull.repo}/pulls/${pull.number}/reviews`,
+        MAX_CHECKS / 100,
       );
+      // A review that was not read may request changes.
+      if (reviews.length >= MAX_CHECKS) return [...out, `The pull request has more than ${MAX_CHECKS} reviews, more than Tofugraph reads.`];
       const latest = new Map<string, (typeof reviews)[number]>();
       for (const r of reviews) if (r.user && ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(r.state)) latest.set(r.user.login, r);
       // An approval counts only for the commit it was given on: what is applied is the head.
@@ -982,16 +1103,12 @@ export class Orchestrator {
     }
     if (require.has("checks")) {
       const sha = pull.head_sha;
-      const combined = await gh.json<{ statuses: { context: string; state: string }[] }>("GET", `/repos/${pull.repo}/commits/${sha}/status`);
-      // Only Tofugraph's own two statuses are left out; any other check counts, whatever its name. Tofugraph's
-      // jobs run on the default branch, so their check runs are not on the pull request's commit.
-      const own = new Set(["tofugraph/plan", "tofugraph/apply"]);
-      const bad = combined.statuses.filter((s) => !own.has(s.context) && s.state !== "success").map((s) => s.context);
-      const runs = await gh.list<{ name: string; status: string; conclusion: string | null }>(`/repos/${pull.repo}/commits/${sha}/check-runs`, 5, "check_runs");
-      for (const r of runs) {
-        if (r.status !== "completed" || !["success", "neutral", "skipped"].includes(r.conclusion ?? "")) bad.push(r.name);
-      }
-      if (bad.length) out.push(`These checks have not passed: ${[...new Set(bad)].join(", ")}.`);
+      const pages = MAX_CHECKS / 100;
+      // Every status with who set it, newest first: the combined status says neither.
+      const statuses = await gh.list<CommitStatus>(`/repos/${pull.repo}/commits/${sha}/statuses`, pages);
+      const runs = await gh.list<CheckRun>(`/repos/${pull.repo}/commits/${sha}/check-runs`, pages, "check_runs");
+      const problem = checksProblem(statuses, runs, `${(await this.gitHubApp()).app.slug}[bot]`);
+      if (problem) out.push(problem);
     }
     return out;
   }
@@ -1011,16 +1128,17 @@ export class Orchestrator {
   }
 
   private putRun(r: RunRow): void {
+    this.sql.exec("INSERT OR IGNORE INTO run_states (state) VALUES (?)", r.state ?? (JSON.parse(r.project_json) as Project).state);
     this.sql.exec(
       `INSERT INTO runs (id, repo, number, project, project_json, command, executor, status, sha, tx_id, token_hash, deadline, gh_run_id, agent, idle_at, log_url,
-         summary, output, error, actor, created_at, started_at, finished_at, plan_sha256, state, dispatch_tries, protocol)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         summary, output, error, actor, created_at, started_at, finished_at, plan_sha256, state, dispatch_tries, protocol, policy)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET status = excluded.status, tx_id = excluded.tx_id, token_hash = excluded.token_hash, deadline = excluded.deadline,
          gh_run_id = excluded.gh_run_id, agent = excluded.agent, idle_at = excluded.idle_at, log_url = excluded.log_url, summary = excluded.summary, output = excluded.output, error = excluded.error,
          started_at = excluded.started_at, finished_at = excluded.finished_at, plan_sha256 = excluded.plan_sha256, dispatch_tries = excluded.dispatch_tries, protocol = excluded.protocol`,
       r.id, r.repo, r.number, r.project, r.project_json, r.command, r.executor, r.status, r.sha, r.tx_id, r.token_hash, r.deadline, r.gh_run_id,
       r.agent, r.idle_at ?? null, r.log_url, r.summary, r.output, r.error, r.actor, r.created_at, r.started_at, r.finished_at, r.plan_sha256 ?? null,
-      r.state ?? (JSON.parse(r.project_json) as Project).state, r.dispatch_tries ?? 0, r.protocol ?? null,
+      r.state ?? (JSON.parse(r.project_json) as Project).state, r.dispatch_tries ?? 0, r.protocol ?? null, r.policy ?? null,
     );
   }
 
@@ -1045,7 +1163,7 @@ export class Orchestrator {
     return { tenant: this.tenant(), state: p.state, workspace: p.workspace };
   }
 
-  private newRun(pull: PullRow, p: Project, command: "plan" | "apply", actor: string, txId: string | null): RunRow {
+  private newRun(pull: PullRow, p: Project, command: "plan" | "apply", actor: string, txId: string | null, policy: string | null): RunRow {
     return {
       id: randomId(9),
       repo: pull.repo,
@@ -1075,16 +1193,23 @@ export class Orchestrator {
       state: p.state,
       dispatch_tries: 0,
       protocol: null,
+      policy,
     };
   }
 
-  /** Queues plan runs. Earlier plans of the same projects are discarded first. */
+  /**
+   * Queues plan runs. Earlier plans of the same projects are discarded
+   * first. Each plan records the settings it was planned under, which must
+   * still hold when it is applied.
+   */
   private async startPlans(pull: PullRow, projects: Project[], actor: string): Promise<void> {
     if (!projects.length) return;
     await this.discardPlans(pull, new Set(projects.map((p) => p.name)), "planned again");
     const applying = this.activeRuns(pull, "apply").length > 0;
+    const cfg = this.config(pull);
+    const policy = cfg ? await this.policyDigest(cfg) : null;
     for (const p of projects) {
-      const r = this.newRun(pull, p, "plan", actor, null);
+      const r = this.newRun(pull, p, "plan", actor, null, policy);
       // A plan waits for the apply to finish, which dispatches it.
       if (applying) r.deadline = null;
       this.putRun(r);
@@ -1093,11 +1218,12 @@ export class Orchestrator {
     this.armAlarm();
   }
 
-  private async startApplies(pull: PullRow, names: string[], actor: string): Promise<void> {
+  /** Queues apply runs, approved under the settings whose digest is policy. */
+  private async startApplies(pull: PullRow, names: string[], actor: string, policy: string): Promise<void> {
     const cfg = this.config(pull)!;
     for (const v of this.views(pull).filter((x) => names.includes(x.name))) {
       const p = cfg.projects.find((x) => x.name === v.name)!;
-      const r = this.newRun(pull, p, "apply", actor, v.plan!.tx_id!);
+      const r = this.newRun(pull, p, "apply", actor, v.plan!.tx_id!, policy);
       this.putRun(r);
       await this.dispatch(pull, r);
     }
@@ -1305,6 +1431,11 @@ export class Orchestrator {
 
   private heldOf(pull: PullRow): HeldTx[] {
     return JSON.parse(pull.held ?? "[]") as HeldTx[];
+  }
+
+  /** The policy digest that the plan run of transaction txId was planned under. */
+  private planPolicy(pull: PullRow, txId: string | null): string | null {
+    return (txId && this.runs(pull).find((x) => x.command === "plan" && x.tx_id === txId)?.policy) || null;
   }
 
   /** Whether the plan run of transaction txId had its plan frozen for an apply. */
@@ -1544,8 +1675,13 @@ export class Orchestrator {
     const p = JSON.parse(r.project_json) as Project;
     // The tenant's settings may have changed since the run was dispatched.
     const cfg = this.config(pull);
-    const refusal =
+    let refusal =
       r.command === "plan" ? this.runRefusal(r.repo, [p]) : cfg ? this.applyRefusal(pull, cfg, [p]) : "the pull request no longer has a valid configuration.";
+    // An apply starts only under the settings it was approved under: requirements or apply teams added since
+    // were not checked for it.
+    if (!refusal && r.command === "apply" && (!r.policy || (await this.policyDigest(cfg!)) !== r.policy)) {
+      refusal = "how this pull request applies changed after the apply was approved; comment `tofugraph apply` again.";
+    }
     if (refusal) {
       await this.fail(r, refusal.replace(/\.$/, ""));
       throw new HttpError(403, refusal);
@@ -2069,7 +2205,11 @@ export class Orchestrator {
 
   // ---- listing ----------------------------------------------------------------------
 
-  /** Runs, newest first. With states, only the runs of states matching one of those globs. */
+  /**
+   * Runs, newest first, without their output, which a list of hundreds of
+   * runs could not hold; reading one run has it. With states, only the runs
+   * of states matching one of those globs.
+   */
   listRuns(q: { repo?: string | null; number?: number; limit: number; states?: readonly string[] | null }): RunRow[] {
     const where: string[] = [];
     const args: SqlStorageValue[] = [];
@@ -2085,14 +2225,20 @@ export class Orchestrator {
       // The states that have runs are few; match them against the globs here, and let SQLite pick their runs.
       const states = q.states;
       const names = this.sql
-        .exec<{ state: string }>("SELECT DISTINCT state FROM runs")
+        .exec<{ state: string }>("SELECT state FROM run_states")
         .toArray()
         .map((r) => r.state)
         .filter((n) => states.some((g) => globMatch(g, n)));
       where.push("state IN (SELECT value FROM json_each(?))");
       args.push(JSON.stringify(names));
     }
-    const sql = `SELECT * FROM runs ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY created_at DESC LIMIT ?`;
+    this.listColumns ??= this.sql
+      .exec<{ name: string }>("PRAGMA table_info(runs)")
+      .toArray()
+      .map((c) => c.name)
+      .filter((n) => n !== "output")
+      .join(", ");
+    const sql = `SELECT ${this.listColumns}, NULL AS output FROM runs ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY created_at DESC LIMIT ?`;
     return this.sql.exec<RunRow>(sql, ...args, Math.max(0, q.limit)).toArray();
   }
 }

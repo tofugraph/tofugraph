@@ -14,7 +14,12 @@ CREATE TABLE IF NOT EXISTS github_app (id INTEGER PRIMARY KEY CHECK (id = 1), ap
   html_url TEXT NOT NULL, public_url TEXT NOT NULL, private_key BLOB NOT NULL, webhook_secret BLOB NOT NULL, created_at INTEGER NOT NULL, created_by TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS installations (id INTEGER PRIMARY KEY, tenant TEXT NOT NULL, account TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS tickets (hash TEXT PRIMARY KEY, kind TEXT NOT NULL, data TEXT NOT NULL, expires_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS audit_outbox (ref TEXT PRIMARY KEY, tenant TEXT NOT NULL, time INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL,
+  target TEXT NOT NULL, detail TEXT NOT NULL);
 `;
+
+/** How soon sending the audit outbox is tried again after it failed. */
+const AUDIT_RETRY = 60_000;
 
 /** The GitHub App, with its secrets opened. */
 export interface GitHubApp {
@@ -155,8 +160,9 @@ export class RootDO extends DurableObject<Env> {
          client_id = excluded.client_id, client_secret = excluded.client_secret, created_at = excluded.created_at, created_by = excluded.created_by`,
       app.app_id, app.slug, app.owner, app.html_url, app.public_url, key, secret, app.client_id, clientSecret, Date.now(), actor,
     );
-    // Installations belong to the App; a new App starts without any.
+    // Installations belong to the App; a new App starts without any, and links made for the old one stop working.
     this.sql.exec("DELETE FROM installations");
+    this.sql.exec("DELETE FROM tickets WHERE kind IN ('install', 'authorize', 'confirm')");
     return { ok: true };
   }
 
@@ -203,6 +209,7 @@ export class RootDO extends DurableObject<Env> {
     const hash = await sha256Hex(confirm);
     const now = Date.now();
     let out!: { tenant: string; account: string; user: string; actor: string; installation_id: number } | { error: string; status: number };
+    let linked = false;
     this.ctx.storage.transactionSync(() => {
       const c = this.sql.exec<{ data: string; expires_at: number }>("SELECT data, expires_at FROM tickets WHERE hash = ? AND kind = 'confirm'", hash).toArray()[0];
       if (!c || c.expires_at < now) return void (out = { error: "this link has expired", status: 400 });
@@ -212,15 +219,44 @@ export class RootDO extends DurableObject<Env> {
       if (!app || app.app_id !== d.app_id) return void (out = { error: "the GitHub App was replaced since you signed in", status: 409 });
       const i = this.sql.exec<{ data: string; expires_at: number }>("SELECT data, expires_at FROM tickets WHERE hash = ? AND kind = 'install'", d.install).toArray()[0];
       if (!i || i.expires_at < now) return void (out = { error: "this link has expired", status: 400 });
-      const t = JSON.parse(i.data) as { tenant: string; actor: string; account: string };
+      const t = JSON.parse(i.data) as { tenant: string; actor: string; account: string; app_id?: number };
+      if (t.app_id !== d.app_id) return void (out = { error: "the GitHub App was replaced since this link was made", status: 409 });
       if (t.account.toLowerCase() !== d.account.toLowerCase()) return void (out = { error: "this link is for another account", status: 403 });
       const cur = this.sql.exec<{ tenant: string }>("SELECT tenant FROM installations WHERE id = ?", d.installation_id).toArray()[0];
       if (cur && cur.tenant !== t.tenant) return void (out = { error: `this installation already belongs to tenant ${cur.tenant}`, status: 409 });
       if (!cur) this.sql.exec("INSERT INTO installations (id, tenant, account, created_at) VALUES (?, ?, ?, ?)", d.installation_id, t.tenant, d.account, now);
       this.sql.exec("DELETE FROM tickets WHERE hash IN (?, ?)", hash, d.install);
+      // The link is recorded in the tenant's audit log through the outbox, which is kept with the link itself.
+      this.sql.exec(
+        "INSERT OR IGNORE INTO audit_outbox (ref, tenant, time, actor, action, target, detail) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        `root/github.install/${hash}`, t.tenant, now, t.actor, "github.install", String(d.installation_id), `${d.account}, confirmed by github:${d.user}`,
+      );
+      linked = true;
       out = { tenant: t.tenant, account: d.account, user: d.user, actor: t.actor, installation_id: d.installation_id };
     });
+    // Set before the outbox is sent, so that a failure or a restart while it is sent leaves the alarm to send it.
+    if (linked) this.ctx.storage.setAlarm(Date.now() + AUDIT_RETRY).catch((e: unknown) => console.error("setting the alarm", e));
     return out;
+  }
+
+  /** Sends the audit outbox to the tenants' audit logs, in the order recorded. The alarm tries again after a failure. */
+  async sendAudit(): Promise<void> {
+    try {
+      for (const r of this.sql
+        .exec<{ ref: string; tenant: string; time: number; actor: string; action: string; target: string; detail: string }>("SELECT * FROM audit_outbox ORDER BY rowid")
+        .toArray()) {
+        // The ref is stable, so a record sent twice is kept once.
+        await this.env.TENANT.getByName(r.tenant).recordAudits([{ ref: r.ref, time: r.time, actor: r.actor, action: r.action, target: r.target, detail: r.detail }]);
+        this.sql.exec("DELETE FROM audit_outbox WHERE ref = ?", r.ref);
+      }
+    } catch (e) {
+      console.error("sending audit events", e);
+      await this.ctx.storage.setAlarm(Date.now() + AUDIT_RETRY);
+    }
+  }
+
+  override async alarm(): Promise<void> {
+    await this.sendAudit();
   }
 
   async installationTenant(id: number): Promise<string | null> {

@@ -121,6 +121,9 @@ describe("keys limited to some states", () => {
       ["GET", "/api/v1/tenants/acme/retention"],
       ["GET", "/api/v1/tenants/acme/orchestration"],
       ["GET", "/api/v1/tenants/acme/agents"],
+      // So are the tenant's GitHub installations and workflow file, which cover all its repositories.
+      ["GET", "/api/v1/tenants/acme/github"],
+      ["GET", "/api/v1/tenants/acme/github/workflow"],
     ] as [string, string, unknown?][]) {
       const r = await call(method, path, k, body);
       expect(r.status, `${method} ${path}: ${r.text}`).toBe(403);

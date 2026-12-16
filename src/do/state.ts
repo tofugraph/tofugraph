@@ -183,6 +183,8 @@ export class StateDO extends DurableObject<Env> {
   private queue: Promise<unknown> = Promise.resolve();
   /** Set when an action was put in the audit outbox, until it is sent. */
   private auditPending = false;
+  /** When the alarm that outbox set goes off; null when it set none since the object started or the alarm last ran. */
+  private auditAlarm: number | null = null;
   private auditSending: Promise<void> | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -1612,6 +1614,13 @@ export class StateDO extends DurableObject<Env> {
       randomId(16), ref.tenant, `${ref.state}/${ref.workspace}`, Date.now(), c?.actor ?? "retention", action, detail.slice(0, 1000),
     );
     this.auditPending = true;
+    // The alarm is set with the record, not after the attempt to send it, so that a restart while it is being sent
+    // cannot leave it behind. Once it is sent, the alarm finds nothing to send.
+    const at = Date.now() + this.nextAlarmDelay();
+    if (this.auditAlarm === null || this.auditAlarm < Date.now() || this.auditAlarm > at) {
+      this.auditAlarm = at;
+      this.ctx.storage.setAlarm(at).catch((e: unknown) => console.error("setting the alarm", e));
+    }
   }
 
   /** Sends the audit outbox to the tenant, one sending at a time. After a failure the alarm tries again. */
@@ -1627,7 +1636,7 @@ export class StateDO extends DurableObject<Env> {
     try {
       for (;;) {
         const rows = this.sql
-          .exec<{ id: string; tenant: string; target: string; time: number; actor: string; action: string; detail: string }>("SELECT * FROM audit_outbox ORDER BY time, id LIMIT 50")
+          .exec<{ id: string; tenant: string; target: string; time: number; actor: string; action: string; detail: string }>("SELECT * FROM audit_outbox ORDER BY rowid LIMIT 50")
           .toArray();
         if (!rows.length) return;
         // A state object belongs to one tenant.
@@ -1664,6 +1673,7 @@ export class StateDO extends DurableObject<Env> {
   }
 
   override async alarm(): Promise<void> {
+    this.auditAlarm = null;
     await this.sendAudit();
     const now = Date.now();
     for (const t of this.sql.exec<{ id: string }>("SELECT id FROM transactions WHERE status = 'open' AND expires_at <= ?", now).toArray()) {
@@ -1688,7 +1698,6 @@ export class StateDO extends DurableObject<Env> {
     await this.ctx.storage.setAlarm(Date.now() + this.nextAlarmDelay());
   }
 
-  /** Deletes revisions the policy no longer keeps, and old tombstones and transactions. */
   /**
    * Deletes revisions the policy no longer keeps. by is who asked; without
    * it, the daily alarm, which is recorded only when it deleted something.
