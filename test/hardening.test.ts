@@ -512,6 +512,37 @@ describe.skipIf(!BIN)("pull request runs", () => {
     }
   });
 
+  it("ends the transaction of a one-shot apply by a key that may plan but not apply", { timeout: 90_000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tofugraph-planner-"));
+    const cwd = process.cwd();
+    const env = { ...process.env };
+    try {
+      process.env.CHECKPOINT_DISABLE = "1";
+      delete process.env.TF_HTTP_ADDRESS;
+      delete process.env.TF_HTTP_LOCK_ADDRESS;
+      delete process.env.TF_HTTP_UNLOCK_ADDRESS;
+      writeFileSync(join(dir, "main.tf"), `terraform {\n  backend "http" {}\n}\nresource "terraform_data" "a" {\n  input = "x"\n}\n`);
+      process.chdir(dir);
+      const planner = (await call("POST", "/api/v1/tenants/acme/keys", ROOT_KEY, { name: "one-shot-planner", role: "planner" })).json.secret as string;
+      let tx = "";
+      const runner = new Runner({ client: new Client(url, planner), state: { tenant: "acme", state: "planner-only", workspace: "default" } }, BIN!, (line) => {
+        tx ||= /transaction (\S+) reserves/.exec(line)?.[1] ?? "";
+      });
+      const first = (await call("POST", "/api/v1/states/acme/planner-only/default/transactions", planner, {})).json.id as string;
+      await runner.init(first, () => undefined);
+      expect((await call("POST", `/api/v1/states/acme/planner-only/default/transactions/${first}/abort`, planner, {})).status).toBe(200);
+      // The key plans and reserves, and the server refuses to start the apply (403): its reservations go with it, so
+      // a key that may apply can plan the same change at once.
+      await expect(runner.planAndApply([], true)).rejects.toThrow(/the plan can no longer be applied; nothing was changed/);
+      expect(tx).not.toBe("");
+      expect((await call("GET", `/api/v1/states/acme/planner-only/default/transactions/${tx}`)).json.status).toBe("aborted");
+    } finally {
+      process.chdir(cwd);
+      process.env = env;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("applies a saved plan whose backend block uses the documented address without the workspace", { timeout: 90_000 }, async () => {
     const dir = mkdtempSync(join(tmpdir(), "tofugraph-short-"));
     const cwd = process.cwd();

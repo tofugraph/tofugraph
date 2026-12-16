@@ -34,6 +34,11 @@ describe("parseState", () => {
     const empty = state([{ ...res("a", {}), instances: [] }]);
     expect(() => parseState(empty.replace('"instances":[]', '"instances":[1e2]'))).toThrow("resource terraform_data.a: instance 0 is not an object");
     expect(() => parseState(state([]).replace('"resources":[]', '"resources":[1e2]'))).toThrow("resource 0 is not an object");
+    // Instances that are not a list are refused, not read as none, which would delete the resource's instances.
+    for (const bad of ["1e2", "7", '"x"', "{}"]) {
+      expect(() => parseState(empty.replace('"instances":[]', `"instances":${bad}`))).toThrow("resource terraform_data.a: instances must be a list");
+    }
+    expect(parseState(empty.replace('"instances":[]', '"instances":null')).resources[0].instances).toEqual([]);
     expect(() => parseState(state([]).replace('"outputs":{}', '"outputs":1e2'))).toThrow("outputs must be an object");
     expect(() => parseState(state([]).replace('"outputs":{}', '"outputs":{"o":1e2}'))).toThrow('output "o" is not an object');
     // As a value, it is kept as written.

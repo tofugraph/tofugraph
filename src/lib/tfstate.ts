@@ -103,7 +103,8 @@ export function parseState(text: string): State {
       throw new StateError(`resource ${resourceAddress(r)}: invalid mode ${JSON.stringify(r.mode)}`);
     }
     if (!r.type || !r.name) throw new StateError(`resource ${i}: missing type or name`);
-    if (!Array.isArray(r.instances)) r.instances = [];
+    if (r.instances === undefined || r.instances === null) r.instances = [];
+    if (!Array.isArray(r.instances)) throw new StateError(`resource ${resourceAddress(r)}: instances must be a list`);
     r.instances.forEach((inst, j) => {
       if (inst === null || typeof inst !== "object" || Array.isArray(inst) || isRawJSON(inst)) throw new StateError(`resource ${resourceAddress(r)}: instance ${j} is not an object`);
     });

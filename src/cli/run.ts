@@ -281,7 +281,11 @@ export class Runner {
       try {
         recoveryKey = (await this.client.json<Tx & { recovery_key?: string }>("POST", this.txPath(txId, "/applying"), { plan_sha256: planSha })).recovery_key ?? null;
       } catch (e) {
-        if (e instanceof ApiError && (e.status === 409 || e.status === 404)) throw new ApplyRefusedError(`the plan can no longer be applied; nothing was changed:\n${e.message}`);
+        // Any refusal the server answers before it marks the apply as started, such as a key that may plan but not
+        // apply (403), means nothing was applied. A timeout or too many requests may come from a request it took.
+        if (e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429) {
+          throw new ApplyRefusedError(`the plan can no longer be applied; nothing was changed:\n${e.message}`);
+        }
         throw e;
       }
       try {
