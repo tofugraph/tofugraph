@@ -1001,8 +1001,12 @@ export class Orchestrator {
     // Open now, but recorded as closed: it was reopened and the reopen was not handled yet. It is handled here,
     // so that the late reopen event does not discard what this comment starts.
     const reopened = !!known && known.state !== "open";
+    // Settings not read at the head, as when handling its push stopped before its plans were started, leave the
+    // head's discards, projects and autoplan to do: they are done here first, as the push's event would, since
+    // this command may read the settings at the head and that event would then find the head handled.
+    const unread = !!known && this.config(known)?.sha !== pr.head.sha;
     // The head can move, and the pull request close, while its settings are read: the command is not run then.
-    if ((fresh || reopened) && !(await this.refresh(installation, repo, pr, "autoplan", reopened))) return;
+    if ((fresh || reopened || unread) && !(await this.refresh(installation, repo, pr, "autoplan", reopened))) return;
     const pull = this.pull(repo.full_name, number);
     if (!pull) return;
     // The App, its installation or the repository may have changed since the pull request was recorded:
@@ -1448,9 +1452,12 @@ export class Orchestrator {
     await this.refreshHeld(pull);
     const runs = this.runs(pull);
     // Applies still being handed to their runner are cancelled first, so that the plans they would apply are
-    // discarded with them; an apply of a kept plan is not.
+    // discarded with them; an apply of a kept plan is not. So is an apply handed over without the settings it was
+    // approved under, by a server before this one: its claim is refused, so it would only hide its plan from the
+    // discard until it fails.
     for (const r of runs) {
-      if (r.command === "apply" && r.status === "waiting" && (!names || names.has(r.project)) && !(r.tx_id && keep?.has(r.tx_id))) {
+      const unclaimable = r.status === "dispatched" && !r.policy;
+      if (r.command === "apply" && (r.status === "waiting" || unclaimable) && (!names || names.has(r.project)) && !(r.tx_id && keep?.has(r.tx_id))) {
         r.status = "cancelled";
         r.error = why;
         r.finished_at = Date.now();
