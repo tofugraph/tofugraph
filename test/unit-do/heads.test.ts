@@ -63,6 +63,29 @@ describe("a push whose handling stopped after its head was recorded", () => {
   });
 });
 
+describe("a push whose handling stopped while its plans were being started", () => {
+  it("is handled as a new head when an event for it comes again, and its plans are started then", async () => {
+    const { t } = handledInPart(14, settings("s1"));
+    // The real startPlans, whose runs are not handed over here; the object stops the first time it reads the policy.
+    delete t.o.startPlans;
+    t.o.dispatch = async () => undefined;
+    let stops = 1;
+    const digest = t.o.policyDigest.bind(t.o);
+    t.o.policyDigest = async (cfg: unknown) => {
+      if (stops-- > 0) throw new Error("the object restarted");
+      return digest(cfg);
+    };
+    const plans = () => t.db.prepare("SELECT project FROM runs WHERE number = 14 AND command = 'plan' AND status != 'cancelled' AND id != 'p14'").all();
+    await expect(t.o.refresh(1, repo, open(14, "s2"), "autoplan")).rejects.toThrow("the object restarted");
+    expect(plans()).toEqual([]);
+    // The settings were not recorded as read at s2, since its plans were not recorded with them.
+    expect(JSON.parse(pullRow(t, 14).config!).sha).toBeUndefined();
+    await t.o.refresh(1, repo, open(14, "s2"), "autoplan");
+    expect(plans()).toEqual([{ project: "db" }]);
+    expect(JSON.parse(pullRow(t, 14).config!).sha).toBe("s2");
+  });
+});
+
 describe("plans waiting for an apply", () => {
   function waiting() {
     const t = orchDb((_, path) => json({ error: `unexpected ${path}` }, 500));

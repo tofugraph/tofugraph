@@ -1193,8 +1193,23 @@ export class Orchestrator {
     const shown = new Set<string>(moved ? [] : (JSON.parse(pull.projects) as string[]));
     for (const p of cfg.projects) if (projectMatches(p, files)) shown.add(p.name);
     pull.projects = JSON.stringify(cfg.projects.filter((p) => shown.has(p.name)).map((p) => p.name));
+    const autoplan = moved ? cfg.projects.filter((p) => p.autoplan && projectMatches(p, files)) : [];
+    // The settings count as read at this head only once the plans they start are recorded with them: should this
+    // object stop before, the next event for this head handles it as a new one again (see moved), instead of
+    // finding it handled without its plans.
+    const read = pull.config;
+    if (autoplan.length && read) {
+      const pending = JSON.parse(read) as StoredConfig;
+      delete pending.sha;
+      pull.config = JSON.stringify(pending);
+    }
     this.savePull(pull);
-    if (moved) await this.startPlans(pull, cfg.projects.filter((p) => p.autoplan && projectMatches(p, files)), actor);
+    if (autoplan.length) {
+      await this.startPlans(pull, autoplan, actor, () => {
+        pull.config = read;
+        this.sql.exec("UPDATE pulls SET config = ? WHERE repo = ? AND number = ?", read, pull.repo, pull.number);
+      });
+    }
     this.markMoved(false);
     await this.publish(pull);
     return true;
@@ -1736,9 +1751,10 @@ export class Orchestrator {
   /**
    * Queues plan runs. Earlier plans of the same projects are discarded
    * first. Each plan records the settings it was planned under, which must
-   * still hold when it is applied.
+   * still hold when it is applied. recorded, if given, runs in the same
+   * step that records them.
    */
-  private async startPlans(pull: PullRow, projects: Project[], actor: string): Promise<void> {
+  private async startPlans(pull: PullRow, projects: Project[], actor: string, recorded?: () => void): Promise<void> {
     if (!projects.length) return;
     await this.discardPlans(pull, new Set(projects.map((p) => p.name)), "planned again");
     const applying = this.activeRuns(pull, "apply").length > 0;
@@ -1747,7 +1763,7 @@ export class Orchestrator {
     const runs = projects.map((p) => this.newRun(pull, p, "plan", actor, null, policy));
     // A plan waits for the apply to finish, which dispatches it.
     if (applying) for (const r of runs) r.deadline = null;
-    await this.queueRuns(pull, runs, !applying);
+    await this.queueRuns(pull, runs, !applying, recorded);
   }
 
   /**
