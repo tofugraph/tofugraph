@@ -186,6 +186,11 @@ projects:
   late reopen does not discard plans made since the pull request was
   reopened, a late close of a pull request that was reopened and merged
   since is taken for the merge, and each close or merge is handled once.
+  When GitHub cannot say how the pull request is now, a close is taken as
+  its delivery says only if it is about the commit recorded last, and a
+  merged pull request is never taken for closed. A close that a server
+  before this one was still trying again when it was replaced is tried
+  again by this one.
   An apply is refused if the pull request's head moved while it was
   checked, and a comment is dropped if the head moves while the comment
   reads the settings of a new head. A late event for the current head
@@ -227,8 +232,8 @@ apply requirements:
   statuses are left out.
 
 An apply comment applies the head it was first read at. If handling it
-fails and it is tried again after a push, it is refused: comment again to
-apply the new head.
+fails and it is tried again after a push, or GitHub sends it again after
+its tries ran out, it is refused: comment again to apply the new head.
 
 Comments on pull requests from forks are ignored.
 

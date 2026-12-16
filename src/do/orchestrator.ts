@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS events (delivery TEXT PRIMARY KEY, key TEXT NOT NULL,
 CREATE INDEX IF NOT EXISTS runs_by_status ON runs (status, executor);
 CREATE INDEX IF NOT EXISTS events_by_key ON events (key, received_at);
 CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, name TEXT NOT NULL, repos TEXT NOT NULL, last_seen INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS comment_heads (delivery TEXT PRIMARY KEY, head TEXT NOT NULL, at INTEGER NOT NULL);
 `;
 
 /** Columns added after the tables were first created. */
@@ -72,7 +73,6 @@ const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["runs", "installation", "TEXT"],
   ["runs", "delivery", "TEXT"],
   ["events", "moved", "INTEGER NOT NULL DEFAULT 0"],
-  ["events", "head", "TEXT"],
   ["runs", "claim_by", "INTEGER"],
 ];
 
@@ -611,6 +611,7 @@ export class Orchestrator {
       }
     }
     this.sql.exec("DELETE FROM deliveries WHERE at < ?", Date.now() - DELIVERY_MEMORY);
+    this.sql.exec("DELETE FROM comment_heads WHERE at < ?", Date.now() - DELIVERY_MEMORY);
     this.armAlarm();
   }
 
@@ -1056,15 +1057,20 @@ export class Orchestrator {
     const generation = this.settingsGeneration;
     // Deliveries can arrive late and out of order. The pull request is taken as it is now: a late delivery of the
     // event that closed a pull request that was reopened since changes nothing, and one that closed it before it
-    // was reopened and merged is taken for the merge. When GitHub cannot say on the last try, the event is taken
-    // as it is, so the plans are not left open.
+    // was reopened and merged is taken for the merge. When GitHub cannot say, on the last try or because it does
+    // not know the pull request, the event is taken as it is, so the plans are not left open; but only if it is
+    // about the head that was recorded, so that a late close of an older head cannot move the pull request back
+    // to it and discard what was started since.
     let pr = event;
     try {
       pr = await (await this.gh(installation)).json<PullPayload>("GET", `/repos/${repo.full_name}/pulls/${event.number}`);
     } catch (e) {
       if (!last && !permanentFailure(e)) throw e;
+      if (event.head?.sha !== cur.head_sha) return;
     }
     if (pr.state === "open" && !pr.merged) return;
+    // A merged pull request stays merged: a close that says otherwise is older than the merge.
+    if (cur.state === "merged" && !pr.merged) return;
     // Each close is handled once: a second delivery for a merge already handled must not apply or discard again.
     // A retry goes on, since the attempt before it may have stopped before it finished.
     if (!retry && cur.state === (pr.merged ? "merged" : "closed")) return;
@@ -1171,9 +1177,10 @@ export class Orchestrator {
     const pr = await gh.json<PullPayload & { mergeable: boolean | null }>("GET", `/repos/${repo.full_name}/pulls/${number}`);
     if (pr.state !== "open") return;
     // An apply comment approves the head it was first read at: an attempt tried again after a push does not apply
-    // the new head, which no one approved by this comment.
+    // the new head, which no one approved by this comment. The head is kept apart from the delivery, for as long as
+    // deliveries are remembered, so that the same delivery sent again once its attempts ran out does not either.
     if (!("error" in parsed) && parsed.command.name === "apply" && this.delivery) {
-      this.sql.exec("UPDATE events SET head = COALESCE(head, ?) WHERE delivery = ?", pr.head.sha, this.delivery);
+      this.sql.exec("INSERT INTO comment_heads (delivery, head, at) VALUES (?, ?, ?) ON CONFLICT (delivery) DO NOTHING", this.delivery, pr.head.sha, Date.now());
     }
     const known = this.pull(repo.full_name, number);
     const fresh = !known || known.head_sha !== pr.head.sha;
@@ -1277,7 +1284,7 @@ export class Orchestrator {
       return;
     }
     // apply
-    const approved = this.delivery ? (this.sql.exec<{ head: string | null }>("SELECT head FROM events WHERE delivery = ?", this.delivery).toArray()[0]?.head ?? null) : null;
+    const approved = this.delivery ? (this.sql.exec<{ head: string }>("SELECT head FROM comment_heads WHERE delivery = ?", this.delivery).toArray()[0]?.head ?? null) : null;
     if (approved !== null && approved !== pull.head_sha) return refuse(`a commit was pushed after this comment was first read at ${approved.slice(0, 7)}; comment again to apply ${pull.head_sha.slice(0, 7)}.`);
     if (cfg.apply === "on_merge") return refuse("this repository applies when the pull request is merged.");
     const refusal = this.applyRefusal(pull, cfg, selected.projects);
@@ -2058,6 +2065,41 @@ export class Orchestrator {
    * never fenced, so their transactions stay listed until the state object
    * says how they ended.
    */
+  /**
+   * A close or merge that a server from before the queue of deliveries was still trying again, when it was
+   * replaced, is queued as a delivery tried again, so that it is not lost: GitHub does not send it again, and it
+   * reads the pull request as it is now, as any close does. Call once the tables are migrated.
+   */
+  adoptPendingCloses(): void {
+    if (!this.sql.exec<{ name: string }>("PRAGMA table_info(pulls)").toArray().some((c) => c.name === "close_at")) return;
+    const pending = this.sql.exec<PullRow & { close_at: number }>("SELECT * FROM pulls WHERE close_at IS NOT NULL").toArray();
+    if (!pending.length) return;
+    const now = Date.now();
+    for (const p of pending) {
+      // What the server knew of the close: the pull request's recorded head, and whether it was recorded as merged.
+      const payload = {
+        action: "closed",
+        installation: { id: p.installation_id },
+        repository: { full_name: p.repo, id: p.repo_id, default_branch: p.default_branch ?? undefined },
+        pull_request: {
+          number: p.number,
+          state: "closed",
+          merged: p.state === "merged",
+          merged_by: null,
+          merge_commit_sha: null,
+          head: { sha: p.head_sha, ref: "", repo: null },
+          base: { ref: p.base_ref, repo: { full_name: p.repo, id: p.repo_id } },
+        },
+      };
+      this.sql.exec(
+        "INSERT INTO events (delivery, key, name, payload, attempts, next_at, received_at, error) VALUES (?, ?, 'pull_request', ?, 1, ?, ?, NULL) ON CONFLICT (delivery) DO NOTHING",
+        `close-${p.repo}#${p.number}-${p.close_at}`, `${p.repo}#${p.number}`, JSON.stringify(payload), now, now,
+      );
+    }
+    this.sql.exec("UPDATE pulls SET close_at = NULL, close_tries = 0 WHERE close_at IS NOT NULL");
+    this.armAlarm();
+  }
+
   adoptLegacyRuns(): void {
     // A run that failed may still have changed resources, however long ago, and its transaction may still be open: the
     // state object says which when the hold is settled, and a transaction that ended since is dropped then.

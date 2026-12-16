@@ -356,6 +356,37 @@ describe("starting a run's workflow", () => {
     await close(13);
   });
 
+  it("does not apply a head pushed after an apply comment was first read, when GitHub sends the comment again after its tries ran out", async () => {
+    await opened(14, "d14");
+    let failing = true;
+    let fails = 0;
+    gh.onRequest = (m, path) => {
+      if (failing && m === "GET" && path === "/repos/acme/infra/collaborators/alice/permission") {
+        fails++;
+        throw new Error("unavailable");
+      }
+    };
+    const event = gh.commentEvent(14, "alice", "tofugraph apply");
+    const seen = gh.dispatches.length;
+    try {
+      await gh.webhook(h.url, "issue_comment", event, undefined, "redelivered-14");
+      // Every attempt fails, and the delivery is dropped.
+      await until("the last attempt", async () => fails >= 8, 60_000);
+      await sleep(1000);
+    } finally {
+      failing = false;
+      gh.onRequest = () => undefined;
+    }
+    // A commit is pushed and approved; then GitHub sends the comment again, as the same delivery.
+    h.commit("d14b", "a3", "b1");
+    Object.assign(gh.pulls.get(14)!, { sha: "d14b", reviews: [{ user: "alice", state: "APPROVED", commit: "d14b" }] });
+    await gh.webhook(h.url, "issue_comment", event, undefined, "redelivered-14");
+    await planJob(await until("the new head's plan", async () => gh.dispatches[seen], 30_000));
+    await until("the refusal", async () => gh.comment(14).includes("`tofugraph apply` refused: a commit was pushed after this comment was first read at d14;"), 30_000);
+    expect((await h.runsOf(14)).filter((r) => r.command === "apply")).toEqual([]);
+    await close(14);
+  });
+
   // Last, since it restarts the server.
   it("does not queue runs again when a delivery that queued them is tried again", async () => {
     await opened(5, "d5");
@@ -482,5 +513,27 @@ describe("starting a run's workflow", () => {
     await say(12, "tofugraph plan -p app2");
     await until("app's plan of the new head", async () => (await h.runsOf(12)).some((r) => r.command === "plan" && r.sha === "d12b" && r.project === "app"), 30_000);
     await close(12);
+  });
+
+  it("handles a close that the server before the queue of deliveries was still trying again when it was replaced", async () => {
+    await opened(15, "d15");
+    // The pull request was closed; that server could not handle it yet and was to try again in a minute.
+    gh.pulls.get(15)!.state = "closed";
+    await h.restart((persist) =>
+      onTenantDb(persist, (db) => {
+        db.exec("ALTER TABLE pulls ADD COLUMN close_at INTEGER");
+        db.exec("ALTER TABLE pulls ADD COLUMN close_tries INTEGER NOT NULL DEFAULT 0");
+        db.prepare("UPDATE pulls SET close_at = ?, close_tries = 1 WHERE number = 15").run(Date.now() + 60_000);
+      }),
+    );
+    // The next request wakes the tenant's object, which takes the close up at once.
+    await until(
+      "#15 released",
+      async () => {
+        const open = await h.api<{ transactions?: unknown[] }>("GET", "/api/v1/states/acme/app/default/transactions?status=open", h.adminKey);
+        return !open.body.transactions?.length && (await h.runsOf(15)).every((r) => r.status === "cancelled");
+      },
+      30_000,
+    );
   });
 });

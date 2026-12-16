@@ -1,0 +1,122 @@
+// A close that GitHub cannot confirm is taken as the delivery says only when it is about the pull request as it was
+// recorded, and a close that the server before the queue of deliveries was still trying again is not lost.
+
+import { describe, expect, it } from "vitest";
+import { GitHubError } from "../../src/lib/github";
+import { addPull, addRun, json, orchDb, pullRow, type OrchDb } from "./orchdb";
+
+const REPO = { full_name: "acme/infra", id: 1 };
+
+/** A close event of pull request number at head sha. */
+const closeEvent = (number: number, sha: string, merged = false) => ({
+  number,
+  state: "closed",
+  merged,
+  merged_by: null,
+  head: { sha, ref: "topic", repo: { full_name: "acme/infra" } },
+  base: { ref: "main", repo: { full_name: "acme/infra", id: 1 } },
+});
+
+/** A GitHub client that answers a pull request's read with pr, or fails it with a GitHub error of that status. */
+function github(pr: object | number) {
+  return {
+    json: async (_: string, path: string) => {
+      if (/^\/repos\/acme\/infra\/pulls\/\d+$/.test(path)) {
+        if (typeof pr === "number") throw new GitHubError(pr, `GitHub answered ${pr}`);
+        return pr;
+      }
+      throw new Error(`unexpected ${path}`);
+    },
+    request: async (_: string, path: string) => {
+      throw new Error(`unexpected ${path}`);
+    },
+    list: async () => [],
+  };
+}
+
+/** An orchestrator whose state objects record the transactions they abort. */
+function withAborts(): { t: OrchDb; aborted: string[] } {
+  const aborted: string[] = [];
+  const t = orchDb((_, path) => {
+    const abort = /^transactions\/([^/]+)\/abort$/.exec(path);
+    if (abort) return aborted.push(abort[1]!), json({ status: "aborted" });
+    if (/^transactions\/[^/]+$/.test(path)) return json({ status: "open", applied: null });
+    return json({ error: `unexpected ${path}` }, 500);
+  });
+  return { t, aborted };
+}
+
+describe("a close GitHub cannot confirm", () => {
+  it("does not move a pull request back to an older head, nor discard what was started for its head since", async () => {
+    const { t, aborted } = withAborts();
+    // The pull request was reopened and moved on to s2, where an apply waits; the close of s1 arrives late.
+    addPull(t, 7, "s2");
+    addRun(t, { id: "p7", number: 7, project: "app", command: "plan", status: "succeeded", tx: "T7", changes: 1 });
+    addRun(t, { id: "a7", number: 7, project: "app", command: "apply", status: "waiting", tx: "T7" });
+    t.o.gh = async () => github(404);
+    await t.o.closed(1, REPO, closeEvent(7, "s1"), false, false);
+    expect(pullRow(t, 7)).toMatchObject({ head_sha: "s2", state: "open" });
+    expect(t.db.prepare("SELECT status FROM runs WHERE id = 'a7'").get()).toMatchObject({ status: "waiting" });
+    expect(aborted).toEqual([]);
+    // On the last try too.
+    t.o.gh = async () => github(502);
+    await t.o.closed(1, REPO, closeEvent(7, "s1"), true, true);
+    expect(pullRow(t, 7)).toMatchObject({ head_sha: "s2", state: "open" });
+    expect(aborted).toEqual([]);
+  });
+
+  it("does not take a merged pull request for closed", async () => {
+    const { t, aborted } = withAborts();
+    addPull(t, 8, "s1");
+    t.db.prepare("UPDATE pulls SET state = 'merged' WHERE number = 8").run();
+    addRun(t, { id: "p8", number: 8, project: "app", command: "plan", status: "succeeded", tx: "T8", changes: 1 });
+    addRun(t, { id: "a8", number: 8, project: "app", command: "apply", status: "waiting", tx: "T8" });
+    t.o.gh = async () => github(404);
+    await t.o.closed(1, REPO, closeEvent(8, "s1"), false, false);
+    expect(pullRow(t, 8)).toMatchObject({ state: "merged" });
+    expect(t.db.prepare("SELECT status FROM runs WHERE id = 'a8'").get()).toMatchObject({ status: "waiting" });
+    expect(aborted).toEqual([]);
+  });
+
+  it("takes the close as the delivery says when it is about the recorded head", async () => {
+    const { t, aborted } = withAborts();
+    addPull(t, 9, "s1");
+    addRun(t, { id: "p9", number: 9, project: "app", command: "plan", status: "succeeded", tx: "T9", changes: 1 });
+    t.o.gh = async () => github(404);
+    await t.o.closed(1, REPO, closeEvent(9, "s1"), false, false);
+    expect(pullRow(t, 9)).toMatchObject({ head_sha: "s1", state: "closed" });
+    expect(aborted).toEqual(["T9"]);
+  });
+});
+
+describe("a close the server before the queue of deliveries was trying again", () => {
+  /** An orchestrator on tables as that server left them: pulls with a retry time and count. */
+  function upgraded(): { t: OrchDb; aborted: string[] } {
+    const r = withAborts();
+    r.t.db.exec("ALTER TABLE pulls ADD COLUMN close_at INTEGER");
+    r.t.db.exec("ALTER TABLE pulls ADD COLUMN close_tries INTEGER NOT NULL DEFAULT 0");
+    return r;
+  }
+
+  it("is handled from the queue, as a delivery tried again, even when it was recorded as merged", async () => {
+    const { t, aborted } = upgraded();
+    // Its first attempt recorded the merge, then failed while GitHub was asked; it was to be tried again later.
+    addPull(t, 10, "s1");
+    t.db.prepare("UPDATE pulls SET state = 'merged', close_at = ?, close_tries = 1 WHERE number = 10").run(Date.now() + 60_000);
+    addRun(t, { id: "p10", number: 10, project: "app", command: "plan", status: "succeeded", tx: "T10", changes: 1 });
+    // A pull request that was not being closed is left alone.
+    addPull(t, 11, "s1");
+    addRun(t, { id: "p11", number: 11, project: "app", command: "plan", status: "succeeded", tx: "T11", changes: 1 });
+    t.orch.adoptPendingCloses();
+    expect(t.db.prepare("SELECT key FROM events").all()).toEqual([{ key: "acme/infra#10" }]);
+    expect(pullRow(t, 10)).toMatchObject({ close_at: null, close_tries: 0 });
+    // Adopting again, as at the next start, queues nothing more.
+    t.orch.adoptPendingCloses();
+    expect(t.db.prepare("SELECT count(*) AS n FROM events").get()).toEqual({ n: 1 });
+    t.o.gh = async () => github({ ...closeEvent(10, "s1", true), merged_by: { login: "alice" } });
+    await t.o.alarm();
+    expect(aborted).toEqual(["T10"]);
+    expect(t.db.prepare("SELECT count(*) AS n FROM events").get()).toEqual({ n: 0 });
+    expect(pullRow(t, 11)).toMatchObject({ state: "open" });
+  });
+});
