@@ -1093,8 +1093,11 @@ export class Orchestrator {
     // The pull request can change while GitHub is asked: what was checked must be its head, and it must still be open.
     const live = await gh.json<PullPayload & { mergeable: boolean | null }>("GET", `/repos/${pull.repo}/pulls/${pull.number}`);
     if (live.state !== "open" || live.merged || live.head.sha !== pull.head_sha) return refuse("the pull request changed while the apply was checked; comment again.");
-    // Conflicts GitHub found meanwhile, for example after the base branch moved, refuse it as they would have before.
-    if (new Set([...cfg.require, ...this.central().require]).has("mergeable") && live.mergeable === false) return refuse("The pull request has merge conflicts.");
+    // Conflicts GitHub found meanwhile, for example after the base branch moved, refuse it as they would have before,
+    // and so does a mergeability GitHub is working out again: it was checked, and must still hold.
+    if (new Set([...cfg.require, ...this.central().require]).has("mergeable") && live.mergeable !== true) {
+      return refuse(live.mergeable === false ? "The pull request has merge conflicts." : "GitHub is still checking whether the pull request can be merged; try again in a moment.");
+    }
     // So can the tenant's settings, even and back: what was checked must be what applies.
     if (this.settingsGeneration !== generation || (await this.policyDigest(cfg)) !== policy) {
       return refuse("the tenant's settings changed while the apply was checked; comment again.");

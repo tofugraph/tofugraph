@@ -218,7 +218,7 @@ apply requirements:
   after the approval needs a new one.
 - `mergeable`: no merge conflicts. A comment apply reads the pull request
   once more just before it starts, and is refused if GitHub found conflicts
-  meanwhile.
+  meanwhile, or is working them out again.
 - `checks`: every other commit status and check run passed. Tofugraph's own
   statuses are left out.
 
