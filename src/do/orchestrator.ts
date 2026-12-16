@@ -972,10 +972,16 @@ export class Orchestrator {
     }
     // The applies of a repository that applies on merge are the merge's own: a merge tried again after it started
     // them keeps them, with the plans they apply, also those still being handed to their runner. Only those plans
-    // are kept: an apply from before, for example one approved by a comment, keeps no newer plan of its project.
+    // are kept: an apply from before, for example one approved by a comment, keeps no newer plan of its project. Nor
+    // does one handed over by a server before this one without the settings it was approved under, which cannot be
+    // claimed: it is cancelled, and its plan discarded.
     const started =
       pr.merged && cfg?.apply === "on_merge"
-        ? new Set(this.runs(pull).filter((r) => r.command === "apply" && r.tx_id && (ACTIVE.includes(r.status) || r.status === "succeeded")).map((r) => r.tx_id!))
+        ? new Set(
+            this.runs(pull)
+              .filter((r) => r.command === "apply" && r.tx_id && ((ACTIVE.includes(r.status) && (r.status === "running" || !!r.policy)) || r.status === "succeeded"))
+              .map((r) => r.tx_id!),
+          )
         : null;
     await this.discardPlans(pull, null, pr.merged ? "the pull request was merged" : "the pull request was closed", started);
     this.savePull(pull);
@@ -1007,7 +1013,7 @@ export class Orchestrator {
     const unread = !!known && this.config(known)?.sha !== pr.head.sha;
     // The head can move, and the pull request close, while its settings are read: the command is not run then.
     if ((fresh || reopened || unread) && !(await this.refresh(installation, repo, pr, "autoplan", reopened))) return;
-    const pull = this.pull(repo.full_name, number);
+    let pull = this.pull(repo.full_name, number);
     if (!pull) return;
     // The App, its installation or the repository may have changed since the pull request was recorded:
     // what this comment starts goes through the installation that sent it.
@@ -1032,9 +1038,10 @@ export class Orchestrator {
     }
     if (pull.fork) return;
     const refuse = async (why: string) => {
-      pull.note = `@${user}: \`tofugraph ${cmd.name}\` refused: ${why}`;
-      this.savePull(pull);
-      await this.publish(pull);
+      const to = pull!;
+      to.note = `@${user}: \`tofugraph ${cmd.name}\` refused: ${why}`;
+      this.savePull(to);
+      await this.publish(to);
     };
     const perm = await this.permission(gh, pull.repo, user);
     if (perm !== "admin" && perm !== "write") return refuse("it needs write access to the repository.");
@@ -1045,28 +1052,33 @@ export class Orchestrator {
       // Settings read at an earlier head, as when handling a push was cut short, are not this head's, nor are the
       // projects listed with them.
       const stored = this.config(pull);
-      const current = stored !== null && stored.sha === pull.head_sha;
-      const had = current && !pull.config_error;
-      // Plans made under settings not read at this head are discarded first, as the event of its push does (see
-      // refresh): the projects listed below are this head's, and a plan of one no longer listed would keep its
-      // reservations unseen. Applies that run, and their plans, are kept.
-      if (!current) await this.discardPlans(pull, null, "the settings were read again at the pull request's head");
-      let now: RepoConfig | null;
-      try {
-        now = await this.loadConfig(gh, pull);
-      } catch (e) {
-        if (!(e instanceof Stale)) throw e;
+      if (stored === null || stored.sha !== pull.head_sha) {
+        // Settings not read at this head, as when reading them above failed, are read as the event of its push reads
+        // them (see refresh): the plans made under others are discarded, a plan of a project no longer listed would
+        // keep its reservations unseen, and the head's projects are listed and its autoplan started in the step that
+        // records the settings as read. Applies that run, and their plans, are kept.
+        if (!(await this.refresh(installation, repo, pr, "autoplan"))) return;
+        pull = this.pull(repo.full_name, number);
+        if (!pull) return;
+      } else {
+        const had = !pull.config_error;
+        let now: RepoConfig | null;
+        try {
+          now = await this.loadConfig(gh, pull);
+        } catch (e) {
+          if (!(e instanceof Stale)) throw e;
+          this.savePull(pull);
+          return;
+        }
+        if (now && !had) {
+          // Settings that were invalid until now listed none of this head's changed projects. Those planned by name
+          // at this head stay listed.
+          const files = await this.changedFiles(gh, pull);
+          const shown = new Set(JSON.parse(pull.projects) as string[]);
+          pull.projects = JSON.stringify(now.projects.filter((p) => shown.has(p.name) || projectMatches(p, files)).map((p) => p.name));
+        }
         this.savePull(pull);
-        return;
       }
-      if (now && !had) {
-        // Settings that were invalid until now, or read at an earlier head, listed none of this head's changed
-        // projects. Those planned by name at this head stay listed.
-        const files = await this.changedFiles(gh, pull);
-        const shown = new Set(current ? (JSON.parse(pull.projects) as string[]) : []);
-        pull.projects = JSON.stringify(now.projects.filter((p) => shown.has(p.name) || projectMatches(p, files)).map((p) => p.name));
-      }
-      this.savePull(pull);
     }
     // Unlocking needs no settings: it only discards, and must work while they cannot be read.
     if (cmd.name === "unlock") {

@@ -100,6 +100,24 @@ describe("a push whose handling stopped after its head was recorded", () => {
 });
 
 describe("a push whose handling stopped while its plans were being started", () => {
+  it("has its plans started by a comment that could read the settings only the second time", async () => {
+    const { t, planned } = handledInPart(21, settings());
+    t.db.prepare(`UPDATE pulls SET projects = '["db"]' WHERE number = 21`).run();
+    t.db.prepare("UPDATE runs SET status = 'cancelled' WHERE number = 21").run();
+    t.o.permission = async () => "write";
+    t.o.runRefusal = () => null;
+    // The default branch's file is invalid when the comment first reads the settings, and fixed when it reads them again.
+    const read = t.o.loadConfig;
+    let fails = 1;
+    t.o.loadConfig = async (gh: unknown, pull: { config: string | null; config_error: string | null }) => {
+      if (fails-- > 0) return Object.assign(pull, { config: null, config_error: "the default branch's file is invalid" }), null;
+      return read(gh, pull);
+    };
+    await t.o.comment(1, repo, 21, "alice", parseCommand("tofugraph apply"));
+    expect(planned).toEqual([["db"]]);
+    expect(JSON.parse(pullRow(t, 21).config!).sha).toBe("s2");
+  });
+
   for (const [n, command, after] of [
     [16, "tofugraph apply", []],
     [17, "tofugraph plan -p app", [["app"]]],
