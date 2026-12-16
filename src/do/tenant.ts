@@ -337,15 +337,11 @@ export class TenantDO extends DurableObject<Env> {
 
   // ---- audit -----------------------------------------------------------
 
-  async recordAudit(actor: string, action: string, target: string, detail: string): Promise<void> {
-    this.ready();
-    this.audit(actor, action, target, detail);
-  }
-
   /**
-   * Records the events of a state object's outbox. Each has the id the
-   * state object gave it; one that was recorded before is skipped, so the
-   * state object can send again whatever it is not sure arrived.
+   * Records the events of an outbox: a state object's, or the root
+   * object's. Each has the ref its sender gave it; one that was recorded
+   * before is skipped, so the sender can send again whatever it is not sure
+   * arrived.
    */
   async recordAudits(events: { ref: string; time: number; actor: string; action: string; target: string; detail: string }[]): Promise<void> {
     this.ready();

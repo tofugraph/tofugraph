@@ -192,21 +192,35 @@ describe("rendering", () => {
 
 describe("checks requirement", () => {
   const ok = { name: "ci", status: "completed", conclusion: "success" };
+  const bot = "tofugraph-test[bot]";
+  const by = (login: string) => ({ creator: { login } });
   it("needs at least one other check, and every one passed", () => {
-    expect(checksProblem([], [])).toMatch(/No checks have reported/);
-    expect(checksProblem([{ context: "tofugraph/plan", state: "success" }, { context: "tofugraph/apply", state: "pending" }], [])).toMatch(/No checks/);
+    expect(checksProblem([], [], bot)).toMatch(/No checks have reported/);
+    expect(checksProblem([{ context: "tofugraph/plan", state: "success", ...by(bot) }, { context: "tofugraph/apply", state: "pending", ...by(bot) }], [], bot)).toMatch(/No checks/);
     // Only Tofugraph's own two statuses are left out: names that merely look like them count.
-    expect(checksProblem([{ context: "tofugraph/plan", state: "success" }, { context: "tofugraph/planner", state: "failure" }], [ok])).toBe("These checks have not passed: tofugraph/planner.");
-    expect(checksProblem([{ context: "tofugraph/apply", state: "pending" }], [ok, { name: "tofugraph-lint", status: "completed", conclusion: "failure" }])).toBe(
+    expect(checksProblem([{ context: "tofugraph/plan", state: "success", ...by(bot) }, { context: "tofugraph/planner", state: "failure", ...by(bot) }], [ok], bot)).toBe(
+      "These checks have not passed: tofugraph/planner.",
+    );
+    expect(checksProblem([{ context: "tofugraph/apply", state: "pending", ...by(bot) }], [ok, { name: "tofugraph-lint", status: "completed", conclusion: "failure" }], bot)).toBe(
       "These checks have not passed: tofugraph-lint.",
     );
-    expect(checksProblem([], [ok])).toBeNull();
-    expect(checksProblem([{ context: "lint", state: "success" }], [])).toBeNull();
-    expect(checksProblem([{ context: "lint", state: "pending" }], [ok, { name: "test", status: "in_progress", conclusion: null }])).toBe("These checks have not passed: lint, test.");
-    expect(checksProblem([], [{ name: "e2e", status: "completed", conclusion: "failure" }])).toBe("These checks have not passed: e2e.");
+    expect(checksProblem([], [ok], bot)).toBeNull();
+    expect(checksProblem([{ context: "lint", state: "success" }], [], bot)).toBeNull();
+    expect(checksProblem([{ context: "lint", state: "pending" }], [ok, { name: "test", status: "in_progress", conclusion: null }], bot)).toBe("These checks have not passed: lint, test.");
+    expect(checksProblem([], [{ name: "e2e", status: "completed", conclusion: "failure" }], bot)).toBe("These checks have not passed: e2e.");
+  });
+
+  it("counts a status named like Tofugraph's that someone else set", () => {
+    expect(checksProblem([{ context: "tofugraph/plan", state: "pending", ...by("mallory") }], [ok], bot)).toBe("These checks have not passed: tofugraph/plan.");
+  });
+
+  it("goes by the newest status of each context", () => {
+    expect(checksProblem([{ context: "lint", state: "success" }, { context: "lint", state: "failure" }], [], bot)).toBeNull();
+    expect(checksProblem([{ context: "lint", state: "failure" }, { context: "lint", state: "success" }], [], bot)).toBe("These checks have not passed: lint.");
   });
 
   it("does not pass when there are more checks than it reads", () => {
-    expect(checksProblem([], Array.from({ length: 1000 }, () => ok))).toMatch(/more than 1000/);
+    expect(checksProblem([], Array.from({ length: 1000 }, () => ok), bot)).toMatch(/more than 1000/);
+    expect(checksProblem(Array.from({ length: 1000 }, () => ({ context: "lint", state: "success" })), [ok], bot)).toMatch(/more than 1000/);
   });
 });

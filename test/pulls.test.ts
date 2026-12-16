@@ -197,8 +197,10 @@ describe.skipIf(!BIN)("pull requests", () => {
     expect(gh.dispatches[0]).toMatchObject({ workflow: "tofugraph.yml", ref: "main", inputs: { sha: "sha1" } });
     expect(gh.comment(1)).toContain("| app | app/default | +0 ~2 -0 |");
     expect(gh.comment(1)).toContain("waiting for `tofugraph apply`");
-    // The plan's output, stored sealed, reads back in the runs API and the comment.
-    expect(p1!.output).toMatch(/Plan: 0 to add, 2 to change, 0 to destroy/);
+    // The plan's output, stored sealed, reads back in the run and the comment; a list of runs leaves it out.
+    expect(p1!.output).toBeNull();
+    const one = await api<{ output: string }>("GET", `/api/v1/tenants/acme/runs/${p1!.id}`, adminKey);
+    expect(one.body.output).toMatch(/Plan: 0 to add, 2 to change, 0 to destroy/);
     expect(gh.comment(1)).toMatch(/Plan: 0 to add, 2 to change, 0 to destroy/);
     expect(gh.latestStatuses("sha1")).toEqual(
       expect.arrayContaining([
@@ -454,9 +456,9 @@ describe.skipIf(!BIN)("pull requests", () => {
     const refused = await api<{ error: string }>("POST", `/api/v1/tenants/acme/runs/${id}/claim`, agentKey.secret);
     expect(refused.status).toBe(403);
     expect((await runsOf(8)).find((r) => r.id === id)).toMatchObject({ status: "failed", error: "agents are not allowed in this tenant" });
+    // The default branch's runner: agent is no longer allowed, so its settings are read again as invalid.
     await gh.webhook(url, "issue_comment", gh.commentEvent(8, "alice", "tofugraph plan"));
-    const [again] = await finished(8, "plan", 2);
-    expect(again!.error).toContain("runner agent is not allowed in this tenant");
+    await until("plan refused on #8", async () => gh.comment(8).includes("`tofugraph plan` refused: the configuration is invalid.") && gh.comment(8).includes("runner agent is not allowed"));
     expect((await api("PUT", "/api/v1/tenants/acme/orchestration", adminKey, cfg)).status).toBe(200);
     gh.configs.delete("main");
   });

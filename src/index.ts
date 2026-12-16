@@ -421,6 +421,8 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
       await tenantExists(env, p, tenant);
       const app = await root.gitHubApp();
       if (parts.length === 3 && m === "GET") {
+        // The installations cover the tenant's repositories, whatever states they use.
+        needAllStates(p, "read the tenant's GitHub installations");
         return json({ app: app && { slug: app.slug, owner: app.owner, html_url: app.html_url }, installations: await root.listInstallations(tenant) });
       }
       if (parts[3] === "install" && parts.length === 4 && m === "POST") {
@@ -431,10 +433,12 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
         }
         const body = await readJson<{ account?: string }>(req);
         if (typeof body.account !== "string" || !/^[A-Za-z0-9-]{1,39}$/.test(body.account)) return error(400, "account must be the GitHub user or organization to install the App on");
-        const ticket = await root.createTicket("install", { tenant, actor, account: body.account });
+        // The link is for this App: one that replaces it does not take it.
+        const ticket = await root.createTicket("install", { tenant, actor, account: body.account, app_id: app.app_id });
         return json({ url: `${githubUrls(env).web}/apps/${encodeURIComponent(app.slug)}/installations/new?state=${encodeURIComponent(ticket)}` }, 201);
       }
       if (parts[3] === "workflow" && parts.length === 4 && m === "GET") {
+        needAllStates(p, "read the tenant's workflow file");
         if (!app) return error(409, "no GitHub App is set up; run tofugraph github setup with the root key");
         const cfg = await t.orchestrationConfig();
         if ("error" in cfg) return error(409, cfg.error);

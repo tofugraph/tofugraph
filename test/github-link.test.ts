@@ -99,6 +99,31 @@ describe("linking an installation", () => {
 });
 
 describe("replacing the App", () => {
+  it("ends links that were started for the App it replaces", async () => {
+    gh.installations.set(22, { login: "acme", type: "Organization" });
+    const started = await installLink();
+    const s = await h.signIn(started, 22, "acme-owner");
+    if ("response" in s) throw new Error(`sign-in stopped with ${s.response.status}`);
+    const confirm = /name="confirm" value="([^"]+)"/.exec(await s.authorized.text())![1]!;
+    const unused = await installLink();
+
+    const setup = await h.api<{ url: string }>("POST", "/api/v1/github/setup", ROOT_KEY, { name: "tofugraph-next", replace: true });
+    const ticket = new URL(setup.body.url).searchParams.get("ticket")!;
+    expect((await fetch(`${h.url}/github/created?code=abc&state=${encodeURIComponent(ticket)}`)).status).toBe(200);
+
+    // Neither the confirmation nor the unused link reaches the new App.
+    const res = await fetch(`${h.url}/github/link`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", cookie: s.cookie },
+      body: `confirm=${encodeURIComponent(confirm)}`,
+    });
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect((await h.finishInstall(unused, 22, "acme-owner")).status).toBeGreaterThanOrEqual(400);
+    expect(await linked()).toEqual([]);
+    const audit = await h.api<{ events: { action: string }[] }>("GET", "/api/v1/tenants/acme/audit", h.adminKey);
+    expect(audit.body.events.filter((e) => e.action === "github.install")).toHaveLength(1);
+  });
+
   it("needs replace, and asks for it when the App cannot confirm who links", async () => {
     const again = await h.api<{ error: string }>("POST", "/api/v1/github/setup", ROOT_KEY, { name: "tofugraph-test2" });
     expect(again.status).toBe(409);
@@ -124,6 +149,6 @@ describe("replacing the App", () => {
     gh.appWithoutClient = false;
     const res = await fetch(`${h.url}/github/created?code=abc&state=${encodeURIComponent(staleTicket)}`);
     expect(res.status).toBe(409);
-    expect((await h.api<{ app: { app_id: number } }>("GET", "/api/v1/github", ROOT_KEY)).body.app.app_id).toBe(43);
+    expect((await h.api<{ app: { app_id: number } }>("GET", "/api/v1/github", ROOT_KEY)).body.app.app_id).toBe(44);
   });
 });

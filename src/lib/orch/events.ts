@@ -37,6 +37,7 @@ export function slimPayload(p: Obj): Obj {
       state: str(pr.state),
       merged: pr.merged === true,
       merged_by: mergedBy ? { login: str(mergedBy.login) } : null,
+      merge_commit_sha: str(pr.merge_commit_sha) ?? null,
       head: head ? { sha: str(head.sha), ref: str(head.ref), repo: repo(head.repo) } : null,
       base: base ? { ref: str(base.ref), repo: repo(base.repo) } : null,
     };
