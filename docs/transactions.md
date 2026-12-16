@@ -91,7 +91,11 @@ Deleting a state releases every reservation, so the transactions that began
 before it hold up none that begin after; the state such a transaction holds
 stays readable with `tofugraph tx state ID`. A server upgraded from a
 version that did not count deletes treats the transactions that were open
-before the last delete the same way.
+before the last delete it has a record of the same way, and also those
+that began more than 400 days before the upgrade: that version removed a
+delete's record 400 days after the delete, so a delete after such a
+transaction began may have left nothing to tell by. A transaction that a
+version counting deletes placed after the last delete stays.
 
 ## Interplay with plain runs
 

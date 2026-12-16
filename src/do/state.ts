@@ -168,6 +168,12 @@ const ADDED_COLUMNS: [string, string, string][] = [
  */
 const LEGACY_GRACE = 24 * 60 * 60 * 1000;
 
+/**
+ * How many days the history keeps a finished transaction, a delete's record among them. Servers before this one kept
+ * them as long, counted from when they began.
+ */
+const HISTORY_DAYS = 400;
+
 /** Largest saved plan file a transaction can hold. */
 export const MAX_PLAN_BYTES = 64 * 1024 * 1024;
 const LABEL = /^[\x20-\x7e]{1,200}$/;
@@ -239,14 +245,17 @@ export class StateDO extends DurableObject<Env> {
           .toArray()[0];
         // A delete whose record was pruned with the history left tombstones one revision past the state it deleted.
         const tomb = this.sql.exec<{ r: number | null }>("SELECT MAX(last_rev) AS r FROM instances WHERE deleted = 1 AND last_tx = 'delete'").toArray()[0]?.r ?? null;
-        if (last) {
-          this.sql.exec("UPDATE transactions SET generation = -1 WHERE status = 'open' AND rowid < ?", last.rowid);
-        } else if (tomb !== null) {
-          // Without the record, when a transaction began cannot be told from its row. One based on a revision up
-          // to the deleted one began before the delete; one based on no revision may have too, and is ended
-          // with it: it can be planned again, while one that began before the delete could never be committed.
-          this.sql.exec("UPDATE transactions SET generation = -1 WHERE status = 'open' AND base_revision <= ?", tomb - 1);
-        }
+        // A transaction that an earlier server gave the generation it counts now began after the last delete it
+        // counted, which came after every delete it did not count: it stays. Of the others, one that began before
+        // the last delete on record is ended, and so is one older than the history keeps a delete's record: a delete
+        // after it began may have left no record and nothing else to tell by, such as a state with outputs only,
+        // or tombstones written over since.
+        this.sql.exec(
+          "UPDATE transactions SET generation = -1 WHERE status = 'open' AND NOT (generation > 0 AND generation = ?) AND (rowid < ? OR created_at < ?)",
+          this.meta()?.generation ?? 0,
+          last?.rowid ?? 0,
+          Date.now() - HISTORY_DAYS * DAY,
+        );
         const cut = Math.max(last?.base_revision ?? 0, tomb === null ? 0 : tomb - 1);
         this.sql.exec("DELETE FROM reservations WHERE tx_id IN (SELECT id FROM transactions WHERE generation = -1)");
         if (last || tomb !== null) this.sql.exec("DELETE FROM instances WHERE deleted = 1 AND (last_tx = 'delete' OR last_rev <= ?)", cut);
@@ -1819,7 +1828,7 @@ export class StateDO extends DurableObject<Env> {
       this.sql.exec(
         `DELETE FROM transactions WHERE status != 'open' AND COALESCE(committed_at, aborted_at, created_at) < ?
            AND NOT EXISTS (SELECT 1 FROM tx_state WHERE tx_state.tx_id = transactions.id)`,
-        now - 400 * DAY,
+        now - HISTORY_DAYS * DAY,
       );
       // Rows of transactions that are gone.
       this.sql.exec("DELETE FROM tx_state WHERE tx_id NOT IN (SELECT id FROM transactions)");

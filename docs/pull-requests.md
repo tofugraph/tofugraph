@@ -152,7 +152,9 @@ projects:
   the default branch's file is read again for this, on the branch the
   claim checked the workflow on, and the person's write access, the apply
   teams and the requirements are checked again. The claim is refused if
-  that branch is no longer the default once the file is read. A change to the
+  that branch is no longer the default once the file is read, or if the
+  pull request got a new head, or was closed or merged, while the
+  requirements were checked. A change to the
   tenant's settings while a comment or merge is checked refuses it, even
   if the settings were changed back.
 - On merge, the file is also read at the commit the merge made, and on the

@@ -83,18 +83,31 @@ whatever GitHub sent. GitHub events for one tenant are handled one at a
 time. A delivery that fails, for example because GitHub's API is down, or
 whose handling was cut short, is tried again after 1, 2, 4 and up to 30
 minutes, 8 times in all (the Worker variable `TOFUGRAPH_EVENT_RETRY_SECONDS`
-sets the first wait); a pull request event that is tried again plans the
-pull request afresh. Later deliveries about the same pull request wait for
-it, so they are handled in the order they came. A delivery that still fails,
-or that GitHub refused with 400, 404, 410 or 422, is dropped and logged;
-GitHub's Redeliver button sends it again.
+sets the first wait). An attempt that moved a pull request to a new head
+records that before it discards anything, so when it is tried again the
+pull request is planned afresh even though its head is already the one
+recorded; an attempt that found the head unchanged, or that planned the new
+head, leaves an apply and the projects planned by name as they are. Later
+deliveries about the same pull request wait for it, so they are handled in
+the order they came. A delivery that still fails, or that GitHub refused
+with 400, 404, 410 or 422, is dropped and logged; GitHub's Redeliver button
+sends it again. One whose last attempt was cut short after it queued runs
+counts as handled.
 
 Starting a run's workflow is retried the same way, as the same run, up to 6
 times, and never more: the attempt is counted before its request is sent.
 The runs that one comment or merge starts are all recorded before the
 first is dispatched, each with the delivery that queued them, so a
 dispatch that was cut short is picked up by the alarm, and a delivery that
-is tried again after it queued its runs only shows them. A request
+is handled again after it queued its runs, whether tried again or sent
+again, only shows them. The plans that a comment's new head gets are not
+the comment's own: a comment tried again after them still runs its command.
+A plan that waits for a pull request's apply is started when that apply
+ends only if it was never sent; one whose dispatch is to be tried again,
+or whose last attempt's workflow may still claim it, is left to the alarm,
+and the alarm reads each due run again before it acts on it. A run whose
+attempts are all sent is never sent again; once its last workflow had its
+time to claim it, it fails, even when GitHub cannot be asked then. A request
 whose answer was lost may have started the workflow anyway: that workflow
 can still claim the run, and of two workflows started for one run the first
 to claim it runs it. After the last attempt, a workflow it started has the
@@ -108,7 +121,9 @@ merge would be now, under the settings it was approved under: the person's
 write access, the apply teams,
 the requirements (for a merge, also those of the configuration at the merge
 commit), and that the pull request is still open, or merged when it applies
-on merge. At the claim, a pull request whose mergeability GitHub is still
+on merge. Since the pull request can change while GitHub is asked, its
+head, and whether it is open or merged, are read again after the
+requirements. At the claim, a pull request whose mergeability GitHub is still
 working out counts as mergeable, since the comment checked it. Plans that
 wait for a pull request's applies are due as soon as the last of those
 ends, however it ends, so the alarm starts them even if the object stops

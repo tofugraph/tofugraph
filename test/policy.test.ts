@@ -573,6 +573,37 @@ describe("what a command and a claim go by", () => {
     await close(32);
   });
 
+  it("does not claim an apply when the pull request changes while its requirements are checked", async () => {
+    await opened(33, "p33");
+    let during: (() => void) | null = null;
+    gh.onRequest = (m, path) => {
+      if (during && m === "GET" && path === "/repos/acme/infra/pulls/33/reviews") {
+        const f = during;
+        during = null;
+        f();
+      }
+    };
+    const pr = gh.pulls.get(33)!;
+    const cases: [() => void, () => void, string][] = [
+      [() => void (pr.sha = "p33b"), () => void (pr.sha = "p33"), "a newer commit was pushed."],
+      [() => void (pr.state = "closed"), () => void (pr.state = "open"), "the pull request was closed without being merged."],
+    ];
+    for (const [change, undo, why] of cases) {
+      const seen = gh.dispatches.length;
+      await say(33, "tofugraph apply");
+      const d = await until("the apply's dispatch", async () => gh.dispatches[seen]);
+      during = change;
+      const { id, res } = await claimAs(d);
+      undo();
+      expect(during).toBeNull();
+      expect(((await res.json()) as { error: string }).error).toBe(why);
+      expect(res.status).toBe(403);
+      expect((await h.runsOf(33)).find((r) => r.id === id)).toMatchObject({ status: "failed" });
+    }
+    gh.onRequest = () => undefined;
+    await close(33);
+  });
+
   // Last: the server keeps the App it read for a minute.
   it("leaves out of the checks the statuses that the App it replaced set", async () => {
     gh.configs.set("main", WITH_CHECKS);
