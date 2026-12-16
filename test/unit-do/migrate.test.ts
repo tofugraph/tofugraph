@@ -49,7 +49,7 @@ describe("the head an apply comment was first read at, recorded by a build that 
     const settings = { apply: "before_merge", runner: "actions", require: [], base_require: [], policy: 1, projects: [app] };
     addPull(t, 6, "B");
     t.db.prepare(`UPDATE pulls SET config = ?, projects = '["app"]' WHERE number = 6`).run(JSON.stringify({ ...settings, sha: "B" }));
-    t.o.gh = async () => ({ json: async () => ({ number: 6, state: "open", merged: false, head: { sha: "B" } }) });
+    t.o.gh = async () => ({ json: async () => ({ number: 6, state: "open", merged: false, head: { sha: "B", repo: { full_name: "acme/infra" } } }) });
     t.o.permission = async () => "write";
     t.o.loadConfig = async () => settings;
     t.o.publish = async () => undefined;
