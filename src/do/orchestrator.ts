@@ -119,6 +119,9 @@ export const HEARTBEAT_TIMEOUT = 10 * MIN;
 export const MAX_RUN = 6 * 60 * MIN;
 /** How long the token of an apply that timed out keeps working for its own transaction, in case the job is still running. */
 const LATE_APPLY = 24 * 60 * MIN;
+/** The entry of a pull request's statuses that says statuses were sent for it, whether GitHub confirmed them or not. */
+const POSTED = "posted";
+
 /** How many times publishing a pull request's comment and statuses is tried again after a failure. */
 const PUBLISH_TRIES = 10;
 const OUTPUT_MAX = 64 * 1024;
@@ -1376,9 +1379,9 @@ export class Orchestrator {
    * that is being applied is never touched, and the state object refuses to
    * abort one that an apply may have changed: that one is kept and shown on
    * the pull request until someone commits or discards it. With names, only
-   * those projects.
+   * those projects; the transactions in keep are left alone.
    */
-  private async discardPlans(pull: PullRow, names: Set<string> | null, why: string): Promise<void> {
+  private async discardPlans(pull: PullRow, names: Set<string> | null, why: string, keep: Set<string> | null = null): Promise<void> {
     // Holds that are settled by now are dropped first, so their plans are discarded below.
     await this.refreshHeld(pull);
     const runs = this.runs(pull);
@@ -1391,7 +1394,7 @@ export class Orchestrator {
     const marks = new Set<string>();
     for (const r of runs) {
       if (r.command !== "plan" || (names && !names.has(r.project))) continue;
-      if (r.tx_id && (applying.has(r.tx_id) || applied.has(r.tx_id))) continue;
+      if (r.tx_id && (applying.has(r.tx_id) || applied.has(r.tx_id) || keep?.has(r.tx_id))) continue;
       const h = r.tx_id ? held.find((x) => x.tx_id === r.tx_id) : undefined;
       if (h) {
         if (!h.discard) marks.add(h.tx_id);
@@ -2405,6 +2408,12 @@ export class Orchestrator {
       }
     }
     if (withStatuses) {
+      // Recorded before the first status is sent, apart from the statuses GitHub confirmed: one GitHub took without
+      // the answer arriving still counts, so that statuses keep coming, also on a head without the file.
+      if (!sent[POSTED]) {
+        sent[POSTED] = "1";
+        this.saveStatuses(pull, sent);
+      }
       for (const [context, st] of Object.entries(statuses(input))) {
         const key = `${pull.head_sha}:${context}`;
         const val = `${st.state}:${st.description}`;
@@ -2418,7 +2427,7 @@ export class Orchestrator {
         this.saveStatuses(pull, sent);
       }
       // Keep only the head commit's entries.
-      for (const k of Object.keys(sent)) if (!k.startsWith(pull.head_sha + ":")) delete sent[k];
+      for (const k of Object.keys(sent)) if (k !== POSTED && !k.startsWith(pull.head_sha + ":")) delete sent[k];
       this.saveStatuses(pull, sent);
     }
     this.savePull(pull);
