@@ -509,7 +509,9 @@ export class Orchestrator {
     if (!cfg) {
       pull.projects = "[]";
       this.savePull(pull);
-      if (pull.config_error || this.heldOf(pull).length) await this.publish(pull);
+      // One that had statuses keeps getting them, so that a required status does not wait forever on a head without
+      // the file.
+      if (pull.config_error || this.heldOf(pull).length || pull.statuses !== "{}") await this.publish(pull);
       return;
     }
     const files = await this.changedFiles(gh, pull);
@@ -1745,8 +1747,9 @@ export class Orchestrator {
     // Transactions that are only waiting to be aborted are not shown.
     const held = kept.filter((h) => !h.aborting);
     const sent = JSON.parse(pull.statuses) as Record<string, string>;
-    // A comment or statuses already posted are kept up to date, for example once the last held transaction is resolved.
-    const posted = Object.keys(sent).some((k) => k.startsWith(pull.head_sha + ":"));
+    // A comment or statuses already posted are kept up to date, for example once the last held transaction is resolved,
+    // also on a newer head: a required status is not left waiting on a head that removed the configuration file.
+    const posted = Object.keys(sent).length > 0;
     const comment = !!(cfg || pull.config_error || pull.note || held.length || pull.comment_id);
     const withStatuses = !!(cfg || pull.config_error || held.length || posted);
     if (!comment && !withStatuses) return unknown;
