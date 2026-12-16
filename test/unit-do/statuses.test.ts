@@ -55,6 +55,12 @@ describe("statuses", () => {
     await t.o.publishNow(pullRow(t, 5));
     expect(Object.fromEntries(sent)).toEqual({ "tofugraph/plan": "pending", "tofugraph/apply": "pending" });
     expect(comment).toContain("The configuration was not read at s2 yet");
+    // Nor do settings recorded before they named the head they were read at.
+    comment = "";
+    t.o.config = () => ({ apply: "before_merge", projects: [], runner: "actions", require: [] });
+    await t.o.publishNow(pullRow(t, 5));
+    expect(comment).toContain("The configuration was not read at s2 yet");
+    t.o.config = () => ({ apply: "before_merge", projects: [], runner: "actions", require: [], sha });
     sha = "s2";
     await t.o.publishNow(pullRow(t, 5));
     expect(Object.fromEntries(sent)).toEqual({ "tofugraph/plan": "success", "tofugraph/apply": "success" });

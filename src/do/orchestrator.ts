@@ -788,7 +788,9 @@ export class Orchestrator {
   private async refresh(installation: number, repo: Repo, pr: PullPayload, actor: string, again = false): Promise<boolean> {
     const up = this.upsertPull(installation, repo, pr);
     const pull = up.pull;
-    const moved = up.moved || again;
+    // Settings not read at this head, as when handling its push was cut short after the head was recorded, leave
+    // this head's plans, projects and autoplan to do: the head is handled as a new one.
+    const moved = up.moved || again || this.config(pull)?.sha !== pull.head_sha;
     if (pull.fork) {
       pull.note = "Pull requests from forks are not planned.";
       this.savePull(pull);
@@ -807,7 +809,7 @@ export class Orchestrator {
       if (!(e instanceof Stale)) throw e;
       // The settings recorded were read at the commit recorded before: they are not this head's, and nothing
       // may run under them. The next event reads them at the head it brings.
-      if (up.moved) Object.assign(pull, { config: null, config_error: null, projects: "[]" });
+      if (moved) Object.assign(pull, { config: null, config_error: null, projects: "[]" });
       this.savePull(pull);
       return false;
     }
@@ -1024,7 +1026,7 @@ export class Orchestrator {
       // Settings read at an earlier head, as when handling a push was cut short, are not this head's, nor are the
       // projects listed with them.
       const stored = this.config(pull);
-      const current = stored !== null && (stored.sha === undefined || stored.sha === pull.head_sha);
+      const current = stored !== null && stored.sha === pull.head_sha;
       const had = current && !pull.config_error;
       let now: RepoConfig | null;
       try {
@@ -1237,6 +1239,15 @@ export class Orchestrator {
       r.agent, r.idle_at ?? null, r.log_url, r.summary, r.output, r.error, r.actor, r.created_at, r.started_at, r.finished_at, r.plan_sha256 ?? null,
       r.state ?? (JSON.parse(r.project_json) as Project).state, r.protocol ?? null, r.policy ?? null, r.installation ?? null,
     );
+    // Plans wait for the pull request's applies without a deadline. Once the last apply ends, however it ends, they
+    // are due at once, in the same step: should this object stop before it dispatches them, the alarm does.
+    if (r.command === "apply" && !ACTIVE.includes(r.status)) {
+      this.sql.exec(
+        `UPDATE runs SET deadline = ? WHERE repo = ? AND number = ? AND command = 'plan' AND status = 'waiting' AND deadline IS NULL
+           AND NOT EXISTS (SELECT 1 FROM runs a WHERE a.repo = runs.repo AND a.number = runs.number AND a.command = 'apply' AND a.status IN ('waiting', 'dispatched', 'running'))`,
+        Date.now(), r.repo, r.number,
+      );
+    }
   }
 
   /** The latest plan and apply run of each shown project at the head commit. */
@@ -1304,11 +1315,18 @@ export class Orchestrator {
     const applying = this.activeRuns(pull, "apply").length > 0;
     const cfg = this.config(pull);
     const policy = cfg ? await this.policyDigest(cfg) : null;
-    for (const p of projects) {
-      const r = this.newRun(pull, p, "plan", actor, null, policy);
-      this.putRun(r);
-      if (!applying) await this.dispatch(pull, r);
-    }
+    const runs = projects.map((p) => this.newRun(pull, p, "plan", actor, null, policy));
+    // All are recorded before any is handed over: due at once, so that should this object stop while it hands one
+    // over, the alarm hands over the others; or, while an apply runs, without a deadline, until it ends (see putRun).
+    const now = Date.now();
+    this.ctx.storage.transactionSync(() => {
+      for (const r of runs) {
+        r.deadline = applying ? null : now;
+        this.putRun(r);
+      }
+    });
+    this.armAlarm();
+    if (!applying) for (const r of runs) await this.dispatch(pull, r);
     this.armAlarm();
   }
 
@@ -1344,10 +1362,10 @@ export class Orchestrator {
     // A run that cannot be handed over fails as any run does that ends without reporting: an apply that was the last
     // one lets the plans that waited for it start (see fail).
     if (!central.runners.includes(r.executor as RunnerKind)) {
-      return this.fail(r, `runner ${r.executor} is not allowed in this tenant; allowed: ${central.runners.join(", ")}`);
+      return this.fail(r, `runner ${r.executor} is not allowed in this tenant; allowed: ${central.runners.join(", ")}`, undefined, false, pull);
     }
     const refusal = this.runRefusal(r.repo, [JSON.parse(r.project_json) as Project]);
-    if (refusal) return this.fail(r, refusal.replace(/\.$/, ""));
+    if (refusal) return this.fail(r, refusal.replace(/\.$/, ""), undefined, false, pull);
     try {
       // The run is bound to the App and installation it is first dispatched under: it is claimed only while they are
       // the tenant's. The App is read from the root object, as the claim reads it: the copy kept here may be of an App
@@ -1359,7 +1377,7 @@ export class Orchestrator {
       }
       r.installation = binding;
     } catch (e) {
-      return this.fail(r, (e as Error).message);
+      return this.fail(r, (e as Error).message, undefined, false, pull);
     }
     if (r.executor === "agent") {
       r.status = "dispatched";
@@ -1386,6 +1404,9 @@ export class Orchestrator {
         e instanceof GitHubError && e.status === 404
           ? `could not start .github/workflows/${workflow} on ${branch}; add it with: tofugraph github workflow`
           : (e as Error).message,
+        undefined,
+        false,
+        pull,
       );
     }
     r.status = "dispatched";
@@ -1450,6 +1471,8 @@ export class Orchestrator {
       pull.held = JSON.stringify(latest);
       this.savePull(pull);
     }
+    // Plans that waited for an apply cancelled above are due now (see putRun).
+    this.armAlarm();
   }
 
   private async stateCall(ref: StateRef, method: string, path: string, body?: unknown): Promise<Response> {
@@ -2279,7 +2302,7 @@ export class Orchestrator {
    * apply's token keeps working for its transaction for a while, since its
    * job may still be running.
    */
-  private async fail(r: RunRow, why: string, logUrl?: string, ended = false): Promise<void> {
+  private async fail(r: RunRow, why: string, logUrl?: string, ended = false, caller?: PullRow): Promise<void> {
     const applying = r.command === "apply" && r.started_at !== null && r.status === "running";
     r.status = "failed";
     r.error = why;
@@ -2293,7 +2316,9 @@ export class Orchestrator {
     else if (r.command === "apply" && r.tx_id) {
       r.error += `. The apply may have changed resources, so transaction ${r.tx_id} on ${p.state}/${p.workspace} is kept open: check the job, then run tofugraph tx commit ${r.tx_id} or tofugraph tx abort ${r.tx_id} with --state ${this.tenant()}/${p.state}/${p.workspace}`;
     }
-    const pull = this.pull(r.repo, r.number)!;
+    // The caller's copy of the pull request, when it has one, so that the comment this posts is the one the caller
+    // updates after: a copy read here would post its own.
+    const pull = caller ?? this.pull(r.repo, r.number)!;
     // Held first, with the change, so that it is listed whatever happens below.
     if (applying && r.tx_id) this.hold(pull, r, r.tx_id, `apply run ${r.id} stopped reporting: ${why}`);
     if (r.command === "plan" && r.tx_id) this.pendAbort(pull, r, r.tx_id, why);
@@ -2354,7 +2379,11 @@ export class Orchestrator {
         if (r.status === "waiting") {
           const pull = this.pull(r.repo, r.number);
           try {
-            if (pull) {
+            if (pull && r.command === "plan" && this.activeRuns(pull, "apply").length) {
+              // It waits for the apply to finish, which makes it due again.
+              r.deadline = null;
+              this.putRun(r);
+            } else if (pull) {
               await this.dispatch(pull, r);
               await this.publish(pull);
             } else {
@@ -2497,8 +2526,9 @@ export class Orchestrator {
         )
         .map((v) => v.name);
     }
-    // Settings recorded at an earlier head, as when handling a push was cut short, do not say what this head changes.
-    const stale = !!cfg && cfg.sha !== undefined && cfg.sha !== pull.head_sha;
+    // Settings recorded at an earlier head, as when handling a push was cut short, or before the head they were read at
+    // was recorded, do not say what this head changes.
+    const stale = !!cfg && cfg.sha !== pull.head_sha;
     const input: CommentInput = { sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects: views, note: pull.note, configError: pull.config_error, unread: stale, held, replan };
     let failed: unknown = null;
     if (comment) {
