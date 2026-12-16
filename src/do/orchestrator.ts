@@ -132,6 +132,17 @@ const REPORT_GRACE = 60 * MIN;
 /** How many times publishing a pull request's comment and statuses is tried again after a failure. */
 const PUBLISH_TRIES = 10;
 const OUTPUT_MAX = 64 * 1024;
+
+/** At most this many runs, or this much output, is sealed in one go by sealTextOutputs. */
+const SEAL_ROWS = 500;
+const SEAL_BYTES = 8 * 1024 * 1024;
+
+/**
+ * A pull request's comment opens at most this many sealed outputs, and this much output in all: it has room for
+ * about 60,000 characters of output, at least 500 for each output it shows.
+ */
+const COMMENT_OPEN_RUNS = 128;
+const COMMENT_OPEN_BYTES = 2 * 1024 * 1024;
 /** How run output is stored, in runs.output_format: as text, or sealed with the deployment's encryption key and base64 encoded. */
 const OUTPUT_TEXT = 0;
 const OUTPUT_SEALED = 1;
@@ -426,11 +437,14 @@ export class Orchestrator {
 
   /**
    * Seals output stored as text before the deployment had an encryption key, a batch at a time, for at most
-   * budget milliseconds; an alarm soon after goes on with the rest.
+   * budget milliseconds and at most SEAL_ROWS runs or SEAL_BYTES of output, since a Worker's clock does not move
+   * while it only computes; an alarm soon after goes on with the rest.
    */
   async sealTextOutputs(budget = 5_000): Promise<void> {
     if (!this.sealer.enabled) return;
     const end = Date.now() + budget;
+    let rowsDone = 0;
+    let bytesDone = 0;
     for (;;) {
       const rows = this.sql
         .exec<{ id: string; output: string }>(`SELECT id, output FROM runs WHERE output_format = ${OUTPUT_TEXT} AND output IS NOT NULL LIMIT 50`)
@@ -443,8 +457,10 @@ export class Orchestrator {
         const o = await this.sealOutput(row.output);
         // Unless a report replaced the output meanwhile.
         this.sql.exec(`UPDATE runs SET output = ?, output_format = ? WHERE id = ? AND output_format = ${OUTPUT_TEXT} AND output = ?`, o.output, o.format, row.id, row.output);
+        rowsDone++;
+        bytesDone += row.output.length;
       }
-      if (Date.now() > end) {
+      if (Date.now() > end || rowsDone >= SEAL_ROWS || bytesDone >= SEAL_BYTES) {
         // The alarm goes on with the rest.
         this.sealPending = true;
         this.armAlarm();
@@ -1180,7 +1196,7 @@ export class Orchestrator {
         MAX_CHECKS / 100,
       );
       // A review that was not read may request changes.
-      if (reviews.length >= MAX_CHECKS) return [...out, `The pull request has more than ${MAX_CHECKS} reviews, more than Tofugraph reads.`];
+      if (reviews.length >= MAX_CHECKS) return [...out, `The pull request has at least ${MAX_CHECKS} reviews, as many as Tofugraph reads, so one it did not read may change the outcome.`];
       const latest = new Map<string, (typeof reviews)[number]>();
       for (const r of reviews) if (r.user && ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(r.state)) latest.set(r.user.login, r);
       // An approval counts only for the commit it was given on: what is applied is the head.
@@ -1263,17 +1279,30 @@ export class Orchestrator {
   }
 
   /** The projects' runs, with their output opened. */
-  private async openViews(pull: PullRow): Promise<ProjectView[]> {
-    return Promise.all(
-      this.projectRuns(pull).map(async ({ p, plan, apply }) => ({
-        name: p.name,
-        dir: p.dir,
-        state: p.state,
-        workspace: p.workspace,
-        plan: plan && (await this.openRunView(plan)),
-        apply: apply && (await this.openRunView(apply)),
-      })),
-    );
+  /**
+   * The pull request's projects with their runs, outputs opened for the comment. Outputs are opened one at a time,
+   * up to COMMENT_OPEN_RUNS and COMMENT_OPEN_BYTES, which is more than the comment can show; leftOut counts the rest.
+   */
+  private async openViews(pull: PullRow): Promise<{ projects: ProjectView[]; leftOut: number }> {
+    let runs = 0;
+    let bytes = 0;
+    let leftOut = 0;
+    const open = async (r: RunRow | null) => {
+      if (!r) return r;
+      if (r.output === null || !["succeeded", "failed"].includes(r.status)) return runView(r);
+      if (runs >= COMMENT_OPEN_RUNS || bytes >= COMMENT_OPEN_BYTES) {
+        leftOut++;
+        return runView(r, null);
+      }
+      runs++;
+      bytes += r.output.length;
+      return this.openRunView(r);
+    };
+    const projects: ProjectView[] = [];
+    for (const { p, plan, apply } of this.projectRuns(pull)) {
+      projects.push({ name: p.name, dir: p.dir, state: p.state, workspace: p.workspace, plan: await open(plan), apply: await open(apply) });
+    }
+    return { projects, leftOut };
   }
 
   private stateRef(p: Project): StateRef {
@@ -2322,8 +2351,8 @@ export class Orchestrator {
     const comment = !!(cfg || pull.config_error || pull.note || held.length || pull.comment_id);
     const withStatuses = !!(cfg || pull.config_error || held.length || posted);
     if (!comment && !withStatuses) return unknown;
-    const projects = await this.openViews(pull);
-    const input: CommentInput = { sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects, note: pull.note, configError: pull.config_error, held };
+    const { projects, leftOut } = await this.openViews(pull);
+    const input: CommentInput = { sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects, note: pull.note, configError: pull.config_error, held, leftOut };
     const gh = await this.gh(pull.installation_id);
     let failed: unknown = null;
     if (comment) {

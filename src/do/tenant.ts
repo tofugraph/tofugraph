@@ -30,16 +30,29 @@ export interface SummaryTotals extends InstanceSummary {
   /** States that are not counted at all, up to MAX_UNCOUNTED; uncounted_more counts the others. */
   uncounted: { state: string; workspace: string }[];
   uncounted_more: number;
+  /** Set when the totals cover only the states up to this one, given as STATE/WORKSPACE: ask again after it. */
+  next: string | null;
 }
 
 /** At most this many states that were not counted are named. */
 export const MAX_UNCOUNTED = 100;
 
-/** Adds one state's summary to totals. */
-export function addSummary(total: InstanceSummary & { by_state: Record<string, number> }, s: { state: string; workspace: string }, sum: InstanceSummary): void {
+/** Roughly how large the names in one answer of summarize may grow before the rest is left for another one. */
+export const SUMMARY_PAGE_BYTES = 2 * 1024 * 1024;
+
+/** Adds one state's summary to totals. Returns roughly how many bytes of new names it added. */
+export function addSummary(total: InstanceSummary & { by_state: Record<string, number> }, s: { state: string; workspace: string }, sum: InstanceSummary): number {
   total.instances += sum.instances;
-  total.by_state[`${s.state}/${s.workspace}`] = sum.instances;
-  for (const k of ["by_type", "by_module", "by_provider"] as const) for (const [n, c] of Object.entries(sum[k])) total[k][n] = (total[k][n] ?? 0) + c;
+  const name = `${s.state}/${s.workspace}`;
+  total.by_state[name] = sum.instances;
+  let added = name.length + 16;
+  for (const k of ["by_type", "by_module", "by_provider"] as const) {
+    for (const [n, c] of Object.entries(sum[k])) {
+      if (total[k][n] === undefined) added += n.length + 16;
+      total[k][n] = (total[k][n] ?? 0) + c;
+    }
+  }
+  return added;
 }
 
 export interface StateSummary {
@@ -289,7 +302,8 @@ export class TenantDO extends DurableObject<Env> {
     this.ready();
     // Updates are sent in the background, retried, and can arrive out of order; an older one never replaces a newer
     // one. Each carries the state object's counter, which a delete raises too, though it keeps the revision number.
-    // Rows from before the counter are compared by revision.
+    // Rows from before the counter are compared by revision, then by time; on a tie a deletion, then a row with the
+    // counter, wins.
     this.sql.exec(
       `INSERT INTO catalog (state, workspace, revision, serial, resources, instances, deleted, terraform_version, updated_at, summary, seq)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -297,7 +311,10 @@ export class TenantDO extends DurableObject<Env> {
          instances = excluded.instances, deleted = excluded.deleted, terraform_version = excluded.terraform_version, updated_at = excluded.updated_at,
          summary = excluded.summary, seq = excluded.seq
        WHERE CASE WHEN excluded.seq IS NOT NULL AND catalog.seq IS NOT NULL THEN excluded.seq > catalog.seq
-                  ELSE excluded.revision > catalog.revision OR (excluded.revision = catalog.revision AND excluded.updated_at >= catalog.updated_at) END`,
+                  WHEN excluded.revision != catalog.revision THEN excluded.revision > catalog.revision
+                  WHEN excluded.updated_at != catalog.updated_at THEN excluded.updated_at > catalog.updated_at
+                  WHEN excluded.deleted != catalog.deleted THEN excluded.deleted > catalog.deleted
+                  ELSE excluded.seq IS NOT NULL OR catalog.seq IS NULL END`,
       s.state, s.workspace, s.revision, s.serial, s.resources, s.instances, s.deleted ? 1 : 0, s.terraform_version, s.updated_at,
       s.summary ? JSON.stringify(s.summary) : null, s.seq ?? null,
     );
@@ -308,16 +325,33 @@ export class TenantDO extends DurableObject<Env> {
    * caller's key's states (null for all) and an optional state name glob. The sums are made here, so that what
    * crosses to the Worker stays small however many states there are. States whose summary the catalog does not
    * hold are returned, up to maxMissing, for the Worker to ask directly; the rest are only counted, and up to
-   * MAX_UNCOUNTED of them are named.
+   * MAX_UNCOUNTED of them are named. Once the names in the answer reach SUMMARY_PAGE_BYTES, the rest is left for
+   * another call: next says after which state to continue, and the caller adds up the answers.
    */
-  async summarize(scope: string[] | null, stateGlob: string | null, maxMissing: number): Promise<SummaryTotals> {
+  async summarize(scope: string[] | null, stateGlob: string | null, maxMissing: number, after: string | null = null): Promise<SummaryTotals> {
     this.ready();
-    const total: SummaryTotals = { instances: 0, by_type: {}, by_module: {}, by_provider: {}, by_state: {}, missing: [], uncounted: [], uncounted_more: 0 };
-    const rows = this.sql.exec<{ state: string; workspace: string; summary: string | null }>("SELECT state, workspace, summary FROM catalog WHERE deleted = 0 ORDER BY state, workspace");
+    const total: SummaryTotals = { instances: 0, by_type: {}, by_module: {}, by_provider: {}, by_state: {}, missing: [], uncounted: [], uncounted_more: 0, next: null };
+    const [afterState, afterWorkspace] = after ? (after.split("/") as [string, string?]) : [null, null];
+    const rows =
+      afterState !== null
+        ? this.sql.exec<{ state: string; workspace: string; summary: string | null }>(
+            "SELECT state, workspace, summary FROM catalog WHERE deleted = 0 AND (state > ?1 OR (state = ?1 AND workspace > ?2)) ORDER BY state, workspace",
+            afterState,
+            afterWorkspace ?? "",
+          )
+        : this.sql.exec<{ state: string; workspace: string; summary: string | null }>("SELECT state, workspace, summary FROM catalog WHERE deleted = 0 ORDER BY state, workspace");
+    let size = 0;
+    let last: string | null = null;
     for (const r of rows) {
       if (scope && !scope.some((g) => globMatch(g, r.state))) continue;
       if (stateGlob && !globMatch(stateGlob, r.state)) continue;
-      if (r.summary) addSummary(total, r, JSON.parse(r.summary) as InstanceSummary);
+      if (size >= SUMMARY_PAGE_BYTES) {
+        total.next = last;
+        break;
+      }
+      last = `${r.state}/${r.workspace}`;
+      size += 64;
+      if (r.summary) size += addSummary(total, r, JSON.parse(r.summary) as InstanceSummary);
       else if (total.missing.length < maxMissing) total.missing.push({ state: r.state, workspace: r.workspace });
       else if (total.uncounted.length < MAX_UNCOUNTED) total.uncounted.push({ state: r.state, workspace: r.workspace });
       else total.uncounted_more++;

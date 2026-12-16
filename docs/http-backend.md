@@ -72,7 +72,11 @@ chunks. When the Worker has a `TOFUGRAPH_ENCRYPTION_KEY` secret (created by
 attributes, outputs, saved plans and the output of pull request runs are
 encrypted with AES-256-GCM before they are stored. Keep a copy of the key:
 without it the stored states cannot be read. Run output stored before the
-key was set is encrypted when its tenant next starts.
+key was set is encrypted when its tenant next starts, a batch at a time,
+and an alarm goes on with the rest. Until then it stays readable as stored,
+and afterwards copies of it may survive in the database's free pages and in
+Cloudflare's point-in-time recovery of Durable Objects (up to 30 days), as
+with anything that is overwritten there.
 
 An instance or output larger than 7.5 MiB does not fit in a row; a write
 that holds one is refused with 413 and names it (`address` or `output` in

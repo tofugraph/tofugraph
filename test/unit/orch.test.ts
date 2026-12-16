@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseCommand } from "../../src/lib/orch/commands";
 import { ConfigError, DEFAULT_CENTRAL, parseCentral, parseRepoConfig, projectMatches, repoStateGlobs } from "../../src/lib/orch/config";
 import { checksProblem } from "../../src/lib/orch/checks";
-import { renderComment, statuses, tail, type ProjectView } from "../../src/lib/orch/render";
+import { escapeFence, renderComment, statuses, tail, type ProjectView } from "../../src/lib/orch/render";
 
 describe("repository config", () => {
   const yml = `
@@ -187,6 +187,25 @@ describe("rendering", () => {
     expect(body.split("</details>").length).toBe(4);
     // No run of three backticks is left inside an output.
     for (const block of body.split("<details>").slice(1)) expect(block.slice(block.indexOf("```\n") + 4, block.lastIndexOf("\n```"))).not.toContain("```");
+    // Longer runs too, which an escape that handled only runs of three left longer when escaped a second time.
+    for (const run of ["````", "`````", "``````` x"]) {
+      const long = Array.from({ length: 3 }, (_, i) => ({ ...view({ output: run.repeat(30_000) }), name: `p${i}` }));
+      const b = renderComment({ sha: "abc", apply: "before_merge", projects: long, note: null, configError: null });
+      expect(b.length).toBeLessThanOrEqual(65_536);
+      expect(b).not.toContain("(cut to fit GitHub's comment limit)");
+      expect(b.split("<details>").length).toBe(b.split("</details>").length);
+      for (const block of b.split("<details>").slice(1)) expect(block.slice(block.indexOf("```\n") + 4, block.lastIndexOf("\n```"))).not.toContain("```");
+    }
+  });
+
+  it("escapes code fences so that escaping again changes nothing", () => {
+    for (let n = 0; n < 12; n++) {
+      const text = `a${"`".repeat(n)}b${"`".repeat(n + 1)}`;
+      const once = escapeFence(text);
+      expect(once).not.toContain("```");
+      expect(escapeFence(once)).toBe(once);
+      expect(once.replace(/\u200b/g, "")).toBe(text);
+    }
   });
 });
 
@@ -219,8 +238,8 @@ describe("checks requirement", () => {
     expect(checksProblem([{ context: "lint", state: "failure" }, { context: "lint", state: "success" }], [], bot)).toBe("These checks have not passed: lint.");
   });
 
-  it("does not pass when there are more checks than it reads", () => {
-    expect(checksProblem([], Array.from({ length: 1000 }, () => ok), bot)).toMatch(/more than 1000/);
-    expect(checksProblem(Array.from({ length: 1000 }, () => ({ context: "lint", state: "success" })), [ok], bot)).toMatch(/more than 1000/);
+  it("does not pass when there may be more checks than it reads", () => {
+    expect(checksProblem([], Array.from({ length: 1000 }, () => ok), bot)).toMatch(/at least 1000 statuses or check runs, as many as Tofugraph reads/);
+    expect(checksProblem(Array.from({ length: 1000 }, () => ({ context: "lint", state: "success" })), [ok], bot)).toMatch(/at least 1000 statuses or check runs, as many as Tofugraph reads/);
   });
 });

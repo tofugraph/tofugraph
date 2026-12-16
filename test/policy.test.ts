@@ -112,7 +112,7 @@ describe("pull request settings", () => {
     const many = Array.from({ length: 1000 }, (_, i) => ({ sha: "p2", context: `lint-${i}`, state: "success", description: "", creator: "ci" }));
     gh.statuses.push(...many);
     await say(2, "tofugraph apply");
-    await refused(2, "apply", "The head commit has more than 1000 statuses or check runs, more than Tofugraph reads.");
+    await refused(2, "apply", "The head commit has at least 1000 statuses or check runs, as many as Tofugraph reads, so one it did not read may have failed.");
     gh.statuses = gh.statuses.filter((s) => !(many as typeof gh.statuses).includes(s));
 
     // With every check passed, it applies.

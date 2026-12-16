@@ -12,7 +12,7 @@ import type { StateRef } from "../lib/names";
 import type { Project } from "../lib/orch/config";
 import { RUNNER_PROTOCOL } from "../lib/orch/protocol";
 import { ApiError, apiStatePath, Client, UsageError } from "./client";
-import { Runner, tfCommand } from "./run";
+import { ReportLostError, Runner, tfCommand } from "./run";
 
 export interface ClaimedRun {
   token: string;
@@ -191,7 +191,7 @@ export async function executeRun(
     opts.log(`tofugraph: ${run.command} of ${run.project.name} succeeded`);
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    if (succeeded && !alreadyReported) throw new Error(`the ${run.command} succeeded, but its result could not be reported: ${msg}`);
+    if (succeeded && !alreadyReported) throw new ReportLostError(`the ${run.command} succeeded, but its result could not be reported: ${msg}`);
     if (!alreadyReported) await report({ ok: false, error: msg }).catch((re: unknown) => opts.log(`tofugraph: reporting the failure: ${(re as Error).message}`));
     if (e instanceof ApiError && e.status === 409 && !msg.includes("conflict")) throw new Error(`the run was cancelled or changed: ${msg}`);
     throw e;

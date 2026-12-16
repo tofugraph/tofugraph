@@ -18,29 +18,45 @@ import { inflateRawSync } from "node:zlib";
 
 const MAX_ENTRY = 64 * 1024 * 1024;
 
-/** Returns the contents of the zip entry called name. Refuses archives it cannot read unambiguously. */
+const CRC_TABLE = Uint32Array.from({ length: 256 }, (_, n) => {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  return c >>> 0;
+});
+
+/** CRC-32 as zip uses it. */
+export function crc32(b: Uint8Array): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < b.length; i++) c = CRC_TABLE[(c ^ b[i]!) & 0xff]! ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+/**
+ * Returns the contents of the zip entry called name. Takes only the layout that Go's archive/zip writes, which is
+ * what OpenTofu and Terraform use, and refuses anything that another zip reader could read differently: a comment
+ * or other bytes after the directory, bytes between the directory and its end record, zip64, entries named twice.
+ */
 export function zipEntry(zip: Uint8Array, name: string): Uint8Array {
   const v = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
   const fail = (why: string): never => {
     throw new Error(`the plan file is not a plan this version can check (${why})`);
   };
-  // The end of central directory record: the last one whose comment reaches exactly the end of the file.
-  let end = -1;
-  for (let i = zip.length - 22; i >= Math.max(0, zip.length - 22 - 0xffff); i--) {
-    if (v.getUint32(i, true) === 0x06054b50 && i + 22 + v.getUint16(i + 20, true) === zip.length) {
-      end = i;
-      break;
-    }
-  }
-  if (end < 0) fail("no zip directory");
+  // The end of central directory record ends the file, with no comment. Go's reader takes the last record it finds,
+  // and this one is the last there can be.
+  const end = zip.length - 22;
+  if (end < 0 || v.getUint32(end, true) !== 0x06054b50) fail("no zip directory at the end of the file");
+  if (v.getUint16(end + 20, true) !== 0) fail("zip comment");
+  if (v.getUint16(end + 4, true) !== 0 || v.getUint16(end + 6, true) !== 0) fail("multi-disk zip");
   const count = v.getUint16(end + 10, true);
   const dirSize = v.getUint32(end + 12, true);
   const dirAt = v.getUint32(end + 16, true);
-  if (count === 0xffff || dirSize === 0xffffffff || dirAt === 0xffffffff) fail("zip64");
-  if (v.getUint16(end + 8, true) !== count || dirAt + dirSize > end) fail("bad zip directory");
+  if (count === 0xffff || dirSize === 0xffff || dirSize === 0xffffffff || dirAt === 0xffffffff) fail("zip64");
+  if (end >= 20 && v.getUint32(end - 20, true) === 0x07064b50) fail("zip64");
+  // The directory ends where the end record starts, so that no reader looks for it, or for more entries, elsewhere.
+  if (v.getUint16(end + 8, true) !== count || dirAt + dirSize !== end) fail("bad zip directory");
   const decoder = new TextDecoder("utf-8", { fatal: true });
   const seen = new Set<string>();
-  let found: { method: number; size: number; raw: number; offset: number } | null = null;
+  let found: { method: number; crc: number; size: number; raw: number; offset: number } | null = null;
   let p = dirAt;
   for (let n = 0; n < count; n++) {
     if (p + 46 > end || v.getUint32(p, true) !== 0x02014b50) fail("bad zip entry");
@@ -52,7 +68,13 @@ export function zipEntry(zip: Uint8Array, name: string): Uint8Array {
     seen.add(entry);
     if (entry === name) {
       if (v.getUint16(p + 8, true) & 1) fail("encrypted entry");
-      found = { method: v.getUint16(p + 10, true), size: v.getUint32(p + 24, true), raw: v.getUint32(p + 20, true), offset: v.getUint32(p + 42, true) };
+      found = {
+        method: v.getUint16(p + 10, true),
+        crc: v.getUint32(p + 16, true),
+        size: v.getUint32(p + 24, true),
+        raw: v.getUint32(p + 20, true),
+        offset: v.getUint32(p + 42, true),
+      };
     }
     p = next;
   }
@@ -74,6 +96,7 @@ export function zipEntry(zip: Uint8Array, name: string): Uint8Array {
     }
   } else return fail(`compression method ${f.method}`);
   if (out.length !== f.size) fail(`${name} has the wrong size`);
+  if (crc32(out) !== f.crc) fail(`${name} has the wrong checksum`);
   return out;
 }
 
@@ -264,17 +287,23 @@ export function planBackend(planFile: Uint8Array): PlanBackend {
   return { type: type ? decoder.decode(type) : "", config: config as Record<string, unknown>, workspace: workspace ? decoder.decode(workspace) : "" };
 }
 
+type Addresses = { address: string; lock_address: string; unlock_address: string };
+
 /**
  * Checks that a saved plan's backend is the http backend at exactly the given addresses, with no password, headers
- * or switched-off certificate checks of its own. Throws an error that says what differs.
+ * or switched-off certificate checks of its own. An address the plan leaves out is read from the environment when
+ * the plan is applied: fromEnv gives the addresses the environment will hold then. Throws an error that says what
+ * differs.
  */
-export function checkPlanBackend(planFile: Uint8Array, want: { address: string; lock_address: string; unlock_address: string }): void {
+export function checkPlanBackend(planFile: Uint8Array, want: Addresses, fromEnv?: Addresses): void {
   const be = planBackend(planFile);
   const problems: string[] = [];
   if (be.type !== "http") problems.push(`it uses the ${be.type || "unnamed"} backend`);
   else {
     for (const k of ["address", "lock_address", "unlock_address"] as const) {
-      if (be.config[k] !== want[k]) problems.push(`its ${k} is ${typeof be.config[k] === "string" ? be.config[k] : "not set"}, not ${want[k]}`);
+      const set = be.config[k];
+      const got = set === null || set === undefined ? fromEnv?.[k] : set;
+      if (got !== want[k]) problems.push(`its ${k} is ${typeof got === "string" ? got : "not set"}, not ${want[k]}`);
     }
     if (be.config.password !== null && be.config.password !== undefined) problems.push("it sets a password");
     const headers = be.config.headers;

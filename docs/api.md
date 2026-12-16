@@ -68,7 +68,7 @@ It cannot create agent keys.
 | `GET /tenants/{t}/states[?deleted=true]` | viewer | the tenant's states and workspaces |
 | `GET /tenants/{t}/audit[?limit=&before=]` | admin | audit log, newest first; see below |
 | `GET /tenants/{t}/resources` | viewer | search every state; see below |
-| `GET /tenants/{t}/resources/summary[?state=GLOB]` | viewer | instance counts by type, module, provider and state, from the tenant's catalog; states that could not be counted are listed under `incomplete` |
+| `GET /tenants/{t}/resources/summary[?state=GLOB][&after=S/W]` | viewer | instance counts by type, module, provider and state, from the tenant's catalog; states that could not be counted are listed under `incomplete` (up to 100, the rest counted in `incomplete_more`). A large tenant answers in pages: `next` names the last state counted, and the same request with `after` set to it counts the states after it; the CLI adds the pages up |
 | `GET /states/{t}/{s}/{w}` | viewer | metadata of one state |
 | `GET /states/{t}/{s}/{w}/revisions[?limit=&before=]` | viewer | revisions, newest first |
 | `GET /states/{t}/{s}/{w}/revisions/{n}` | viewer | the state file of revision n |
@@ -84,10 +84,10 @@ It cannot create agent keys.
 | `POST /states/{t}/{s}/{w}/transactions` `{label}` | planner | open a transaction owned by the calling key, with an optional label shown in conflicts |
 | `GET /states/{t}/{s}/{w}/transactions/{id}` | viewer | a transaction with its log; `applied` says whether an apply may have changed it (see below) |
 | `PUT /states/{t}/{s}/{w}/transactions/{id}/intent` `{addresses}` | owner or applier | reserve planned changes |
-| `PUT, GET /states/{t}/{s}/{w}/transactions/{id}/plan` | owner or applier | save or download the transaction's plan file (raw bytes, up to 64 MiB, stored and sent in 1 MiB chunks) |
+| `PUT, GET /states/{t}/{s}/{w}/transactions/{id}/plan` | owner or applier | save or download the transaction's plan file (raw bytes, up to 64 MiB, stored and sent in 1 MiB chunks); a download carries the file's sha256 in `x-tofugraph-sha256`, and fails part way if the file is replaced while it is read |
 | `GET /states/{t}/{s}/{w}/transactions/{id}/state` | owner or applier | the state the transaction holds: what was written to it, else its base revision, or once committed the revision it committed; 410 once that is gone |
 | `PUT /states/{t}/{s}/{w}/transactions/{id}/unsaved-state` (raw bytes, up to 64 MiB) | applier | keep the state an apply wrote but the server refused, for example for its size; the transaction stays open and cannot be committed until a state is written to it again |
-| `GET /states/{t}/{s}/{w}/transactions/{id}/unsaved-state` | owner or applier | that kept state; 404 if there is none |
+| `GET /states/{t}/{s}/{w}/transactions/{id}/unsaved-state` | owner or applier | that kept state, with its sha256 in `x-tofugraph-sha256` (also `unsaved_sha256` on the transaction); 404 if there is none |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/applying` | applier | check that the plan can still be committed, and mark the apply as started; see below |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/commit` | applier | commit; committing a committed transaction again returns it unchanged |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/abort` `{reason, discard_state}` | owner or applier | abort; see below |

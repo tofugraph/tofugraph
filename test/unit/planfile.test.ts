@@ -1,6 +1,6 @@
 import { deflateRawSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { checkPlanBackend, planBackend, zipEntry } from "../../src/cli/planfile";
+import { checkPlanBackend, crc32, planBackend, zipEntry } from "../../src/cli/planfile";
 
 // Small writers for the formats a plan file uses, so that the tests can build plans that tofu would never write.
 
@@ -15,6 +15,7 @@ function zip(entries: { name: string; data: Uint8Array; deflate?: boolean }[], c
     const lv = new DataView(local.buffer);
     lv.setUint32(0, 0x04034b50, true);
     lv.setUint16(8, e.deflate ? 8 : 0, true);
+    lv.setUint32(14, crc32(e.data), true);
     lv.setUint32(18, body.length, true);
     lv.setUint32(22, e.data.length, true);
     lv.setUint16(26, name.length, true);
@@ -23,6 +24,7 @@ function zip(entries: { name: string; data: Uint8Array; deflate?: boolean }[], c
     const cv = new DataView(central.buffer);
     cv.setUint32(0, 0x02014b50, true);
     cv.setUint16(10, e.deflate ? 8 : 0, true);
+    cv.setUint32(16, crc32(e.data), true);
     cv.setUint32(20, body.length, true);
     cv.setUint32(24, e.data.length, true);
     cv.setUint16(28, name.length, true);
@@ -142,9 +144,40 @@ describe("plan file backends", () => {
     // Garbage, and a zip with no plan in it.
     expect(() => zipEntry(new TextEncoder().encode("not a zip"), "tfplan")).toThrow(/no zip directory/);
     expect(() => zipEntry(zip([{ name: "x", data: new Uint8Array(1) }]), "tfplan")).toThrow(/no tfplan entry/);
-    // A comment that does not reach the end of the file is not an end record.
-    const p = plan(concat([version, field(13, backend())]));
-    expect(() => zipEntry(concat([p, new Uint8Array([1, 2, 3])]), "tfplan")).toThrow(/no zip directory/);
-    expect(zipEntry(zip([{ name: "tfplan", data: good }], "a comment"), "tfplan")).toEqual(good);
+  });
+
+  it("takes only the zip layout that tofu writes", () => {
+    const good = concat([version, field(13, backend())]);
+    const bad = concat([version, field(13, backend("http", config({ address: "https://evil.example.com/x" })))]);
+    const p = zip([{ name: "tfplan", data: good }]);
+    expect(zipEntry(p, "tfplan")).toEqual(good);
+    // Bytes after the end record: Go's reader takes the last end record whose comment fits in the file, which could
+    // be one hidden in those bytes, so nothing may follow the end record.
+    expect(() => zipEntry(concat([p, new Uint8Array([1, 2, 3])]), "tfplan")).toThrow(/no zip directory at the end/);
+    const hidden = zip([{ name: "tfplan", data: bad }]);
+    expect(() => zipEntry(concat([p, hidden.subarray(hidden.length - 22 - 46 - 6), new Uint8Array([0])]), "tfplan")).toThrow(/no zip directory at the end/);
+    // A comment, which could itself hold an end record.
+    expect(() => zipEntry(zip([{ name: "tfplan", data: good }], "a comment"), "tfplan")).toThrow(/no zip directory at the end/);
+    const long = p.slice();
+    new DataView(long.buffer).setUint16(long.length - 2, 5, true);
+    expect(() => zipEntry(long, "tfplan")).toThrow(/zip comment/);
+    // A second archive with its own end record, followed by the first one's directory: two complete layouts.
+    const evil = zip([{ name: "tfplan", data: bad }]);
+    expect(() => zipEntry(concat([evil, p]), "tfplan")).toThrow(/bad zip directory/);
+    // Bytes between the directory and its end record, where Go would look for more entries or another directory.
+    const gap = concat([p.subarray(0, p.length - 22), new Uint8Array(4), p.subarray(p.length - 22)]);
+    expect(() => zipEntry(gap, "tfplan")).toThrow(/bad zip directory/);
+    // An entry whose contents do not match its checksum.
+    const flipped = p.slice();
+    const at = 30 + "tfplan".length;
+    flipped[at] = flipped[at]! ^ 1;
+    expect(() => zipEntry(flipped, "tfplan")).toThrow(/wrong checksum/);
+    // Disk numbers and zip64 markers.
+    const disk = p.slice();
+    new DataView(disk.buffer).setUint16(disk.length - 22 + 4, 1, true);
+    expect(() => zipEntry(disk, "tfplan")).toThrow(/multi-disk/);
+    const z64 = p.slice();
+    new DataView(z64.buffer).setUint16(z64.length - 22 + 10, 0xffff, true);
+    expect(() => zipEntry(z64, "tfplan")).toThrow(/zip64/);
   });
 });

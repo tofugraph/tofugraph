@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -7,7 +8,7 @@ import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parseStateName, stateFromAddress } from "../../src/cli/client";
 import { pendingMigrations, scriptMetadata } from "../../src/cli/deploy";
-import { checkPlanArgs, plannedChanges } from "../../src/cli/run";
+import { ReportLostError, UnsavedStateError, checkPlanArgs, exitCode, plannedChanges } from "../../src/cli/run";
 import { planSummary, sendReport } from "../../src/cli/runner";
 import { ApiError } from "../../src/cli/client";
 import { planCell, planHasChanges } from "../../src/lib/orch/render";
@@ -199,5 +200,52 @@ describe("applying a saved plan", () => {
       server.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("downloading a kept state", () => {
+  it("fails when the bytes do not match the digest the server sent", async () => {
+    const body = JSON.stringify({ version: 4, serial: 2 });
+    let digest = createHash("sha256").update(body).digest("hex");
+    const server = createServer((req, res) => {
+      res.setHeader("content-type", "application/json");
+      res.setHeader("x-tofugraph-sha256", digest);
+      res.end(body);
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const at = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const dir = mkdtempSync(join(tmpdir(), "tofugraph-download-"));
+    const cli = () =>
+      new Promise<{ status: number | null; stdout: string; stderr: string }>((done) => {
+        const child = spawn(process.execPath, [resolve("dist/cli.js"), "tx", "state", "t1", "--unsaved", "--state", "acme/net"], {
+          cwd: dir,
+          env: { PATH: process.env.PATH ?? "", HOME: dir, TOFUGRAPH_URL: at, TOFUGRAPH_API_KEY: "tg_acme_secret" },
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (d: Buffer) => (stdout += d));
+        child.stderr.on("data", (d: Buffer) => (stderr += d));
+        child.on("close", (status) => done({ status, stdout, stderr }));
+      });
+    try {
+      const good = await cli();
+      expect(good.status).toBe(0);
+      expect(good.stdout).toBe(body);
+      digest = "0".repeat(64);
+      const bad = await cli();
+      expect(bad.status).toBe(1);
+      expect(bad.stderr).toContain(`is not the one the server holds (sha256 ${digest}); download it again`);
+    } finally {
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("exit codes", () => {
+  it("tells the agent to keep a run's directory, or to report nothing", () => {
+    expect(exitCode(new UnsavedStateError("only copy", "errored.tfstate"))).toBe(3);
+    expect(exitCode(new ReportLostError("not reported"))).toBe(4);
+    expect(exitCode(new Error("other"))).toBe(1);
   });
 });

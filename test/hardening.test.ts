@@ -81,8 +81,9 @@ describe("server edge cases", () => {
   });
 
   it("clears a tenant's retention policy", async () => {
-    expect((await call("PUT", "/api/v1/tenants/a/retention", ROOT_KEY, { keep_versions: 5 })).json.policy).toEqual({ keep_versions: 5 });
-    const cleared = await call("PUT", "/api/v1/tenants/a/retention", ROOT_KEY, "null");
+    expect((await call("POST", "/api/v1/tenants", ROOT_KEY, { name: "kept" })).status).toBe(201);
+    expect((await call("PUT", "/api/v1/tenants/kept/retention", ROOT_KEY, { keep_versions: 5 })).json.policy).toEqual({ keep_versions: 5 });
+    const cleared = await call("PUT", "/api/v1/tenants/kept/retention", ROOT_KEY, "null");
     expect(cleared.status, cleared.text).toBe(200);
     expect(cleared.json.policy).toEqual({});
   });
@@ -147,6 +148,59 @@ describe("server edge cases", () => {
     expect(await listed()).toBe(false);
     await t.stateChanged({ ...base, revision: 4, deleted: false, summary: summary(1), seq: 6 });
     expect(await listed()).toBe(true);
+    // Updates from a state object of an earlier version carry no counter. On a tie in revision and time, a
+    // deletion wins, and so does a row with a counter.
+    const tie = { ...base, state: "tie" };
+    const tieListed = async () => ((await call("GET", "/api/v1/tenants/acme/states")).json.states as { state: string }[]).some((s) => s.state === "tie");
+    await t.stateChanged({ ...tie, deleted: true, instances: 0, summary: summary(0), seq: 2 });
+    await t.stateChanged({ ...tie, deleted: false, summary: summary(1) });
+    expect(await tieListed()).toBe(false);
+    const tie2 = { ...base, state: "tie2" };
+    const tie2Instances = async () =>
+      ((await call("GET", "/api/v1/tenants/acme/states")).json.states as { state: string; instances: number }[]).find((s) => s.state === "tie2")?.instances;
+    await t.stateChanged({ ...tie2, deleted: false, instances: 2, summary: summary(2), seq: 3 });
+    await t.stateChanged({ ...tie2, deleted: false, instances: 1, summary: summary(1) });
+    expect(await tie2Instances()).toBe(2);
+    // The same, arriving the other way round.
+    const tie3 = { ...base, state: "tie3" };
+    const tie3Listed = async () => ((await call("GET", "/api/v1/tenants/acme/states")).json.states as { state: string }[]).some((s) => s.state === "tie3");
+    await t.stateChanged({ ...tie3, deleted: false, summary: summary(1), seq: 2 });
+    await t.stateChanged({ ...tie3, deleted: true, instances: 0, summary: summary(0) });
+    expect(await tie3Listed()).toBe(false);
+    const tie4 = { ...base, state: "tie4" };
+    const tie4Instances = async () =>
+      ((await call("GET", "/api/v1/tenants/acme/states")).json.states as { state: string; instances: number }[]).find((s) => s.state === "tie4")?.instances;
+    await t.stateChanged({ ...tie4, deleted: false, instances: 1, summary: summary(1) });
+    await t.stateChanged({ ...tie4, deleted: false, instances: 2, summary: summary(2), seq: 3 });
+    expect(await tie4Instances()).toBe(2);
+  });
+
+  it("answers a large tenant's summary in pages that add up", { timeout: 60_000 }, async () => {
+    const ns = await mf.getDurableObjectNamespace("TENANT");
+    const t = ns.get(ns.idFromName("acme")) as unknown as { stateChanged(s: Record<string, unknown>): Promise<void> };
+    // Three states whose summaries name so many modules that two of them fill a page.
+    for (let i = 0; i < 3; i++) {
+      const by_module = Object.fromEntries(Array.from({ length: 20_000 }, (_, j) => [`module.m${i}_${String(j).padStart(6, "0")}${"x".repeat(40)}`, 1]));
+      await t.stateChanged({
+        state: `page-${i}`, workspace: "default", revision: 1, serial: 1, resources: 1, instances: 20_000, deleted: false, terraform_version: "1.13.11", updated_at: 1000, seq: 1,
+        summary: { instances: 20_000, by_type: { terraform_data: 20_000 }, by_module, by_provider: { p: 20_000 } },
+      });
+    }
+    const first = (await call("GET", "/api/v1/tenants/acme/resources/summary?state=page-*")).json;
+    expect(first.next).toBe("page-1/default");
+    expect(first.instances).toBe(40_000);
+    const second = (await call("GET", `/api/v1/tenants/acme/resources/summary?state=page-*&after=${encodeURIComponent(first.next)}`)).json;
+    expect(second.next).toBeUndefined();
+    expect(second.by_state).toEqual({ "page-2/default": 20_000 });
+    expect((await call("GET", "/api/v1/tenants/acme/resources/summary?after=nope")).status).toBe(400);
+    const cli = await run(process.execPath, [CLI, "resources", "summary", "--tenant", "acme", "--states", "page-*", "--json"], tmpdir(), { TOFUGRAPH_URL: url, TOFUGRAPH_API_KEY: ROOT_KEY });
+    expect(cli.code, cli.stderr).toBe(0);
+    const all = JSON.parse(cli.stdout);
+    expect(all.instances).toBe(60_000);
+    expect(all.by_type).toEqual({ terraform_data: 60_000 });
+    expect(Object.keys(all.by_state)).toEqual(["page-0/default", "page-1/default", "page-2/default"]);
+    expect(Object.keys(all.by_module)).toHaveLength(60_000);
+    expect(all.next).toBeUndefined();
   });
 
   it("names the states it could not count, up to a limit", { timeout: 60_000 }, async () => {
@@ -325,6 +379,46 @@ describe.skipIf(!BIN)("pull request runs", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("applies a saved plan on a laptop only at its own state, whatever the environment says", { timeout: 120_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "tofugraph-local-"));
+    try {
+      const resource = `resource "terraform_data" "a" {\n  input = "x"\n}\n`;
+      const cli = { TOFUGRAPH_URL: url, TOFUGRAPH_API_KEY: ROOT_KEY, TF_CMD: BIN!, CHECKPOINT_DISABLE: "1" };
+      // A backend block that leaves the addresses to the environment: apply sets them to the plan's own state, so
+      // the key does not follow addresses inherited from elsewhere.
+      const dir = join(root, "env");
+      mkdirSync(dir);
+      writeFileSync(join(dir, "main.tf"), `terraform {\n  backend "http" {}\n}\n${resource}`);
+      const addr = `${url}/acme/local`;
+      ok(await run(BIN!, ["init", "-input=false"], dir, { TF_HTTP_ADDRESS: addr, TF_HTTP_LOCK_ADDRESS: addr + "/lock", TF_HTTP_UNLOCK_ADDRESS: addr + "/lock", TF_HTTP_USERNAME: "tofugraph", TF_HTTP_PASSWORD: ROOT_KEY }));
+      ok(await run(process.execPath, [CLI, "plan", "--state", "acme/local", "--out", "p.tfplan"], dir, cli));
+      const elsewhere = "http://127.0.0.1:1/env";
+      const applied = await run(process.execPath, [CLI, "apply", "p.tfplan"], dir, { ...cli, TF_HTTP_ADDRESS: elsewhere, TF_HTTP_LOCK_ADDRESS: elsewhere, TF_HTTP_UNLOCK_ADDRESS: elsewhere });
+      expect(applied.code, applied.stderr).toBe(0);
+      expect((await call("GET", "/acme/local")).status).toBe(200);
+
+      // A plan whose backend block names another state is refused before anything is applied, even when the file
+      // next to it was changed to name this state and server.
+      const other = join(root, "other");
+      mkdirSync(other);
+      const theirs = `${url}/acme/other/default`;
+      writeFileSync(
+        join(other, "main.tf"),
+        `terraform {\n  backend "http" {\n    address = "${theirs}"\n    lock_address = "${theirs}/lock"\n    unlock_address = "${theirs}/lock"\n  }\n}\n${resource}`,
+      );
+      ok(await run(BIN!, ["init", "-input=false"], other, { TF_HTTP_USERNAME: "tofugraph", TF_HTTP_PASSWORD: ROOT_KEY }));
+      ok(await run(process.execPath, [CLI, "plan", "--state", "acme/other", "--out", "o.tfplan"], other, cli));
+      const localTx = (await call("POST", "/api/v1/states/acme/local/default/transactions", ROOT_KEY, {})).json.id as string;
+      writeFileSync(join(other, "o.tfplan.tofugraph.json"), JSON.stringify({ tx_id: localTx, state: { tenant: "acme", state: "local", workspace: "default" }, url }));
+      const refused = await run(process.execPath, [CLI, "apply", "o.tfplan"], other, cli);
+      expect(refused.code).toBe(1);
+      expect(refused.stderr).toMatch(new RegExp(`its address is ${theirs.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}, not .*/acme/local/default.*nothing was applied`));
+      expect((await call("GET", `/api/v1/states/acme/local/default/transactions/${localTx}`)).json.apply_started_at).toBeNull();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe.skipIf(!BIN)("states larger than the server takes", () => {
@@ -377,8 +471,82 @@ describe.skipIf(!BIN)("states larger than the server takes", () => {
       expect((await call("GET", `/api/v1/states/acme/big/default/transactions/${txId}/unsaved-state`)).status).toBe(404);
       expect((await call("GET", `/api/v1/states/acme/big/default/transactions/${txId}`)).json.attention).toBeNull();
       expect((await call("POST", `/api/v1/states/acme/big/default/transactions/${txId}/commit`)).status).toBe(200);
+
+      // errored.tfstate is still there. Another apply in this directory would make it unclear whether that apply's
+      // state was refused, and could hide the only copy of this one's: it is refused before anything is applied.
+      ok(await run(process.execPath, [CLI, "plan", "--state", "acme/big2", "--out", "p2.tfplan"], dir, cli));
+      const tx2 = (JSON.parse(readFileSync(join(dir, "p2.tfplan.tofugraph.json"), "utf8")) as { tx_id: string }).tx_id;
+      const again = await run(process.execPath, [CLI, "apply", "p2.tfplan"], dir, cli);
+      expect(again.code, again.stderr).toBe(1);
+      expect(again.stderr).toMatch(/errored\.tfstate already exists; it may be the only copy of the state an earlier apply wrote\. Move it somewhere safe, then apply again; nothing was applied/);
+      expect((await call("GET", `/api/v1/states/acme/big2/default/transactions/${tx2}`)).json.apply_started_at).toBeNull();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("does not commit an older state after the server refused the one an apply wrote", async () => {
+    const tx = (await call("POST", "/api/v1/states/acme/refused/default/transactions", ROOT_KEY, {})).json.id as string;
+    const backend = (body: unknown) =>
+      fetch(`${url}/acme/refused`, { method: "POST", headers: { authorization: `Basic ${btoa(`x:${ROOT_KEY}#${tx}`)}` }, body: JSON.stringify(body) });
+    const txUrl = `/api/v1/states/acme/refused/default/transactions/${tx}`;
+    // The apply saves a state part way, then the server refuses the final one, and nothing else is told about it.
+    expect((await backend(stateFile(1, { a: "small" }))).status).toBe(200);
+    expect((await backend(stateFile(2, { a: "x".repeat(6000) }))).status).toBe(413);
+    const t = (await call("GET", txUrl)).json;
+    expect(t.attention).toMatch(/refused a state its apply wrote/);
+    const commit = await call("POST", `${txUrl}/commit`);
+    expect(commit.status, commit.text).toBe(409);
+    expect(commit.json.error).toMatch(/refused a state the apply of transaction .* wrote/);
+    expect(commit.json.applied).toBe("state");
+    expect((await call("POST", `${txUrl}/abort`, ROOT_KEY, {})).status).toBe(409);
+    expect((await call("GET", "/acme/refused")).status).toBe(404);
+    // A state written afterwards replaces the refused one and can be committed.
+    await new Promise((r) => setTimeout(r, 5));
+    expect((await backend(stateFile(3, { a: "small again" }))).status).toBe(200);
+    expect((await call("GET", txUrl)).json.attention).toBeNull();
+    expect((await call("POST", `${txUrl}/commit`)).status).toBe(200);
+  });
+
+  it("refuses a commit that would make the state larger than the server takes", async () => {
+    expect((await call("POST", "/acme/merged", ROOT_KEY, stateFile(1, { a: "a", b: "b" }))).status).toBe(200);
+    const open = async (addr: string) => {
+      const id = (await call("POST", "/api/v1/states/acme/merged/default/transactions", ROOT_KEY, {})).json.id as string;
+      expect((await call("PUT", `/api/v1/states/acme/merged/default/transactions/${id}/intent`, ROOT_KEY, { addresses: [addr] })).status).toBe(200);
+      return id;
+    };
+    const write = (id: string, body: unknown) =>
+      fetch(`${url}/acme/merged`, { method: "POST", headers: { authorization: `Basic ${btoa(`x:${ROOT_KEY}#${id}`)}` }, body: JSON.stringify(body) });
+    const t1 = await open("terraform_data.a");
+    const t2 = await open("terraform_data.b");
+    // Each state is under the limit, but the two together are not.
+    expect((await write(t1, stateFile(2, { a: "x".repeat(2500), b: "b" }))).status).toBe(200);
+    expect((await write(t2, stateFile(2, { a: "a", b: "y".repeat(2500) }))).status).toBe(200);
+    expect((await call("POST", `/api/v1/states/acme/merged/default/transactions/${t1}/commit`)).status).toBe(200);
+    const c2 = await call("POST", `/api/v1/states/acme/merged/default/transactions/${t2}/commit`);
+    expect(c2.status, c2.text).toBe(413);
+    expect(c2.json.error).toMatch(/would make the state \d+ bytes, larger than the 4096 bytes the server takes; the transaction stays open/);
+    expect((await call("GET", `/api/v1/states/acme/merged/default/transactions/${t2}`)).json.status).toBe("open");
+    expect((await call("GET", "/api/v1/states/acme/merged/default")).json.revision).toBe(2);
+  });
+
+  it("sends a kept state with its digest, and the CLI checks the download against it", { timeout: 60_000 }, async () => {
+    const tx = (await call("POST", "/api/v1/states/acme/mix/default/transactions", ROOT_KEY, {})).json.id as string;
+    const txUrl = `${url}/api/v1/states/acme/mix/default/transactions/${tx}`;
+    expect((await call("POST", `/api/v1/states/acme/mix/default/transactions/${tx}/applying`)).status).toBe(200);
+    const auth = { authorization: `Bearer ${ROOT_KEY}`, "content-type": "application/json" };
+    // Larger than one stored chunk, so that the download is read in several.
+    const kept = JSON.stringify({ version: 4, serial: 9, pad: "x".repeat(3 * 1024 * 1024) });
+    const sha = createHash("sha256").update(kept).digest("hex");
+    const put = await fetch(`${txUrl}/unsaved-state`, { method: "PUT", headers: auth, body: kept });
+    expect(put.status).toBe(200);
+    expect(((await put.json()) as { unsaved_sha256: string }).unsaved_sha256).toBe(sha);
+    const res = await fetch(`${txUrl}/unsaved-state`, { headers: auth });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-tofugraph-sha256")).toBe(sha);
+    expect(await res.text()).toBe(kept);
+    const cli = await run(process.execPath, [CLI, "tx", "state", tx, "--unsaved", "--state", "acme/mix"], tmpdir(), { TOFUGRAPH_URL: url, TOFUGRAPH_API_KEY: ROOT_KEY });
+    ok(cli);
+    expect(cli.stdout).toBe(kept);
   });
 });

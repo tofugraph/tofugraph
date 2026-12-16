@@ -39,15 +39,38 @@ running the unmodified `tofu` or `terraform` binary.
 When the server refuses the state an apply writes, for example because it is
 larger than `TOFUGRAPH_MAX_STATE_BYTES`, OpenTofu and Terraform write it to
 `errored.tfstate` instead, and the transaction would hold an older state
-than the resources that exist. The CLI then does not commit. It sends the
-file to the server, which keeps it with the transaction (up to 64 MiB) and
-marks the transaction for attention, and it leaves the file where it is.
-`tofugraph tx state ID --unsaved` reads the kept state. The transaction
-cannot be committed until a state is written to it again, for example once
-the limit was raised, or it is discarded with `tofugraph tx abort ID
+than the resources that exist. The server records the refusal on the
+transaction at once, so it cannot be committed until a state written after
+the refusal replaces it, even if the CLI is stopped before it can say so.
+The CLI does not commit. It sends the file to the server, trying again after
+lost connections and server errors for as long as it tries a commit, and the
+server keeps it with the transaction (up to 64 MiB) and marks the
+transaction for attention. The CLI leaves the file where it is.
+`tofugraph tx state ID --unsaved` reads the kept state and checks the
+download against the digest the server sends with it. The transaction can
+be committed again once a state is written to it, for example once the
+limit was raised, or it is discarded with `tofugraph tx abort ID
 --discard-state`. If the server cannot keep the file either, the CLI says
-that the file is the only copy, and `tofugraph agent` keeps the run's
-directory instead of deleting it.
+that the file is the only copy and exits with code 3. In a GitHub Actions
+job the message adds that the machine's files may be deleted when the job
+ends. `tofugraph agent` keeps the run's directory instead of deleting it
+whenever a failed apply leaves an `errored.tfstate`, whether or not the
+runner could say so.
+
+A commit is also refused with 413 when the merged state would be larger
+than the server takes; the transaction stays open with its state.
+
+`tofugraph apply` refuses to start when an `errored.tfstate` is already in
+the directory, since it may be the only copy of a state an earlier apply
+wrote: move it somewhere safe first. It applies a saved plan only at the
+state the plan was made for: the backend addresses in the plan must be that
+state's, and the apply is pointed at them whatever `TF_HTTP_ADDRESS` and
+the other backend variables say.
+
+A runner that applied and committed but could not report the result to the
+server exits with code 4. The agent then reports nothing either, since a
+failure report would mark a finished run as failed, and the server times
+the run out instead.
 
 The plan file's transaction is recorded next to it in
 `FILE.tofugraph.json`, so plan and apply can run in different jobs. A

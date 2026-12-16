@@ -91,6 +91,14 @@ interface TxRow {
   attention: string | null;
   /** The state's generation when the transaction began; see Meta.generation. */
   generation: number;
+  /**
+   * When the server last refused a state that the transaction's apply wrote, or kept one the apply could not save;
+   * until a state written after that replaces it, the transaction holds an older state than the apply made, and
+   * cannot be committed.
+   */
+  refused_at: number | null;
+  /** The SHA-256 of the state kept with the transaction because the apply could not save it, if any. */
+  unsaved_sha256: string | null;
   [k: string]: SqlStorageValue;
 }
 
@@ -166,6 +174,8 @@ const ADDED_COLUMNS: [string, string, string][] = [
   ["lock", "principal", "TEXT"],
   ["transactions", "apply_started_by", "TEXT"],
   ["transactions", "fenced", "TEXT NOT NULL DEFAULT '[]'"],
+  ["transactions", "refused_at", "INTEGER"],
+  ["transactions", "unsaved_sha256", "TEXT"],
 ];
 
 /** Largest saved plan file a transaction can hold. */
@@ -173,6 +183,7 @@ export const MAX_PLAN_BYTES = 64 * 1024 * 1024;
 /** Largest state an apply that could not save it can keep with its transaction. */
 export const MAX_UNSAVED_STATE_BYTES = 64 * 1024 * 1024;
 const UNSAVED_ATTENTION = "its apply could not save its state, which is kept with the transaction";
+const REFUSED_ATTENTION = "the server refused a state its apply wrote, so it holds an older state than the apply made";
 const LABEL = /^[\x20-\x7e]{1,200}$/;
 const OWNER = /^[A-Za-z0-9:._-]{1,128}$/;
 /** How long the state of a transaction that was discarded after an apply stays readable. */
@@ -684,10 +695,12 @@ export class StateDO extends DurableObject<Env> {
           summary,
           seq,
         });
-        this.sql.exec("UPDATE catalog_sync SET sent = MAX(sent, ?), failed = 0 WHERE id = 1", seq);
+        // Failed stays set while an update is still outstanding, so that a send that repeats one already made does
+        // not clear the retry of a newer one, nor set it when nothing is outstanding.
+        this.sql.exec("UPDATE catalog_sync SET sent = MAX(sent, ?1), failed = CASE WHEN MAX(sent, ?1) >= seq THEN 0 ELSE failed END WHERE id = 1", seq);
       } catch (e) {
         console.error("updating tenant catalog", e);
-        this.sql.exec("UPDATE catalog_sync SET failed = 1 WHERE id = 1");
+        this.sql.exec("UPDATE catalog_sync SET failed = 1 WHERE id = 1 AND sent < seq");
         this.ensureAlarm();
       }
     })();
@@ -721,21 +734,23 @@ export class StateDO extends DurableObject<Env> {
       fenced: "[]",
       attention: null,
       generation: this.meta()?.generation ?? 0,
+      refused_at: null,
+      unsaved_sha256: null,
     };
   }
 
   private putTx(t: TxRow): void {
     this.sql.exec(
       `INSERT INTO transactions (id, kind, status, base_revision, revision, changes, intent, actor, created_at, committed_at, aborted_at, expires_at, log, label,
-         owner, frozen, plan_sha256, apply_started_at, apply_started_by, fenced, attention, generation)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         owner, frozen, plan_sha256, apply_started_at, apply_started_by, fenced, attention, generation, refused_at, unsaved_sha256)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET status = excluded.status, base_revision = excluded.base_revision, revision = excluded.revision,
          changes = excluded.changes, intent = excluded.intent, actor = excluded.actor, committed_at = excluded.committed_at,
          aborted_at = excluded.aborted_at, expires_at = excluded.expires_at, log = excluded.log, frozen = excluded.frozen,
          plan_sha256 = excluded.plan_sha256, apply_started_at = excluded.apply_started_at, apply_started_by = excluded.apply_started_by,
-         fenced = excluded.fenced, attention = excluded.attention`,
+         fenced = excluded.fenced, attention = excluded.attention, refused_at = excluded.refused_at, unsaved_sha256 = excluded.unsaved_sha256`,
       t.id, t.kind, t.status, t.base_revision, t.revision, t.changes, t.intent, t.actor, t.created_at, t.committed_at, t.aborted_at, t.expires_at, t.log, t.label,
-      t.owner, t.frozen, t.plan_sha256, t.apply_started_at, t.apply_started_by, t.fenced, t.attention, t.generation,
+      t.owner, t.frozen, t.plan_sha256, t.apply_started_at, t.apply_started_by, t.fenced, t.attention, t.generation, t.refused_at ?? null, t.unsaved_sha256 ?? null,
     );
   }
 
@@ -959,9 +974,9 @@ export class StateDO extends DurableObject<Env> {
 
   /**
    * Reads a request body a chunk at a time into an upload of its own, sealing each chunk, so that a large body is
-   * never held in memory whole. Every chunk carries the time the upload began, so that cleaning up uploads that never
-   * finished does not take the first chunks of one that is still arriving. The caller moves the chunks with
-   * takeUpload and deletes the upload in any case.
+   * never held in memory whole. Every chunk carries the time it arrived, and uploads that never finished are cleaned
+   * up only once their newest chunk is old, so that one still arriving keeps all of its chunks. The caller moves the
+   * chunks with takeUpload and deletes the upload in any case.
    */
   private async receive(req: Request, max: number, what: string): Promise<{ upload: string; size: number; parts: number; sha256: string }> {
     const declared = Number(req.headers.get("content-length"));
@@ -970,7 +985,6 @@ export class StateDO extends DurableObject<Env> {
       throw new HttpError(413, `${what} are limited to ${max} bytes`);
     }
     const upload = randomId();
-    const began = Date.now();
     const digest = new crypto.DigestStream("SHA-256");
     const hasher = digest.getWriter();
     let size = 0;
@@ -981,7 +995,8 @@ export class StateDO extends DurableObject<Env> {
       if (!used) return;
       const piece = buf.subarray(0, used);
       await hasher.write(piece);
-      this.sql.exec("INSERT INTO plan_uploads (upload, i, data, created_at) VALUES (?, ?, ?, ?)", upload, parts++, await this.sealer.seal(piece), began);
+      const sealed = await this.sealer.seal(piece);
+      this.sql.exec("INSERT INTO plan_uploads (upload, i, data, created_at) VALUES (?, ?, ?, ?)", upload, parts++, sealed, Date.now());
       buf = new Uint8Array(CHUNK);
       used = 0;
     };
@@ -1033,7 +1048,11 @@ export class StateDO extends DurableObject<Env> {
    * Streams a transaction's rows of table, a chunk at a time as they are sent. version tells which file the rows
    * hold; if it changes while they are read, the stream fails rather than mix two files.
    */
-  private streamRows(table: "tx_plan" | "tx_unsaved", id: string, version: () => string | null): ReadableStream<Uint8Array> | null {
+  private streamRows(
+    table: "tx_plan" | "tx_unsaved",
+    id: string,
+    version: () => string | null,
+  ): { body: ReadableStream<Uint8Array>; sha256: string | null } | null {
     const count = () =>
       table === "tx_plan"
         ? this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM tx_plan WHERE tx_id = ?", id).one().n
@@ -1042,7 +1061,7 @@ export class StateDO extends DurableObject<Env> {
     if (!n) return null;
     const v = version();
     let i = 0;
-    return new ReadableStream<Uint8Array>({
+    const body = new ReadableStream<Uint8Array>({
       pull: async (ctl) => {
         if (i === n) return ctl.close();
         // The version and the chunk are read together, with no await between them, so they belong to the same file.
@@ -1055,6 +1074,8 @@ export class StateDO extends DurableObject<Env> {
         ctl.enqueue(await this.sealer.open(new Uint8Array(row.data)));
       },
     });
+    // The digest of the file the stream sends, so that a client can tell a complete download from a cut or mixed one.
+    return { body, sha256: v };
   }
 
   /**
@@ -1087,7 +1108,7 @@ export class StateDO extends DurableObject<Env> {
   }
 
   /** The saved plan file of a transaction, read a chunk at a time as it is sent, or null if it has none. */
-  private readTxPlan(id: string, c: Caller): ReadableStream<Uint8Array> | null {
+  private readTxPlan(id: string, c: Caller): { body: ReadableStream<Uint8Array>; sha256: string | null } | null {
     this.mayUse(this.openTx(id), c, false);
     return this.streamRows("tx_plan", id, () => this.sql.exec<{ v: string | null }>("SELECT plan_sha256 AS v FROM transactions WHERE id = ?", id).toArray()[0]?.v ?? null);
   }
@@ -1104,33 +1125,83 @@ export class StateDO extends DurableObject<Env> {
     const up = await this.receive(req, MAX_UNSAVED_STATE_BYTES, "unsaved states");
     try {
       if (up.size === 0) throw new HttpError(400, "the state is empty");
-      let t!: TxRow;
-      this.ctx.storage.transactionSync(() => {
-        t = this.openTx(id);
-        this.mayUse(t, c, true);
-        this.takeUpload(up, "tx_unsaved", id);
-        t.attention = UNSAVED_ATTENTION;
-        this.log(
-          t,
-          "warn",
-          `the apply could not save its state (${up.size} bytes, sha256 ${up.sha256}), so it is kept with the transaction: read it with tofugraph tx state ${id} --unsaved`,
-        );
-        this.putTx(t);
+      // In turn with commits, which must not record the older state the transaction holds once this is kept.
+      return await this.serialize(async () => {
+        let t!: TxRow;
+        this.ctx.storage.transactionSync(() => {
+          t = this.openTx(id);
+          this.mayUse(t, c, true);
+          this.takeUpload(up, "tx_unsaved", id);
+          t.attention = UNSAVED_ATTENTION;
+          t.refused_at = Math.max(Date.now(), t.refused_at ?? 0);
+          t.unsaved_sha256 = up.sha256;
+          this.log(
+            t,
+            "warn",
+            `the apply could not save its state (${up.size} bytes, sha256 ${up.sha256}), so it is kept with the transaction: read it with tofugraph tx state ${id} --unsaved`,
+          );
+          this.putTx(t);
+        });
+        return t;
       });
-      return t;
     } finally {
       this.sql.exec("DELETE FROM plan_uploads WHERE upload = ?", up.upload);
     }
   }
 
   /** The state an apply could not save, read a chunk at a time, or null. Kept as long as the transaction's state. */
-  private readTxUnsaved(id: string, c: Caller): ReadableStream<Uint8Array> | null {
+  private readTxUnsaved(id: string, c: Caller): { body: ReadableStream<Uint8Array>; sha256: string | null } | null {
     this.mayUse(this.getTx(id), c, false);
-    return this.streamRows("tx_unsaved", id, () => null);
+    return this.streamRows("tx_unsaved", id, () => this.sql.exec<{ v: string | null }>("SELECT unsaved_sha256 AS v FROM transactions WHERE id = ?", id).toArray()[0]?.v ?? null);
   }
 
   private hasUnsaved(id: string): boolean {
     return this.sql.exec("SELECT 1 FROM tx_unsaved WHERE tx_id = ? LIMIT 1", id).toArray().length > 0;
+  }
+
+  /**
+   * Records that the server refused a state the transaction's apply wrote, for example because it is larger than
+   * the server takes: the transaction then holds an older state than the resources that exist, and is not committed
+   * until a state written after this replaces it. Only a write that would have been taken but for its body counts.
+   */
+  private refusedWrite(id: string, c: Caller, why: string): void {
+    if (!allows(c.role, "apply")) return;
+    this.ctx.storage.transactionSync(() => {
+      const t = this.sql.exec<TxRow>("SELECT * FROM transactions WHERE id = ?", id).toArray()[0];
+      if (!t || t.status !== "open") return;
+      if (c.boundTx !== null && t.apply_started_by && t.apply_started_by !== c.principal) return;
+      if (t.apply_started_at === null) {
+        if (c.boundTx !== null && (JSON.parse(t.fenced) as string[]).includes(c.principal)) return;
+        t.apply_started_at = Date.now();
+        t.apply_started_by = c.principal;
+        t.frozen = 1;
+        this.log(t, "info", `apply started by ${c.actor}, who wrote state to the transaction`);
+      }
+      t.refused_at = Math.max(Date.now(), t.refused_at ?? 0);
+      if (t.attention === null) t.attention = REFUSED_ATTENTION;
+      this.log(t, "warn", `the server refused a state the apply wrote (${why}); the transaction cannot be committed until a state written after this replaces it`);
+      this.putTx(t);
+    });
+  }
+
+  /** Why a transaction cannot be committed now because its apply wrote a state the server did not take, or null. */
+  private unsavedRefusal(id: string): HttpError | null {
+    const t = this.openTx(id);
+    if (this.hasUnsaved(id)) {
+      return new HttpError(
+        409,
+        `the apply of transaction ${id} could not save its state, which is kept with the transaction (tofugraph tx state ${id} --unsaved); committing now would record an older state. Write the full state to the transaction first, or discard it with tofugraph tx abort ${id} --discard-state`,
+        { applied: "state" },
+      );
+    }
+    if (t.refused_at !== null && t.refused_at !== undefined) {
+      return new HttpError(
+        409,
+        `the server refused a state the apply of transaction ${id} wrote, at ${new Date(t.refused_at).toISOString()}, so the transaction holds an older state than the apply made; committing now would record it. Write the full state to the transaction first, or discard it with tofugraph tx abort ${id} --discard-state`,
+        { applied: "state" },
+      );
+    }
+    return null;
   }
 
   /**
@@ -1140,7 +1211,7 @@ export class StateDO extends DurableObject<Env> {
    * the state is kept until someone commits or discards it. A planner may
    * write only before an apply starts, and that state counts as no apply's.
    */
-  private async writeTxState(id: string, text: string, c: Caller): Promise<void> {
+  private async writeTxState(id: string, text: string, c: Caller, arrived: number): Promise<void> {
     this.mayUse(this.openTx(id), c, true);
     const s = parseState(text);
     const z = await gzip(new TextEncoder().encode(text));
@@ -1165,11 +1236,18 @@ export class StateDO extends DurableObject<Env> {
       parts.forEach((p, i) => this.sql.exec("INSERT INTO tx_state (tx_id, i, data) VALUES (?, ?, ?)", id, i, p));
       this.extendExpiry(t);
       this.log(t, "info", `state written (serial ${s.serial})`);
-      // A state written after an apply could not save its own replaces it, for example once the limit was raised.
-      if (this.hasUnsaved(id)) {
-        this.sql.exec("DELETE FROM tx_unsaved WHERE tx_id = ?", id);
-        if (t.attention === UNSAVED_ATTENTION) t.attention = null;
-        this.log(t, "info", "this state replaces the one the apply could not save");
+      // A state written after an apply could not save its own replaces it, for example once the limit was raised. One
+      // that arrived before that, such as a slow earlier write, does not.
+      if (this.hasUnsaved(id) || t.refused_at !== null) {
+        if (t.refused_at !== null && arrived <= t.refused_at) {
+          this.log(t, "warn", "this state was sent before the state the server refused, so it does not replace it");
+        } else {
+          this.sql.exec("DELETE FROM tx_unsaved WHERE tx_id = ?", id);
+          t.refused_at = null;
+          t.unsaved_sha256 = null;
+          if (t.attention === UNSAVED_ATTENTION || t.attention === REFUSED_ATTENTION) t.attention = null;
+          this.log(t, "info", "this state replaces the one the server did not take");
+        }
       }
       this.putTx(t);
     });
@@ -1217,19 +1295,16 @@ export class StateDO extends DurableObject<Env> {
     if (first.status === "committed") return first;
     const t = this.openTx(id);
     this.sameGeneration(t, "nothing was committed");
-    if (this.hasUnsaved(id)) {
-      throw new HttpError(
-        409,
-        `the apply of transaction ${id} could not save its state, which is kept with the transaction (tofugraph tx state ${id} --unsaved); committing now would record an older state. Write the full state to the transaction first, or discard it with tofugraph tx abort ${id} --discard-state`,
-        { applied: "state" },
-      );
-    }
+    const refused = this.unsavedRefusal(id);
+    if (refused) throw refused;
     const pendingRaw = await this.readPendingTxState(id);
     // Without state, nothing is written to the state, so a lock does not matter; with state, it is checked first.
     if (pendingRaw && this.currentLock()) throw new LockedError(this.currentLock()!.info);
     if (!pendingRaw) {
       this.ctx.storage.transactionSync(() => {
         const now = this.openTx(id);
+        const refusedNow = this.unsavedRefusal(id);
+        if (refusedNow) throw refusedNow;
         // An apply that started but wrote no state may still have changed resources.
         if (now.apply_started_at !== null) {
           throw new HttpError(
@@ -1332,6 +1407,16 @@ export class StateDO extends DurableObject<Env> {
       if (adopt) this.log(t, "info", `the state was created after this transaction began; took its lineage ${head!.lineage}`);
       if (moved) this.log(t, "info", `merged with ${new Set(committed.values()).size} transactions committed since revision ${t.base_revision}`);
     }
+    // A merge can make a state larger than any write the server takes, and the next apply could not write it back.
+    const max = maxStateBytes(this.env);
+    const size = utf8Bytes(text);
+    if (size > max) {
+      throw new HttpError(
+        413,
+        `committing transaction ${id} would make the state ${size} bytes, larger than the ${max} bytes the server takes; the transaction stays open: raise TOFUGRAPH_MAX_STATE_BYTES and commit it, or discard it with tofugraph tx abort ${id} --discard-state`,
+        { applied: "state" },
+      );
+    }
     const prepared = await this.prepare(text);
     const graph = await this.prepareGraph(prepared.state);
     // Something else may have run during the awaits above.
@@ -1343,6 +1428,9 @@ export class StateDO extends DurableObject<Env> {
       const l = this.currentLock();
       if (l) throw new LockedError(l.info);
       if (this.openTx(id).intent !== t.intent) throw new HttpError(503, "the transaction changed during the commit; try again");
+      // The server may have refused a state the apply wrote, or kept one it could not save, during the awaits above.
+      const refusedNow = this.unsavedRefusal(id);
+      if (refusedNow) throw refusedNow;
       const now = this.reservedByOthers(id);
       if (drift.some((a) => now.has(a))) throw new HttpError(503, "another transaction reserved an instance this one changed outside its plan; try again");
       this.writeRevision(ref, prepared, graph, t);
@@ -1530,8 +1618,15 @@ export class StateDO extends DurableObject<Env> {
         return new Response(req.method === "HEAD" ? null : data, { headers: { "content-type": "application/json" } });
       }
       case "put": {
-        const text = await this.readBody(req);
-        await this.serialize(() => this.writeTxState(txId, text, c));
+        const arrived = Date.now();
+        try {
+          const text = await this.readBody(req);
+          await this.serialize(() => this.writeTxState(txId, text, c, arrived));
+        } catch (e) {
+          // OpenTofu and Terraform keep a refused state in errored.tfstate; the transaction must not pass for holding it.
+          if (e instanceof HttpError && (e.status === 413 || e.status === 400)) this.refusedWrite(txId, c, e.message);
+          throw e;
+        }
         return new Response(null, { status: 200 });
       }
     }
@@ -1561,8 +1656,11 @@ export class StateDO extends DurableObject<Env> {
       case "resources":
         return json(await this.search(ref, q));
       case "summary":
-        // A state last written before the catalog held summaries fills it in now.
+        // A state last written before the catalog held summaries fills it in now, tracked like a write, so that a
+        // failed send is tried again.
+        this.sql.exec("INSERT INTO catalog_sync (id, seq, sent) VALUES (1, 1, 0) ON CONFLICT (id) DO UPDATE SET seq = seq + 1");
         this.updateCatalog();
+        this.ensureAlarm();
         return json(this.summary());
       case "diff":
         return json(await this.diffRevisions(q));
@@ -1594,8 +1692,8 @@ export class StateDO extends DurableObject<Env> {
         return json({ ...txView(t), applied: t.status === "open" ? this.appliedPart(t) : null });
       }
       case "tx.plan.get": {
-        const body = this.readTxPlan(id, c);
-        return body ? new Response(body, { headers: { "content-type": "application/octet-stream" } }) : error(404, "this transaction has no saved plan");
+        const file = this.readTxPlan(id, c);
+        return file ? new Response(file.body, { headers: fileHeaders("application/octet-stream", file.sha256) }) : error(404, "this transaction has no saved plan");
       }
       case "tx.plan.put":
         return json(txView(await this.writeTxPlan(id, req, c)));
@@ -1633,8 +1731,10 @@ export class StateDO extends DurableObject<Env> {
         return data ? new Response(data, { headers: { "content-type": "application/json" } }) : error(404, "no state");
       }
       case "tx.unsaved.get": {
-        const body = this.readTxUnsaved(id, c);
-        return body ? new Response(body, { headers: { "content-type": "application/json" } }) : error(404, "this transaction has no state that an apply could not save");
+        const file = this.readTxUnsaved(id, c);
+        return file
+          ? new Response(file.body, { headers: fileHeaders("application/json", file.sha256) })
+          : error(404, "this transaction has no state that an apply could not save");
       }
       case "tx.unsaved.put":
         return json(txView(await this.writeTxUnsaved(id, req, c)));
@@ -1926,7 +2026,8 @@ export class StateDO extends DurableObject<Env> {
       "SELECT MIN(t) AS t FROM (SELECT MIN(expires_at) AS t FROM transactions WHERE status = 'open' UNION ALL SELECT MIN(next_at) AS t FROM tx_notify)",
     ).one().t;
     // Audit events and catalog updates that could not be sent are tried again soon.
-    const daily = this.sql.exec("SELECT 1 FROM audit_outbox LIMIT 1").toArray().length || this.catalogSync().failed ? AUDIT_RETRY : DAY;
+    const sync = this.catalogSync();
+    const daily = this.sql.exec("SELECT 1 FROM audit_outbox LIMIT 1").toArray().length || (sync.failed && sync.sent < sync.seq) ? AUDIT_RETRY : DAY;
     return e ? Math.max(Math.min(e - Date.now(), daily), 1000) : daily;
   }
 
@@ -2002,8 +2103,8 @@ export class StateDO extends DurableObject<Env> {
         "DELETE FROM tx_unsaved WHERE tx_id IN (SELECT id FROM transactions WHERE status = 'aborted' AND aborted_at < ?)",
         now - DISCARDED_STATE_DAYS * DAY,
       );
-      // Uploads of plan files that never finished.
-      this.sql.exec("DELETE FROM plan_uploads WHERE created_at < ?", now - DAY);
+      // Uploads that never finished: none of their chunks arrived for a day.
+      this.sql.exec("DELETE FROM plan_uploads WHERE upload IN (SELECT upload FROM plan_uploads GROUP BY upload HAVING MAX(created_at) < ?)", now - DAY);
       this.sql.exec(
         `DELETE FROM transactions WHERE status != 'open' AND COALESCE(committed_at, aborted_at, created_at) < ?
            AND NOT EXISTS (SELECT 1 FROM tx_state WHERE tx_state.tx_id = transactions.id)
@@ -2132,6 +2233,11 @@ function iso(ms: number | null): string | null {
   return ms === null ? null : new Date(ms).toISOString();
 }
 
+/** The headers of a stored file's download: its type, and the sha256 of the whole file when it is known. */
+function fileHeaders(type: string, sha256: string | null): Record<string, string> {
+  return sha256 ? { "content-type": type, "x-tofugraph-sha256": sha256 } : { "content-type": type };
+}
+
 function txView(t: TxRow) {
   return {
     id: t.id,
@@ -2154,6 +2260,7 @@ function txView(t: TxRow) {
     apply_started_at: iso(t.apply_started_at ?? null),
     apply_started_by: t.apply_started_by ?? null,
     attention: t.attention ?? null,
+    unsaved_sha256: t.unsaved_sha256 ?? null,
   };
 }
 

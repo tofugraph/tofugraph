@@ -1,11 +1,12 @@
 // The tofugraph command.
 
+import { createHash } from "node:crypto";
 import { readFileSync, rmSync, statSync } from "node:fs";
 import { Command, Option } from "commander";
 import { refString } from "../lib/names";
 import { ApiError, type Connection, UsageError, apiStatePath, connect, statePath, tenantOf } from "./client";
 import { deploy } from "./deploy";
-import { KEEP_DIR_EXIT, Runner, type Tx, UnsavedStateError, readPlanFile, tfCommand } from "./run";
+import { Runner, type Tx, exitCode, readPlanFile, tfCommand } from "./run";
 import { Agent, lookupUser } from "./agent";
 import { executeRun, runRunner, type ClaimedRun } from "./runner";
 
@@ -178,9 +179,22 @@ resources
   .action(async (o: { state?: string; tenant?: string; states?: string; json?: boolean }) => {
     const c = connect(o.state, false);
     const oneState = !!c.state && !o.tenant;
-    const s = oneState
-      ? await c.client.json<Record<string, unknown>>("GET", `${apiStatePath(c.state!)}/summary`)
-      : await c.client.json<Record<string, unknown>>("GET", `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/resources/summary${o.states ? `?state=${encodeURIComponent(o.states)}` : ""}`);
+    let s: Record<string, unknown>;
+    if (oneState) s = await c.client.json<Record<string, unknown>>("GET", `${apiStatePath(c.state!)}/summary`);
+    else {
+      // A large tenant answers in pages, each counting the states after the one the last page ended on.
+      const base = `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/resources/summary`;
+      s = {};
+      for (let after: string | null = null; ; ) {
+        const q = new URLSearchParams();
+        if (o.states) q.set("state", o.states);
+        if (after) q.set("after", after);
+        const page = await c.client.json<Record<string, unknown>>("GET", `${base}${q.size ? `?${q}` : ""}`);
+        s = addSummaryPages(s, page);
+        if (typeof page.next !== "string" || page.next === after) break;
+        after = page.next;
+      }
+    }
     if (o.json) return printJson(s);
     out(`${s.instances} managed instances`);
     // States the server could not count are left out of the sums; say so rather than show a partial total as whole.
@@ -395,7 +409,17 @@ tx.command("state")
     const c = conn(o, true);
     const res = await c.client.request("GET", txPath(c, id, o.unsaved ? "/unsaved-state" : "/state"));
     if (!res.body) return;
-    for await (const chunk of res.body) process.stdout.write(chunk);
+    const want = res.headers.get("x-tofugraph-sha256");
+    const hash = createHash("sha256");
+    for await (const chunk of res.body) {
+      hash.update(chunk);
+      process.stdout.write(chunk);
+    }
+    // A download that was cut short, or that took parts of two states, must not pass for the state that was kept.
+    const got = hash.digest("hex");
+    if (want && got !== want) {
+      throw new Error(`the downloaded state (sha256 ${got}) is not the one the server holds (sha256 ${want}); download it again`);
+    }
   });
 
 // ---- tenants and keys ----------------------------------------------------------
@@ -698,10 +722,27 @@ program
   .description("show the API key in use")
   .action(async () => printJson(await connect(undefined, false).client.json("GET", "/api/v1/whoami")));
 
+/** Adds a page of a tenant summary to the pages before it. */
+function addSummaryPages(sum: Record<string, unknown>, page: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...sum };
+  out.instances = Number(sum.instances ?? 0) + Number(page.instances ?? 0);
+  for (const k of ["by_state", "by_type", "by_module", "by_provider"]) {
+    const m: Record<string, number> = { ...((sum[k] as Record<string, number> | undefined) ?? {}) };
+    for (const [n, c] of Object.entries((page[k] as Record<string, number> | undefined) ?? {})) m[n] = (m[n] ?? 0) + c;
+    out[k] = m;
+  }
+  const incomplete = [...((sum.incomplete as unknown[] | undefined) ?? []), ...((page.incomplete as unknown[] | undefined) ?? [])];
+  const more = Number(sum.incomplete_more ?? 0) + Number(page.incomplete_more ?? 0);
+  if (incomplete.length) out.incomplete = incomplete;
+  if (more) out.incomplete_more = more;
+  delete out.next;
+  return out;
+}
+
 try {
   await program.parseAsync(process.argv);
 } catch (e) {
   err(`tofugraph: ${e instanceof Error ? e.message : String(e)}`);
   if (process.env.TOFUGRAPH_DEBUG && e instanceof Error && !(e instanceof UsageError) && !(e instanceof ApiError)) err(e.stack ?? "");
-  process.exit(e instanceof UnsavedStateError ? KEEP_DIR_EXIT : 1);
+  process.exit(exitCode(e));
 }

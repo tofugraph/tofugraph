@@ -8,7 +8,7 @@
 // same time.
 
 import { spawn } from "node:child_process";
-import { accessSync, constants, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, constants, lstatSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -110,10 +110,13 @@ export class Runner {
     return { address, lock_address: address + "/lock", unlock_address: address + "/lock" };
   }
 
-  /** The environment for a run in a transaction: the key is sent as KEY#TXID. */
-  env(txId: string, base = process.env): NodeJS.ProcessEnv {
+  /**
+   * The environment for a run in a transaction: the key is sent as KEY#TXID. With pinned, the backend addresses are
+   * always the state's own; otherwise addresses already in the environment are kept.
+   */
+  env(txId: string, base = process.env, pinned = this.pin): NodeJS.ProcessEnv {
     const env = { ...base };
-    if (this.pin || !base.TF_HTTP_ADDRESS) {
+    if (pinned || !base.TF_HTTP_ADDRESS) {
       const a = this.addresses();
       env.TF_HTTP_ADDRESS = a.address;
       env.TF_HTTP_LOCK_ADDRESS = a.lock_address;
@@ -133,11 +136,18 @@ export class Runner {
     return (await this.exec(txId, args, capture, tee)).out;
   }
 
-  /** Runs the binary like run, and also accepts the exit codes in ok. */
-  private exec(txId: string, args: string[], capture = false, tee?: (s: string) => void, ok: number[] = [0]): Promise<{ code: number; out: string }> {
+  /** Runs the binary like run, and also accepts the exit codes in ok. With pinned, the state's own addresses are used. */
+  private exec(
+    txId: string,
+    args: string[],
+    capture = false,
+    tee?: (s: string) => void,
+    ok: number[] = [0],
+    pinned = this.pin,
+  ): Promise<{ code: number; out: string }> {
     return new Promise((resolve, reject) => {
       const piped = capture || !!tee;
-      const child = spawn(this.bin, args, { env: this.env(txId), stdio: ["inherit", piped ? "pipe" : "inherit", tee ? "pipe" : "inherit"] });
+      const child = spawn(this.bin, args, { env: this.env(txId, process.env, pinned), stdio: ["inherit", piped ? "pipe" : "inherit", tee ? "pipe" : "inherit"] });
       const chunks: Buffer[] = [];
       child.stdout?.on("data", (c: Buffer) => {
         if (capture) chunks.push(c);
@@ -206,13 +216,21 @@ export class Runner {
    * until someone commits or discards it, whatever happens to this process.
    */
   async apply(planPath: string, txId: string, extra: string[], tee?: (s: string) => void): Promise<Tx> {
-    // A saved plan carries its own backend addresses, which apply uses instead of the working directory's.
-    if (this.pin) {
-      try {
-        checkPlanBackend(readFileSync(planPath), this.addresses());
-      } catch (e) {
-        throw new Error(`${(e as Error).message}; nothing was applied`);
-      }
+    // A saved plan carries its own backend addresses, which apply uses instead of the working directory's, and the
+    // key goes to them. Whoever made the plan, it must name this state, and an address it leaves out comes from the
+    // environment, which apply sets to this state's addresses whatever it held before.
+    try {
+      checkPlanBackend(readFileSync(planPath), this.addresses(), this.addresses());
+    } catch (e) {
+      throw new Error(`${(e as Error).message}; nothing was applied`);
+    }
+    // After the apply, errored.tfstate means the server refused the state it wrote. One from before would make that
+    // unclear, and may itself be the only copy of an earlier apply's state.
+    const before = fileState(ERRORED_STATE);
+    if (before !== "absent") {
+      throw new UsageError(
+        `${resolve(ERRORED_STATE)} ${before === "present" ? "already exists" : "could not be checked"}; it may be the only copy of the state an earlier apply wrote. Move it somewhere safe, then apply again; nothing was applied`,
+      );
     }
     try {
       await this.client.json<Tx>("POST", this.txPath(txId, "/applying"));
@@ -221,16 +239,16 @@ export class Runner {
       throw e;
     }
     let applyErr: unknown = null;
-    const started = Date.now();
     try {
-      await this.run(txId, ["apply", "-input=false", ...(tee ? ["-no-color"] : []), ...extra, planPath], false, tee);
+      await this.exec(txId, ["apply", "-input=false", ...(tee ? ["-no-color"] : []), ...extra, planPath], false, tee, [0], true);
     } catch (e) {
       applyErr = e;
     }
     // When the server refuses the state, for example because it is larger than the server takes, OpenTofu and
     // Terraform write it to errored.tfstate in the working directory instead. Committing now would record an older
-    // state than the resources that exist, so the transaction stays open and the state is kept.
-    if (applyErr && isNewFile(ERRORED_STATE, started)) await this.keepUnsaved(txId, (applyErr as Error).message);
+    // state than the resources that exist, so the transaction stays open and the state is kept. A file that cannot
+    // be checked is taken to hold such a state.
+    if (fileState(ERRORED_STATE) !== "absent") await this.keepUnsaved(txId, applyErr ? (applyErr as Error).message : `it wrote ${ERRORED_STATE}`);
     // Commit even when apply failed part way: the state it wrote describes what now exists.
     let tx: Tx;
     try {
@@ -273,13 +291,26 @@ export class Runner {
    */
   private async keepUnsaved(txId: string, why: string): Promise<never> {
     const file = resolve(ERRORED_STATE);
-    const data = readFileSync(file);
     const next = `Once the server can take the whole state, write it to the transaction and run tofugraph tx commit ${txId}; or discard the transaction with tofugraph tx abort ${txId} --discard-state after moving what it created elsewhere.`;
+    let data: Uint8Array<ArrayBuffer>;
     try {
-      await this.client.request("PUT", this.txPath(txId, "/unsaved-state"), data, { "content-type": "application/json" });
+      data = readFileSync(file);
     } catch (e) {
       throw new UnsavedStateError(
-        `apply failed (${why}), and the server did not take the state it wrote (${data.length} bytes), nor keep it with transaction ${txId}: ${(e as Error).message}. The only copy of that state is ${file}: keep it. Transaction ${txId} stays open. ${next}`,
+        `apply failed (${why}), and ${file}, which may hold the only copy of the state it wrote, could not be read: ${(e as Error).message}. Keep it. Transaction ${txId} stays open; do not commit it before that state is safe. ${next}`,
+        file,
+      );
+    }
+    try {
+      // On a hosted runner nothing outlives the job, so the server is the only safe place: keep trying for as long
+      // as a commit would.
+      await this.retrying(`sending the state of transaction ${txId} that the server did not take`, () =>
+        this.client.request("PUT", this.txPath(txId, "/unsaved-state"), data, { "content-type": "application/json" }),
+      );
+    } catch (e) {
+      const hosted = process.env.GITHUB_ACTIONS === "true" ? " This machine's files may be deleted when the job ends, and that state with them." : "";
+      throw new UnsavedStateError(
+        `apply failed (${why}), and the server did not take the state it wrote (${data.length} bytes), nor keep it with transaction ${txId}: ${(e as Error).message}. The only copy of that state is ${file}: keep it.${hosted} Transaction ${txId} stays open. ${next}`,
         file,
       );
     }
@@ -293,17 +324,22 @@ export class Runner {
    * connection is retried for up to TOFUGRAPH_COMMIT_RETRY_SECONDS (600 by
    * default), since the apply has already changed resources.
    */
-  private async commit(txId: string): Promise<Tx> {
+  private commit(txId: string): Promise<Tx> {
+    return this.retrying(`committing transaction ${txId}`, () => this.client.json<Tx>("POST", this.txPath(txId, "/commit")));
+  }
+
+  /** Calls fn until it succeeds, trying again after a held lock (423), a server error or a lost connection. */
+  private async retrying<T>(what: string, fn: () => Promise<T>): Promise<T> {
     const s = Number(process.env.TOFUGRAPH_COMMIT_RETRY_SECONDS);
     const deadline = Date.now() + (Number.isFinite(s) && s >= 0 ? s : 600) * 1000;
     for (let attempt = 0; ; attempt++) {
       try {
-        return await this.client.json<Tx>("POST", this.txPath(txId, "/commit"));
+        return await fn();
       } catch (e) {
         const retry = !(e instanceof ApiError) || e.status === 423 || e.status >= 500;
         const wait = Math.min(30_000, 1000 * 2 ** attempt);
         if (!retry || Date.now() + wait > deadline) throw e;
-        this.log(`tofugraph: committing transaction ${txId} failed (${(e as Error).message.split("\n")[0]}); trying again in ${wait / 1000} s`);
+        this.log(`tofugraph: ${what} failed (${(e as Error).message.split("\n")[0]}); trying again in ${wait / 1000} s`);
         await new Promise((r) => setTimeout(r, wait));
       }
     }
@@ -371,6 +407,15 @@ export const ERRORED_STATE = "errored.tfstate";
 /** The exit code that tells tofugraph agent to keep a run's directory, because it holds the only copy of a state. */
 export const KEEP_DIR_EXIT = 3;
 
+/**
+ * The exit code of a run that finished but could not report its result: tofugraph agent then reports nothing
+ * either, since a failure report would turn a finished apply into a failed one.
+ */
+export const REPORT_LOST_EXIT = 4;
+
+/** A run that finished, but whose result the server did not get. */
+export class ReportLostError extends Error {}
+
 /** An apply's state that only a local file holds. */
 export class UnsavedStateError extends Error {
   constructor(
@@ -381,13 +426,19 @@ export class UnsavedStateError extends Error {
   }
 }
 
-/** Whether file exists and was written at or after since. */
-function isNewFile(file: string, since: number): boolean {
+/** Whether file exists: "absent" only when it certainly does not; "unknown" when that could not be checked. */
+export function fileState(file: string): "present" | "absent" | "unknown" {
   try {
-    return statSync(file).mtimeMs >= since - 1000;
-  } catch {
-    return false;
+    lstatSync(file);
+    return "present";
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "unknown";
   }
+}
+
+/** The exit code for an error that ends the CLI. */
+export function exitCode(e: unknown): number {
+  return e instanceof UnsavedStateError ? KEEP_DIR_EXIT : e instanceof ReportLostError ? REPORT_LOST_EXIT : 1;
 }
 
 /** Reads the sidecar of a saved plan. */

@@ -619,6 +619,9 @@ async function tenantSearch(env: Env, p: Principal, tenant: string, q: URLSearch
 /** States whose summary the tenant's catalog does not hold yet are asked directly, at most this many per request. */
 const MAX_SUMMARY_CALLS = 30;
 
+/** At most this many states that could not be counted are named in one answer; the others are only counted. */
+const MAX_INCOMPLETE = 100;
+
 /**
  * Adds up the instances of every state the key can reach. The tenant's
  * catalog holds each state's summary as of its last write. States written
@@ -629,8 +632,11 @@ const MAX_SUMMARY_CALLS = 30;
 async function tenantSummary(env: Env, p: Principal, tenant: string, q: URLSearchParams) {
   const stateGlob = stateGlobParam(q);
   // The tenant object filters and adds up the summaries, so the answer stays small however many states there are.
-  const { missing, uncounted, uncounted_more, ...total } = await env.TENANT.getByName(tenant).summarize(p.states ?? null, stateGlob ?? null, MAX_SUMMARY_CALLS);
-  const incomplete: { state: string; workspace: string; error: string }[] = uncounted.map((s) => ({ ...s, error: "not counted yet; ask again" }));
+  const after = q.get("after");
+  if (after !== null && !/^[^/]+\/[^/]+$/.test(after)) throw new HttpError(400, "after must be STATE/WORKSPACE, as next gave it");
+  const { missing, uncounted, uncounted_more, next, ...total } = await env.TENANT.getByName(tenant).summarize(p.states ?? null, stateGlob ?? null, MAX_SUMMARY_CALLS, after);
+  const incomplete: { state: string; workspace: string; error: string }[] = uncounted.slice(0, MAX_INCOMPLETE).map((s) => ({ ...s, error: "not counted yet; ask again" }));
+  let incompleteMore = uncounted_more + Math.max(0, uncounted.length - MAX_INCOMPLETE);
   for (let i = 0; i < missing.length; i += FANOUT) {
     const batch = missing.slice(i, i + FANOUT);
     const rs = await Promise.all(
@@ -646,11 +652,13 @@ async function tenantSummary(env: Env, p: Principal, tenant: string, q: URLSearc
     );
     for (const r of rs) {
       if (r.sum) addSummary(total, r.s, r.sum);
-      else incomplete.push({ state: r.s.state, workspace: r.s.workspace, error: r.error ?? "unknown error" });
+      else if (incomplete.length < MAX_INCOMPLETE) incomplete.push({ state: r.s.state, workspace: r.s.workspace, error: r.error ?? "unknown error" });
+      else incompleteMore++;
     }
   }
-  if (!incomplete.length && !uncounted_more) return total;
-  return { ...total, incomplete, ...(uncounted_more ? { incomplete_more: uncounted_more } : {}) };
+  const page = next ? { next } : {};
+  if (!incomplete.length && !incompleteMore) return { ...total, ...page };
+  return { ...total, incomplete, ...(incompleteMore ? { incomplete_more: incompleteMore } : {}), ...page };
 }
 
 

@@ -74,6 +74,8 @@ export interface CommentInput {
   note: string | null;
   configError: string | null;
   held?: HeldTx[];
+  /** Outputs that were not read for the comment, since it could not show them anyway. */
+  leftOut?: number;
 }
 
 /** Cuts text to at most max characters, keeping the end and starting at a line boundary. */
@@ -87,12 +89,15 @@ export function tail(text: string, max: number): string {
   return `... (${text.length - t.length} characters cut)\n${t}`;
 }
 
-/** Breaks up runs of three backticks, which would end a code block, with a zero-width space. */
-function escapeFence(text: string): string {
-  return text.replace(/```/g, "`\u200b``");
+/**
+ * Breaks up runs of three or more backticks, which would end a code block, with a zero-width space after every
+ * second backtick of a run. The result has no such run left, so escaping it again changes nothing.
+ */
+export function escapeFence(text: string): string {
+  return text.replace(/``(?=`)/g, "``\u200b");
 }
 
-/** A code block. The text is escaped before it is cut to size, so escaping does not make it longer; cutting can only join a new run at the start. */
+/** A code block. Escape the text before cutting it to size: escaping an escaped text does not make it longer. */
 function fence(text: string): string {
   return "```\n" + escapeFence(text).replace(/\s+$/, "") + "\n```";
 }
@@ -245,14 +250,19 @@ export function renderComment(c: CommentInput): string {
   let room = Math.min(COMMENT_BUDGET, COMMENT_MAX - 1000 - lines.join("\n").length - footer.join("\n").length);
   let left = details.length;
   for (const d of details) {
-    const wrap = `\n\n<details><summary>${d.title}</summary>\n\n\n\n</details>`.length + 20;
+    // Room for the block around the text, and for the note tail puts in front of a cut text.
+    const wrap = `\n\n<details><summary>${d.title}</summary>\n\n\`\`\`\n\n\`\`\`\n\n</details>`.length + 64;
     const share = Math.floor(room / left) - wrap;
     if (share < MIN_DETAIL) break;
     const block = ["", `<details><summary>${d.title}</summary>`, "", fence(tail(escapeFence(d.body), share)), "", "</details>"];
+    const size = block.join("\n").length + 1;
+    // Never more than the room left: a block cut by fit would leave its details open.
+    if (size > room) break;
     lines.push(...block);
-    room -= block.join("\n").length + 1;
+    room -= size;
     left--;
   }
+  left += c.leftOut ?? 0;
   const closing = left ? ["", `${left} more ${left === 1 ? "output was" : "outputs were"} left out to fit GitHub's comment limit; see the runs' logs.`] : [];
   closing.push(...footer);
   // Only a very long table can still be too long.
