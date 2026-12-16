@@ -65,6 +65,37 @@ async function opened(n: number, sha: string, yml = TOFUGRAPH_YML): Promise<stri
 
 const say = (n: number, text: string) => gh.webhook(h.url, "issue_comment", gh.commentEvent(n, "alice", text));
 
+/** Runs fn on the stopped server's SQLite file of the tenant object. */
+function onTenantDb(persist: string, fn: (db: DatabaseSync) => void): void {
+  const root = join(persist, "do");
+  for (const dir of readdirSync(root).filter((x) => x.endsWith("TenantDO"))) {
+    for (const f of readdirSync(join(root, dir)).filter((x) => x.endsWith(".sqlite"))) {
+      const db = new DatabaseSync(join(root, dir, f));
+      try {
+        if (db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'events'").get()) fn(db);
+      } finally {
+        db.close();
+      }
+    }
+  }
+}
+
+/** The workflow run of dispatch d ends as cancelled, before it claimed its run. */
+const cancelled = (d: Dispatch, id: number) =>
+  gh.webhook(h.url, "workflow_run", {
+    action: "completed",
+    workflow_run: {
+      id,
+      event: "workflow_dispatch",
+      head_branch: "main",
+      head_repository: { full_name: "acme/infra" },
+      path: ".github/workflows/tofugraph.yml",
+      display_title: `tofugraph ${d.inputs.run}`,
+      conclusion: "cancelled",
+      html_url: `${gh.url}/runs/${id}`,
+    },
+  });
+
 /** Closes pull request n and waits until none of its runs is active and no plan holds a transaction. */
 async function close(n: number): Promise<void> {
   gh.pulls.get(n)!.state = "closed";
@@ -172,6 +203,105 @@ describe("starting a run's workflow", () => {
     await close(4);
   });
 
+  it("leaves a plan whose last attempt's workflow may still claim it waiting when the pull request's apply ends", async () => {
+    await opened(6, "d6", TWO);
+    // app2's plan: GitHub refuses five attempts, and starts the workflow on the sixth, whose answer is lost.
+    let seen = gh.dispatches.length;
+    gh.failDispatches = 5;
+    gh.loseDispatches = 1;
+    await say(6, "tofugraph plan -p app2");
+    const plan = await until("the sixth attempt", async () => gh.dispatches[seen], 30_000);
+    // app's apply starts and ends while that workflow has yet to claim the plan.
+    seen = gh.dispatches.length;
+    await say(6, "tofugraph apply -p app");
+    const apply = await claimAs(await until("the apply's dispatch", async () => gh.dispatches[seen]));
+    expect(apply.res.status).toBe(201);
+    const claimed = (await apply.res.json()) as { token: string };
+    await h.api("POST", `/api/v1/tenants/acme/runs/${apply.id}/report`, claimed.token, { ok: false, error: "stopped by the test" });
+    await until("the apply ended", async () => (await h.runsOf(6)).find((r) => r.id === apply.id && r.status === "failed"));
+    // The plan's workflow still claims it.
+    await planJob(plan, "app2");
+    await close(6);
+  });
+
+  it("ends an apply once the last attempt's workflow had its time, even when GitHub cannot be asked then", async () => {
+    await opened(7, "d7");
+    const from = gh.requests.length;
+    const seen = gh.dispatches.length;
+    gh.failDispatches = 5;
+    gh.loseDispatches = 1;
+    await say(7, "tofugraph apply");
+    await until("the sixth attempt", async () => gh.dispatches[seen], 30_000);
+    // When its time to be claimed is up, GitHub cannot say whether the apply may still start.
+    gh.onRequest = (m, path) => {
+      if (m === "GET" && path === "/repos/acme/infra/pulls/7") throw new Error("unavailable");
+    };
+    try {
+      const run = await until("the apply ended", async () => (await h.runsOf(7)).find((r) => r.command === "apply" && r.status === "failed"), 30_000);
+      expect(run.error).toContain("GitHub did not confirm any of 6 attempts, and no workflow claimed the run");
+    } finally {
+      gh.onRequest = () => undefined;
+    }
+    expect(posts(from)).toBe(6);
+    await close(7);
+  });
+
+  it("runs a comment's command when it is tried again after the head it brought was planned", async () => {
+    await opened(8, "d8", TWO);
+    // A commit is pushed, and a comment is the first the server hears of it; reading alice's access fails once.
+    h.commit("d8b", "a3", "b1", TWO);
+    gh.pulls.get(8)!.sha = "d8b";
+    let fail = true;
+    gh.onRequest = (m, path) => {
+      if (fail && m === "GET" && path === "/repos/acme/infra/collaborators/alice/permission") {
+        fail = false;
+        throw new Error("unavailable");
+      }
+    };
+    const seen = gh.dispatches.length;
+    try {
+      await say(8, "tofugraph plan -p app2");
+      // The new head's plan of app, then, once the comment is tried again, the plan of app2 it asked for.
+      await until("app2's plan", async () => {
+        const plans = (await h.runsOf(8)).filter((r) => r.command === "plan" && r.sha === "d8b");
+        return plans.some((r) => r.project === "app2") && gh.dispatches.length - seen === 2;
+      }, 30_000);
+    } finally {
+      gh.onRequest = () => undefined;
+    }
+    expect(fail).toBe(false);
+    await close(8);
+  });
+
+  it("keeps an apply, and projects planned by name, when a late event for the same head is tried again", async () => {
+    await opened(9, "d9", TWO);
+    let seen = gh.dispatches.length;
+    await say(9, "tofugraph plan -p app2");
+    await planJob(await until("app2's plan", async () => gh.dispatches[seen]), "app2");
+    seen = gh.dispatches.length;
+    await say(9, "tofugraph apply -p app");
+    const id = (await until("the apply's dispatch", async () => gh.dispatches[seen])).inputs.run!.split("/")[1]!;
+    // A late event for the same head fails once while GitHub is asked, and is tried again.
+    const from = gh.requests.length;
+    let fail = true;
+    gh.onRequest = (m, path) => {
+      if (fail && m === "GET" && path === "/repos/acme/infra/contents/.tofugraph.yml") {
+        fail = false;
+        throw new Error("unavailable");
+      }
+    };
+    try {
+      await gh.webhook(h.url, "pull_request", gh.pullEvent("synchronize", 9));
+      await until("the event tried again", async () => !fail && gh.requests.slice(from).filter((r) => r.startsWith("GET /repos/acme/infra/pulls/9/files")).length >= 1, 30_000);
+      await sleep(1000);
+    } finally {
+      gh.onRequest = () => undefined;
+    }
+    expect((await h.runsOf(9)).find((r) => r.id === id)).toMatchObject({ status: "dispatched" });
+    expect(gh.comment(9)).toContain("app2");
+    await close(9);
+  });
+
   // Last, since it restarts the server.
   it("does not queue runs again when a delivery that queued them is tried again", async () => {
     await opened(5, "d5");
@@ -229,5 +359,74 @@ describe("starting a run's workflow", () => {
     await until("the plan's dispatch", async () => gh.dispatches[seen]);
     expect(gh.dispatches.slice(seen).map((x) => x.inputs.run)).toEqual([`acme/${runs.find((r) => r.command === "plan")!.id}`]);
     await close(5);
+  });
+
+  it("does not queue runs again for a delivery whose last attempt was cut short after it queued them, or that is sent again", async () => {
+    await opened(10, "d10");
+    let seen = gh.dispatches.length;
+    const comment = gh.commentEvent(10, "alice", "tofugraph apply");
+    await gh.webhook(h.url, "issue_comment", comment, undefined, "apply-10");
+    const d = await until("the apply's dispatch", async () => gh.dispatches[seen]);
+    const id = d.inputs.run!.split("/")[1]!;
+    await cancelled(d, 96);
+    await until("the apply failed", async () => (await h.runsOf(10)).find((r) => r.id === id && r.status === "failed"));
+    // The delivery's last attempt was cut short after it queued the apply.
+    await h.restart((persist) =>
+      onTenantDb(persist, (db) => {
+        db.prepare("DELETE FROM deliveries WHERE id = ?").run("apply-10");
+        db.prepare("INSERT INTO events (delivery, key, name, payload, attempts, next_at, received_at, error) VALUES (?, ?, ?, ?, 8, 0, ?, NULL)").run(
+          "apply-10",
+          "acme/infra#10",
+          "issue_comment",
+          JSON.stringify({ ...comment, repository: gh.repo, installation: { id: gh.installation } }),
+          Date.now() - 60_000,
+        );
+      }),
+    );
+    seen = gh.dispatches.length;
+    await say(10, "tofugraph plan");
+    await planJob(await until("the plan's dispatch", async () => gh.dispatches[seen]));
+    // It counts as delivered.
+    let remembered = false;
+    await h.restart((persist) =>
+      onTenantDb(persist, (db) => {
+        remembered = !!db.prepare("SELECT 1 FROM deliveries WHERE id = ?").get("apply-10");
+        // And is forgotten, as it is once it is older than the server remembers deliveries.
+        db.prepare("DELETE FROM deliveries WHERE id = ?").run("apply-10");
+      }),
+    );
+    expect(remembered).toBe(true);
+    // GitHub sends it again, while a finished plan could be applied: that only shows the apply it queued.
+    await gh.webhook(h.url, "issue_comment", comment, undefined, "apply-10");
+    seen = gh.dispatches.length;
+    await say(10, "tofugraph plan");
+    await until("the plan's dispatch", async () => gh.dispatches[seen]);
+    expect((await h.runsOf(10)).filter((r) => r.command === "apply").map((r) => r.id)).toEqual([id]);
+    await close(10);
+  });
+
+  it("plans the head a comment brought when the comment is tried again after an attempt that recorded the head was cut short", async () => {
+    await opened(12, "d12", TWO);
+    // A commit is pushed, and a comment is the first the server hears of it. Its attempt recorded the new head and
+    // was cut short before it planned that head.
+    h.commit("d12b", "a3", "b1", TWO);
+    gh.pulls.get(12)!.sha = "d12b";
+    const comment = gh.commentEvent(12, "alice", "tofugraph plan -p app2");
+    await h.restart((persist) =>
+      onTenantDb(persist, (db) => {
+        db.prepare("UPDATE pulls SET head_sha = 'd12b' WHERE number = 12").run();
+        db.prepare("INSERT INTO events (delivery, key, name, payload, attempts, next_at, received_at, error, moved) VALUES (?, ?, ?, ?, 1, 0, ?, NULL, 1)").run(
+          "plan-12",
+          "acme/infra#12",
+          "issue_comment",
+          JSON.stringify({ ...comment, repository: gh.repo, installation: { id: gh.installation } }),
+          Date.now() - 60_000,
+        );
+      }),
+    );
+    // The next delivery about the pull request has the cut-short one handled first, which plans the new head.
+    await say(12, "tofugraph plan -p app2");
+    await until("app's plan of the new head", async () => (await h.runsOf(12)).some((r) => r.command === "plan" && r.sha === "d12b" && r.project === "app"), 30_000);
+    await close(12);
   });
 });

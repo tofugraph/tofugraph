@@ -5,5 +5,5 @@
     "types": ["node"]
   },
   "include": ["src/cli", "test", "scripts"],
-  "exclude": []
+  "exclude": ["test/unit-do"]
 }
