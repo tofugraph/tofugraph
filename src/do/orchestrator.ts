@@ -1193,30 +1193,41 @@ export class Orchestrator {
    * The apply run from before runners asked first that may be applying transaction txId of state/workspace, as run:ID:
    * the last one that started and did not succeed. Its pull request lists the transaction until someone commits or
    * discards it. The state object asks before it ends such a transaction, which nothing else tells it about.
+   *
+   * The answer is read at once, outside the queue: the state object asks while a commit, abort or apply waits for it,
+   * and that abort may be one this object sent from inside the queue, which would then wait for itself. Listing the
+   * transaction on its pull request changes the pull request, so it waits its turn in the queue.
    */
   async legacyApplyRun(state: string, workspace: string, txId: string): Promise<string | null> {
-    return this.serialize(async () => {
-      const attempts = this.sql
-        .exec<RunRow>(
-          `SELECT * FROM runs WHERE tx_id = ? AND command = 'apply' AND started_at IS NOT NULL AND protocol IS NULL AND status IN ('running', 'failed', 'cancelled')
-           ORDER BY started_at, created_at, id`,
-          txId,
-        )
-        .toArray()
-        .filter((r) => {
-          const p = JSON.parse(r.project_json) as Project;
-          return p.state === state && p.workspace === workspace;
-        });
-      const r = attempts.at(-1);
-      if (!r) return null;
-      this.revokeSuperseded(attempts);
-      const pull = this.pull(r.repo, r.number);
-      if (pull) {
-        this.hold(pull, r, txId, `apply run ${r.id}, from before the server was upgraded, may have changed resources; check that it finished`);
+    const r = this.legacyAttempts(state, workspace, txId).at(-1);
+    if (!r) return null;
+    this.ctx.waitUntil(
+      this.serialize(async () => {
+        const attempts = this.legacyAttempts(state, workspace, txId);
+        this.revokeSuperseded(attempts);
+        const last = attempts.at(-1);
+        const pull = last ? this.pull(last.repo, last.number) : null;
+        if (!last || !pull) return;
+        this.hold(pull, last, txId, `apply run ${last.id}, from before the server was upgraded, may have changed resources; check that it finished`);
         this.due(pull);
-      }
-      return `run:${r.id}`;
-    });
+      }).catch((e) => console.error("listing transaction", txId, "on its pull request", e)),
+    );
+    return `run:${r.id}`;
+  }
+
+  /** The apply attempts from before runners asked first that started on transaction txId of state/workspace and did not succeed, oldest first. */
+  private legacyAttempts(state: string, workspace: string, txId: string): RunRow[] {
+    return this.sql
+      .exec<RunRow>(
+        `SELECT * FROM runs WHERE tx_id = ? AND command = 'apply' AND started_at IS NOT NULL AND protocol IS NULL AND status IN ('running', 'failed', 'cancelled')
+         ORDER BY started_at, created_at, id`,
+        txId,
+      )
+      .toArray()
+      .filter((r) => {
+        const p = JSON.parse(r.project_json) as Project;
+        return p.state === state && p.workspace === workspace;
+      });
   }
 
   /** Takes a transaction that someone committed or discarded off the pull requests that list it, and updates them. */
