@@ -158,3 +158,53 @@ describe("a merge that a late close saw first", () => {
   });
 });
 
+
+describe("a close adopted from the server before the queue of deliveries", () => {
+  it("is not taken as it was queued when GitHub cannot say how the pull request is now", async () => {
+    const { t, aborted } = withAborts();
+    t.db.exec("ALTER TABLE pulls ADD COLUMN close_at INTEGER");
+    t.db.exec("ALTER TABLE pulls ADD COLUMN close_tries INTEGER NOT NULL DEFAULT 0");
+    // Its pull request was reopened and pushed to since it was closed, and its new head planned; the close was still
+    // to be tried again when the server was replaced.
+    addPull(t, 12, "s2");
+    t.db.prepare("UPDATE pulls SET close_at = ?, close_tries = 3 WHERE number = 12").run(Date.now() + 60_000);
+    addRun(t, { id: "p12", number: 12, project: "app", command: "plan", status: "succeeded", tx: "T12", changes: 1 });
+    t.orch.adoptPendingCloses();
+    // GitHub no longer knows the pull request: the close is dropped, not taken for the head recorded now.
+    t.o.gh = async () => github(404);
+    await t.o.alarm();
+    expect(aborted).toEqual([]);
+    expect(pullRow(t, 12)).toMatchObject({ state: "open" });
+    expect(t.db.prepare("SELECT count(*) AS n FROM events").get()).toEqual({ n: 0 });
+  });
+});
+
+describe("a merge tried again", () => {
+  it("keeps the applies an earlier attempt started, when it starts the rest", async () => {
+    const { t, aborted } = withAborts();
+    addPull(t, 13, "s1");
+    const app = { name: "app", dir: "infra/app", state: "app", workspace: "default" };
+    const db = { name: "db", dir: "infra/db", state: "db", workspace: "default" };
+    const two = { apply: "on_merge", runner: "actions", require: [], base_require: [], policy: 1, projects: [app, db] };
+    t.db.prepare(`UPDATE pulls SET projects = '["app","db"]' WHERE number = 13`).run();
+    addRun(t, { id: "p-app", number: 13, project: "app", command: "plan", status: "succeeded", tx: "TA", changes: 1 });
+    addRun(t, { id: "p-db", number: 13, project: "db", command: "plan", status: "succeeded", tx: "TB", changes: 1 });
+    t.o.config = () => two;
+    t.db.prepare("UPDATE runs SET plan_sha256 = 'f00d', policy = ? WHERE command = 'plan'").run(await t.o.policyDigest(two));
+    // An earlier attempt, of a server that started a merge's applies one by one, started app's and stopped.
+    addRun(t, { id: "a-app", number: 13, project: "app", command: "apply", status: "dispatched", tx: "TA" });
+    t.db.prepare("UPDATE runs SET started_at = NULL, finished_at = NULL WHERE id = 'a-app'").run();
+    const merged = { ...closeEvent(13, "s1", true), merged_by: { login: "dave" }, merge_commit_sha: "m13" };
+    t.o.gh = async () => github(merged);
+    t.o.mergedPolicy = async () => ({ require: [], live: { runner: "actions", apply: "on_merge", require: [] } });
+    t.o.requirements = async () => [];
+    t.o.applyRefusal = () => null;
+    t.o.publish = async () => undefined;
+    const started: string[] = [];
+    t.o.startApplies = async (_: unknown, names: string[]) => void started.push(...names);
+    await t.o.closed(1, REPO, merged, true, false);
+    expect(started).toEqual(["db"]);
+    expect(t.o.getRun("a-app")).toMatchObject({ status: "dispatched" });
+    expect(aborted).toEqual([]);
+  });
+});
