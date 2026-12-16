@@ -416,6 +416,25 @@ describe("what a command and a claim go by", () => {
     await close(n);
   });
 
+  it("refuses an apply when GitHub works out mergeability again while the apply is checked", async () => {
+    const n = 41;
+    h.commit("p41", "a2", "b1", TOFUGRAPH_YML.replace("require: [approved]", "require: [approved, mergeable]"));
+    gh.pulls.set(n, { number: n, sha: "p41", ref: `pr${n}`, files: ["infra/app/main.tf"], mergeable: true, reviews: [{ user: "alice", state: "APPROVED", commit: "p41" }] });
+    const seen = gh.dispatches.length;
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("opened", n));
+    await planJob(seen);
+    // The base branch moves while the reviews are read, and GitHub has not worked out the new mergeability yet.
+    gh.onRequest = (m, path) => {
+      if (m === "GET" && path === `/repos/acme/infra/pulls/${n}/reviews`) gh.pulls.get(n)!.mergeable = null;
+    };
+    const before = gh.dispatches.length;
+    await say(n, "tofugraph apply");
+    await refused(n, "apply", "GitHub is still checking whether the pull request can be merged");
+    gh.onRequest = () => undefined;
+    expect(gh.dispatches.length).toBe(before);
+    await close(n);
+  });
+
   it("starts and claims workflows on the branch GitHub names as the default now, not on the one a late comment names", async () => {
     await opened(20, "p20");
     // The default branch is renamed; a comment sent before that arrives now, and names the old one.

@@ -233,8 +233,13 @@ export class StateDO extends DurableObject<Env> {
         );
         // One without state may be in an apply that has not written its first state yet, which nothing tells this
         // server about: it does not expire before the tenant says whether a run of the older server is applying it,
-        // however long that takes.
+        // however long that takes, nor before a full time-to-live from the upgrade has passed, since an apply from a
+        // laptop has no run the tenant could name and only its first state write would tell.
         this.sql.exec("UPDATE transactions SET legacy_wait = 1 WHERE status = 'open' AND id NOT IN (SELECT tx_id FROM tx_state)");
+        this.sql.exec(
+          "UPDATE transactions SET expires_at = MAX(expires_at, ?) WHERE status = 'open' AND expires_at IS NOT NULL AND id NOT IN (SELECT tx_id FROM tx_state)",
+          Date.now() + this.txTtl(),
+        );
       }
       // Deletes made before generations were counted. A transaction that began before the last one belongs to no
       // generation, so it can never commit and its reservations go, though the state it holds is kept for a
@@ -1384,6 +1389,33 @@ export class StateDO extends DurableObject<Env> {
     await this.serialize(async () => this.expireTx(id));
   }
 
+  /**
+   * Settles whether a run of the older server may be applying transaction id, one without state from before applies
+   * were marked, before anyone commits, aborts or applies it: one that may is taken as applying it, so that its
+   * transaction is neither committed without state nor ended under it. Nothing is changed while the tenant cannot say.
+   */
+  private async settleLegacy(id: string, c: Caller): Promise<void> {
+    const t = this.sql.exec<TxRow>("SELECT * FROM transactions WHERE id = ?", id).toArray()[0];
+    if (!t || t.status !== "open" || !t.legacy_wait || t.apply_started_by !== null) return;
+    // The run's own token takes it as applying it when it uses it (see mayUse).
+    if (c.legacyRun && c.boundTx === id) return;
+    let run: string | null;
+    try {
+      run = await this.legacyApplyRun(id);
+    } catch (e) {
+      console.error("asking the tenant about transaction", id, e);
+      throw new HttpError(503, `could not ask whether a run from before the server was upgraded is applying transaction ${id}; nothing was changed, try again`);
+    }
+    await this.serialize(async () => {
+      this.ctx.storage.transactionSync(() => {
+        const u = this.getTx(id);
+        if (u.status !== "open" || !u.legacy_wait) return;
+        if (run && u.apply_started_by === null) this.adoptLegacy(u, run);
+        this.sql.exec("UPDATE transactions SET legacy_wait = NULL WHERE id = ?", id);
+      });
+    });
+  }
+
   /** Asks the tenant which apply run of the older server, run:ID, may be applying transaction id, if any. */
   private async legacyApplyRun(id: string): Promise<string | null> {
     const m = this.meta();
@@ -1485,10 +1517,8 @@ export class StateDO extends DurableObject<Env> {
       }
       case "tx.get": {
         const t = this.getTx(id);
-        // A run that stopped reporting may read only the apply it started, as it may use only that one (see mayUse).
-        if (c.recoveryOnly && t.apply_started_by !== c.principal && !(c.legacyRun && c.boundTx === t.id && t.apply_started_by === null)) {
-          throw new HttpError(409, `the run stopped reporting before it started the apply of transaction ${t.id}, so it may no longer use it; nothing was applied`);
-        }
+        // A run that stopped reporting may read only the apply it started, as it may use only that one: the same check.
+        if (c.recoveryOnly) this.mayUse(t, c, false);
         // What an apply may have left in it, so that callers can tell whether it is safe to abort.
         return json({ ...txView(t), applied: t.status === "open" ? this.appliedPart(t) : null });
       }
@@ -1505,8 +1535,10 @@ export class StateDO extends DurableObject<Env> {
         return json(txView(await this.serialize(async () => this.setIntent(id, body.addresses ?? [], c))));
       }
       case "tx.commit":
+        await this.settleLegacy(id, c);
         return json(txView(await this.serialize(() => this.commitTx(ref, id, c))));
       case "tx.abort": {
+        await this.settleLegacy(id, c);
         const body = (await req.json().catch(() => ({}))) as { reason?: unknown; discard_state?: unknown } | null;
         const why = typeof body?.reason === "string" ? body.reason.replace(/[^\x20-\x7e]/g, " ").trim().slice(0, 500) : "";
         const reason = `aborted by ${c.actor}${why ? `: ${why}` : ""}`;
@@ -1524,6 +1556,7 @@ export class StateDO extends DurableObject<Env> {
         return json(txView(await this.serialize(() => this.freezeTx(id, body?.plan_sha256, body?.intent_sha256))));
       }
       case "tx.applying":
+        await this.settleLegacy(id, c);
         return json(txView(await this.serialize(async () => this.startApply(id, c))));
       case "tx.fence": {
         const body = (await req.json().catch(() => ({}))) as { principal?: unknown; legacy?: unknown } | null;

@@ -122,10 +122,12 @@ A server upgraded from a version that did not record when an apply started
 treats every open transaction that holds state this way; the pull request
 apply run of such a transaction is taken as the one that applied it. An
 open transaction without state may be in an apply that has not written its
-first state yet: when it expires, the server first asks whether an apply run
-from before the upgrade, running or failed, used it. If one did, the
-transaction is kept for a person in the same way; if the server cannot tell,
-it asks again ten minutes later.
+first state yet: it gets its full time-to-live again from the upgrade, and
+before it expires, or anyone commits, aborts or applies it, the server asks
+whether an apply run from before the upgrade, running or failed, used it. If
+one did, the transaction is kept for a person in the same way; if the server
+cannot tell, an expiry asks again ten minutes later, and a commit, abort or
+apply is refused with 503 and can be tried again.
 Commit it with `tofugraph tx commit ID`. If the apply changed nothing, an
 applier can discard it with `tofugraph tx abort ID --discard-state`; the
 state it held stays readable with `tofugraph tx state ID` for 30 days.

@@ -141,6 +141,9 @@ export const HEARTBEAT_TIMEOUT = 10 * MIN;
 export const MAX_RUN = 6 * 60 * MIN;
 /** How long the token of an apply that timed out keeps working for its own transaction, in case the job is still running. */
 const LATE_APPLY = 24 * 60 * MIN;
+/** The entry of a pull request's statuses that says statuses were sent for it, whether GitHub confirmed them or not. */
+const POSTED = "posted";
+
 /** How many times publishing a pull request's comment and statuses is tried again after a failure. */
 const PUBLISH_TRIES = 10;
 const OUTPUT_MAX = 64 * 1024;
@@ -1143,11 +1146,12 @@ export class Orchestrator {
           // The settings were just read again and checked, from the default branch and the tenant: an error left from
           // an earlier read is over, and must not hide what the merge applies.
           pull.config_error = null;
+          // Saved before anything is started: a merge tried again after its applies started does not check again.
+          this.savePull(pull);
           this.audit(`github:${merger}`, "pull.apply", `${pull.repo}#${pull.number}`, `on merge: ${ready.map((v) => v.name).join(", ")}`);
-          // The plans that are not applied end with the pull request, so that their reservations do not block other plans.
-          const applying = new Set(ready.map((v) => v.name));
-          const skipped = new Set(this.runs(pull).filter((r) => r.command === "plan" && !applying.has(r.project)).map((r) => r.project));
-          if (skipped.size) await this.discardPlans(pull, skipped, "the pull request was merged");
+          // The plans that are not applied end with the pull request, so that their reservations do not block other
+          // plans: also an older plan of a project applied now, for example one whose own apply failed before it started.
+          await this.discardPlans(pull, null, "the pull request was merged", false, new Set(ready.map((v) => v.plan!.tx_id!)));
           await this.startApplies(pull, ready.map((v) => v.name), merger!, effective!);
           await this.publish(pull);
           return;
@@ -1312,8 +1316,11 @@ export class Orchestrator {
     // The pull request can change while GitHub is asked: what was checked must be its head, and it must still be open.
     const live = await gh.json<PullPayload & { mergeable: boolean | null }>("GET", `/repos/${pull.repo}/pulls/${pull.number}`);
     if (live.state !== "open" || live.merged || live.head.sha !== pull.head_sha) return refuse("the pull request changed while the apply was checked; comment again.");
-    // Conflicts GitHub found meanwhile, for example after the base branch moved, refuse it as they would have before.
-    if (new Set([...cfg.require, ...this.central().require]).has("mergeable") && live.mergeable === false) return refuse("The pull request has merge conflicts.");
+    // Conflicts GitHub found meanwhile, for example after the base branch moved, refuse it as they would have before,
+    // and so does a mergeability GitHub is working out again: it was checked, and must still hold.
+    if (new Set([...cfg.require, ...this.central().require]).has("mergeable") && live.mergeable !== true) {
+      return refuse(live.mergeable === false ? "The pull request has merge conflicts." : "GitHub is still checking whether the pull request can be merged; try again in a moment.");
+    }
     // So can the tenant's settings, even and back: what was checked must be what applies.
     if (this.settingsGeneration !== generation || (await this.policyDigest(cfg)) !== policy) {
       return refuse("the tenant's settings changed while the apply was checked; comment again.");
@@ -1733,7 +1740,11 @@ export class Orchestrator {
     if (pull.state === "open" && live.merged) return "the pull request was merged before its apply started; apply from a new pull request.";
     if (pull.state === "open" && live.state !== "open") return "the pull request was closed without being merged.";
     // A pull request taken as mergeable while GitHub was still working it out is not, once GitHub says it has conflicts.
-    if (pull.state === "open" && require.includes("mergeable") && live.mergeable === false) return "The pull request has merge conflicts.";
+    // Before a workflow or agent claims the run, GitHub must say it has none: it works them out again when the base
+    // changes, and conflicts it would find then must not be applied.
+    if (pull.state === "open" && require.includes("mergeable") && (live.mergeable === false || (!claiming && live.mergeable !== true))) {
+      return live.mergeable === false ? "The pull request has merge conflicts." : "GitHub is still checking whether the pull request can be merged; try again in a moment.";
+    }
     // So can the default branch: the run applies only under its settings as they are now, read last, and a claim
     // only from the workflow of the branch it checked, if that is still the default once they are read.
     let now: StoredConfig;
@@ -1755,14 +1766,16 @@ export class Orchestrator {
    * that is being applied is never touched, and the state object refuses to
    * abort one that an apply may have changed: that one is kept and shown on
    * the pull request until someone commits or discards it. With names, only
-   * those projects.
+   * those projects; with keepApplies, applies not claimed yet are kept with
+   * their plans, and the transactions in keep are left alone.
    */
-  private async discardPlans(pull: PullRow, names: Set<string> | null, why: string, keepApplies = false): Promise<void> {
+  private async discardPlans(pull: PullRow, names: Set<string> | null, why: string, keepApplies = false, keep: Set<string> | null = null): Promise<void> {
     if (!keepApplies) {
       // Applies that have not been claimed yet go first, so that the plans they would apply are aborted with them:
-      // those that wait to be dispatched, and those whose workflow or agent has not claimed them yet.
+      // those that wait to be dispatched, and those whose workflow or agent has not claimed them yet. An apply of a
+      // kept plan is not.
       for (const r of this.runs(pull)) {
-        if (r.command === "apply" && (r.status === "waiting" || r.status === "dispatched") && (!names || names.has(r.project))) {
+        if (r.command === "apply" && (r.status === "waiting" || r.status === "dispatched") && (!names || names.has(r.project)) && !(r.tx_id && keep?.has(r.tx_id))) {
           r.status = "cancelled";
           r.error = why;
           r.finished_at = Date.now();
@@ -1784,7 +1797,7 @@ export class Orchestrator {
     const marks = new Set<string>();
     for (const r of runs) {
       if (r.command !== "plan" || (names && !names.has(r.project))) continue;
-      if (r.tx_id && (applying.has(r.tx_id) || applied.has(r.tx_id))) continue;
+      if (r.tx_id && (applying.has(r.tx_id) || applied.has(r.tx_id) || keep?.has(r.tx_id))) continue;
       const h = r.tx_id ? held.find((x) => x.tx_id === r.tx_id) : undefined;
       if (h) {
         if (!h.discard) marks.add(h.tx_id);
@@ -1798,6 +1811,7 @@ export class Orchestrator {
       r.finished_at = Date.now();
       r.token_hash = null;
       r.deadline = null;
+      if (r.tx_id) this.pendAbort(pull, r, r.tx_id, why);
       this.putRun(r);
       if (r.tx_id) await this.abortTx(pull, r, r.tx_id, why);
     }
@@ -1833,11 +1847,14 @@ export class Orchestrator {
     let failed: string;
     try {
       const res = await this.stateCall(this.stateRef(p), "POST", `transactions/${encodeURIComponent(txId)}/abort`, { reason: why });
-      if (res.ok || res.status === 404) return;
+      if (res.ok || res.status === 404) return this.unpend(pull, txId, p);
       const body = (await res.json().catch(() => ({}))) as { error?: string; applied?: string };
-      if (res.status === 409 && body.applied) return this.hold(pull, r, txId, `it was not aborted when ${why}: ${body.error ?? ""}`);
+      if (res.status === 409 && body.applied) {
+        this.unpend(pull, txId, p);
+        return this.hold(pull, r, txId, `it was not aborted when ${why}: ${body.error ?? ""}`);
+      }
       // Committed or aborted already.
-      if (res.status === 409) return;
+      if (res.status === 409) return this.unpend(pull, txId, p);
       failed = `${res.status} ${body.error ?? ""}`;
     } catch (e) {
       failed = (e as Error).message;
@@ -1846,6 +1863,25 @@ export class Orchestrator {
     // next published, and until then kept on the list, out of sight.
     console.error("aborting transaction", txId, failed);
     this.hold(pull, r, txId, `it could not be aborted yet when ${why}`, why);
+  }
+
+  /**
+   * Records, before a run is saved as ended, that its transaction is to be aborted. If the object stops before the
+   * abort is done, for example on a restart, the transaction waits on the pull request's list, out of sight, and is
+   * aborted when the pull request is next published, which is due now (see refreshHeld).
+   */
+  private pendAbort(pull: PullRow, r: RunRow, txId: string, why: string): void {
+    this.hold(pull, r, txId, `it could not be aborted yet when ${why}`, why);
+    this.due(pull);
+  }
+
+  /** Takes a transaction that was only waiting to be aborted off the pull request's list, once it was. */
+  private unpend(pull: PullRow, txId: string, p: Project): void {
+    const held = this.heldOf(pull);
+    const rest = held.filter((h) => !(h.aborting && h.tx_id === txId && h.state === p.state && h.workspace === p.workspace));
+    if (rest.length === held.length) return;
+    pull.held = JSON.stringify(rest);
+    this.savePull(pull);
   }
 
   /**
@@ -2579,6 +2615,7 @@ export class Orchestrator {
       r.finished_at = Date.now();
       r.token_hash = null;
       r.deadline = null;
+      if (r.command === "plan" && !rep.ok && r.tx_id) this.pendAbort(pull, r, r.tx_id, "the plan failed");
       this.putRun(r);
       if (r.command === "plan" && !rep.ok && r.tx_id) await this.abortTx(pull, r, r.tx_id, "the plan failed");
       if (r.command === "apply" && !this.activeRuns(pull, "apply").length) await this.pump(pull);
@@ -2688,6 +2725,7 @@ export class Orchestrator {
     const pull = this.pull(r.repo, r.number)!;
     // Held first, with the change, so that it is listed whatever happens below.
     if (applying && r.tx_id) this.hold(pull, r, r.tx_id, `apply run ${r.id} stopped reporting: ${why}`);
+    if (r.command === "plan" && r.tx_id) this.pendAbort(pull, r, r.tx_id, why);
     this.putRun(r);
     this.due(pull);
     // A run that never started its apply is fenced off; if someone else started one, the transaction stays held.
@@ -2831,8 +2869,8 @@ export class Orchestrator {
 
   /**
    * Publishes the comment, then the statuses, which are published even when
-   * the comment cannot be. Returns whether what a held transaction holds
-   * could not be found out.
+   * the comment cannot be. Returns whether what a held transaction holds,
+   * or the default branch's settings, could not be found out.
    */
   private async publishNow(pull: PullRow): Promise<boolean> {
     const cfg = this.config(pull);
@@ -2847,18 +2885,40 @@ export class Orchestrator {
     const withStatuses = !!(cfg || pull.config_error || held.length || posted);
     if (!comment && !withStatuses) return unknown;
     const views = this.views(pull);
+    const gh = await this.gh(pull.installation_id);
     // With apply on merge, a plan that a merge would not apply, because how the pull request applies changed since
-    // it was planned, keeps the apply status pending: a required status must not let the merge through.
+    // it was planned, keeps the apply status pending: a required status must not let the merge through. A merge
+    // applies only under the default branch's settings as they are then, and only on states the repository may
+    // still use (see closeNow), so both are read again here: a change to the default branch's file or to the
+    // tenant's repo_states while a plan ran is not in the settings stored with the pull request.
     let replan: string[] = [];
+    let unread = false;
     if (cfg?.apply === "on_merge") {
-      const policy = await this.policyDigest(cfg);
-      replan = views
-        .filter((v) => v.plan?.status === "succeeded" && planHasChanges(v.plan.summary) && !v.apply)
-        .filter((v) => !policy || !this.frozenPlan(pull, v.plan!.tx_id) || this.planPolicy(pull, v.plan!.tx_id) !== policy)
+      const planned = views.filter((v) => v.plan?.status === "succeeded" && planHasChanges(v.plan.summary) && !v.apply);
+      let effective: string | null = null;
+      if (planned.length && (await this.policyDigest(cfg))) {
+        try {
+          const live = await this.defaultBranchPolicy(gh, pull);
+          effective = await this.policyDigest({ ...cfg, runner: live.runner, apply: live.apply, require: [...new Set([...live.require, ...cfg.require])], base_require: live.require });
+        } catch (e) {
+          // A merge does not apply under an invalid file on the default branch. What could not be read is read again later.
+          if (!(e instanceof ConfigError)) {
+            console.error("reading the default branch's settings of", pull.repo, pull.number, e);
+            unread = true;
+          }
+        }
+      }
+      replan = planned
+        .filter(
+          (v) =>
+            !effective ||
+            !this.frozenPlan(pull, v.plan!.tx_id) ||
+            this.planPolicy(pull, v.plan!.tx_id) !== effective ||
+            this.runRefusal(pull.repo, this.projectsOf(cfg, [v.name])) !== null,
+        )
         .map((v) => v.name);
     }
     const input: CommentInput = { sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects: views, note: pull.note, configError: pull.config_error, held, replan };
-    const gh = await this.gh(pull.installation_id);
     let failed: unknown = null;
     if (comment) {
       try {
@@ -2868,6 +2928,12 @@ export class Orchestrator {
       }
     }
     if (withStatuses) {
+      // Recorded before the first status is sent, apart from the statuses GitHub confirmed: one GitHub took without
+      // the answer arriving still counts, so that statuses keep coming, also on a head without the file.
+      if (!sent[POSTED]) {
+        sent[POSTED] = "1";
+        this.saveStatuses(pull, sent);
+      }
       for (const [context, st] of Object.entries(statuses(input))) {
         const key = `${pull.head_sha}:${context}`;
         const val = `${st.state}:${st.description}`;
@@ -2881,12 +2947,12 @@ export class Orchestrator {
         this.saveStatuses(pull, sent);
       }
       // Keep only the head commit's entries.
-      for (const k of Object.keys(sent)) if (!k.startsWith(pull.head_sha + ":")) delete sent[k];
+      for (const k of Object.keys(sent)) if (k !== POSTED && !k.startsWith(pull.head_sha + ":")) delete sent[k];
       this.saveStatuses(pull, sent);
     }
     this.savePull(pull);
     if (failed) throw failed;
-    return unknown;
+    return unknown || unread;
   }
 
   /** Records the statuses GitHub confirmed for the pull request. */
