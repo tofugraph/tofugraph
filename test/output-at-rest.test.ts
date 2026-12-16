@@ -72,7 +72,7 @@ describe("run output at rest", () => {
     expect(storedRuns().find((r) => r.id === first)).toMatchObject({ output: legacy, output_format: 0 });
 
     // With the key, the tenant seals what it stored as text when it starts, and new output is sealed when reported.
-    await h.restart({ TOFUGRAPH_ENCRYPTION_KEY: key });
+    await h.restart(undefined, { TOFUGRAPH_ENCRYPTION_KEY: key });
     expect(await runOutput(first)).toBe(legacy);
     const second = await planWithOutput(2, "s2", "secret plan output");
     expect(await runOutput(second)).toBe("secret plan output");
@@ -85,7 +85,7 @@ describe("run output at rest", () => {
     }
 
     // Without the key, sealed output cannot be read, and says so.
-    await h.restart({ TOFUGRAPH_ENCRYPTION_KEY: Buffer.alloc(32, 6).toString("base64") });
+    await h.restart(undefined, { TOFUGRAPH_ENCRYPTION_KEY: Buffer.alloc(32, 6).toString("base64") });
     expect(await runOutput(second)).toBe("(the output could not be decrypted)");
   });
 });

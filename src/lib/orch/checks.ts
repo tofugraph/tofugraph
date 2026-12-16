@@ -29,18 +29,20 @@ export function latestStatuses(statuses: CommitStatus[]): CommitStatus[] {
 /**
  * Why the checks of a commit do not count as passed, or null. statuses are
  * all of the commit's statuses, newest first. Tofugraph's own statuses are
- * left out only when bot, the login of the App that Tofugraph runs as, set
- * them: a status of the same name set by anyone else counts like any other
- * check, and so does a check whose name only starts like one of them. A
- * commit that nothing else has reported on yet has not passed: its CI may
- * not have started. A commit with more statuses or check runs than are read
- * has not passed either, since one that was not read may have failed.
+ * left out only when one of bots, the logins of the App that Tofugraph runs
+ * as and of the Apps it replaced, set them: a status of the same name set by
+ * anyone else counts like any other check, and so does a check whose name
+ * only starts like one of them. A commit that nothing else has reported on
+ * yet has not passed: its CI may not have started. A commit with more
+ * statuses or check runs than are read has not passed either, since one
+ * that was not read may have failed.
  */
-export function checksProblem(statuses: CommitStatus[], runs: CheckRun[], bot: string): string | null {
+export function checksProblem(statuses: CommitStatus[], runs: CheckRun[], bots: readonly string[]): string | null {
   if (statuses.length >= MAX_CHECKS || runs.length >= MAX_CHECKS) {
     return `The head commit has at least ${MAX_CHECKS} statuses or check runs, as many as Tofugraph reads, so one it did not read may have failed.`;
   }
-  const own = (s: CommitStatus) => OWN_STATUSES.includes(s.context) && s.creator?.login.toLowerCase() === bot.toLowerCase();
+  const ours = new Set(bots.map((b) => b.toLowerCase()));
+  const own = (s: CommitStatus) => OWN_STATUSES.includes(s.context) && !!s.creator && ours.has(s.creator.login.toLowerCase());
   // The App's own statuses are left out before taking the latest of each context, so a newer one cannot hide another producer's status of that name.
   const others = latestStatuses(statuses.filter((s) => !own(s)));
   if (!others.length && !runs.length) return "No checks have reported on the head commit yet.";

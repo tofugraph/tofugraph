@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS github_app (id INTEGER PRIMARY KEY CHECK (id = 1), ap
   html_url TEXT NOT NULL, public_url TEXT NOT NULL, private_key BLOB NOT NULL, webhook_secret BLOB NOT NULL, created_at INTEGER NOT NULL, created_by TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS installations (id INTEGER PRIMARY KEY, tenant TEXT NOT NULL, account TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS tickets (hash TEXT PRIMARY KEY, kind TEXT NOT NULL, data TEXT NOT NULL, expires_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS replaced_apps (app_id INTEGER PRIMARY KEY, slug TEXT NOT NULL, replaced_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS audit_outbox (ref TEXT PRIMARY KEY, tenant TEXT NOT NULL, time INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL,
   target TEXT NOT NULL, detail TEXT NOT NULL);
 `;
@@ -152,8 +153,12 @@ export class RootDO extends DurableObject<Env> {
     const key = await this.sealer.sealText(app.private_key);
     const secret = await this.sealer.sealText(app.webhook_secret);
     const clientSecret = app.client_secret === null ? null : await this.sealer.sealText(app.client_secret);
-    const cur = this.sql.exec<{ app_id: number }>("SELECT app_id FROM github_app WHERE id = 1").toArray()[0];
+    const cur = this.sql.exec<{ app_id: number; slug: string }>("SELECT app_id, slug FROM github_app WHERE id = 1").toArray()[0];
     if (cur && cur.app_id !== replace) return { error: "a GitHub App was set up since this link was made" };
+    // The statuses the replaced App set stay on the commits it set them on; they are still known for its own.
+    if (cur && cur.app_id !== app.app_id) {
+      this.sql.exec("INSERT OR REPLACE INTO replaced_apps (app_id, slug, replaced_at) VALUES (?, ?, ?)", cur.app_id, cur.slug, Date.now());
+    }
     this.sql.exec(
       `INSERT INTO github_app (id, app_id, slug, owner, html_url, public_url, private_key, webhook_secret, client_id, client_secret, created_at, created_by)
        VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -166,6 +171,21 @@ export class RootDO extends DurableObject<Env> {
     this.sql.exec("DELETE FROM installations");
     this.sql.exec("DELETE FROM tickets WHERE kind IN ('install', 'authorize', 'confirm')");
     return { ok: true };
+  }
+
+  /**
+   * The logins of the bot users that the App, and the Apps it replaced,
+   * set commit statuses as. Apps replaced before this list was kept are not
+   * in it.
+   */
+  async gitHubAppLogins(): Promise<string[]> {
+    const rows = this.sql.exec<{ slug: string }>("SELECT slug FROM github_app UNION SELECT slug FROM replaced_apps").toArray();
+    return [...new Set(rows.map((r) => `${r.slug}[bot]`))];
+  }
+
+  /** The id of the App, without opening its secrets. */
+  async gitHubAppId(): Promise<number | null> {
+    return this.sql.exec<{ app_id: number }>("SELECT app_id FROM github_app WHERE id = 1").toArray()[0]?.app_id ?? null;
   }
 
   async gitHubApp(): Promise<GitHubApp | null> {

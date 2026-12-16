@@ -150,7 +150,8 @@ projects:
   otherwise it must be planned again. An apply run starts only while they
   are the ones its apply was approved under, so a requirement or apply
   team added after the approval stops it. When a runner claims an apply,
-  the default branch's file is read again for this. A change to the
+  the default branch's file is read again for this, and the person's write
+  access, the apply teams and the requirements are checked again. A change to the
   tenant's settings while a comment or merge is checked refuses it, even
   if the settings were changed back.
 - On merge, the file is also read at the commit the merge made, and on the
@@ -158,12 +159,16 @@ projects:
   into: each must still say `apply: on_merge` with the runner the plans ran
   on, and their requirements are added to those read before the merge.
   This catches a change to the default branch that the server did not see
-  while the pull request was open.
+  while the pull request was open. A plan made before the default branch
+  changed its runner, apply mode or requirements is not applied on merge,
+  and is discarded.
 - The `checks` requirement reads every commit status and check run of the
   head commit, up to 1,000 of each, and fails when there are more. Only
   statuses named `tofugraph/plan` and `tofugraph/apply` that the App set
-  itself are left out, before the newest status of each name is taken, so
-  a newer one the App set cannot hide another producer's.
+  itself, or that an App it replaced set, are left out, before the newest
+  status of each name is taken, so a newer one the App set cannot hide
+  another producer's. Apps replaced by a server older than this are not
+  known; a status they left on a commit counts as a check.
 - When it applies, a pull request's projects must still be on states that
   `states` and `repo_states` allow. Each run is checked against `repos`,
   `states` and `repo_states` again when it is dispatched and when a runner
@@ -173,7 +178,13 @@ projects:
   reopened, a late close of a pull request that was reopened and merged
   since is taken for the merge, and each close or merge is handled once.
   An apply is refused if the pull request's head moved while it was
-  checked.
+  checked, and a comment is dropped if the head moves while the comment
+  reads the settings of a new head. A late event for the current head
+  keeps a project planned by name listed.
+- Workflows are started on, and claimed from, the default branch as GitHub
+  names it when the run starts and when it is claimed, not as a webhook
+  named it. A claim checks the App, its installation and the tenant's
+  settings again last, just before it issues the run's token.
 - A repository without `.tofugraph.yml` is ignored.
 
 ## Commands
@@ -230,7 +241,9 @@ status to keep unapplied plans from being merged.
 `tofugraph runs list --repo acme/infra --pr 12` shows a pull request's
 runs. A run fails when:
 
-- its workflow does not start within 15 minutes;
+- its workflow does not start within 15 minutes, or GitHub confirms none
+  of 6 attempts to start it and no workflow claims it within 15 minutes of
+  the last;
 - it is for an agent, and no agent that covers the repository claims it
   within 15 minutes (the Worker variable `TOFUGRAPH_CLAIM_TIMEOUT_SECONDS`
   changes this). While every slot of such an agent is taken by runs in
@@ -240,7 +253,9 @@ runs. A run fails when:
   than 6 hours;
 - its workflow run ends without reporting.
 
-A failed plan's transaction is aborted. If an apply fails before any
+A failed plan's transaction is aborted. An apply that no runner claimed
+yet is cancelled when its project is planned again or the pull request is
+closed, even if its workflow was started. If an apply fails before any
 runner claimed it, its plan is kept: comment `tofugraph apply` to try
 again, or, once the pull request is merged or closed, drop the plan with
 the `tofugraph tx abort` command in the message. Once an apply started,
@@ -261,8 +276,14 @@ An apply that stops reporting before it told the server that its apply
 started cannot start it any more: the server settles that with the state
 object at once, so nothing is listed, its token stops working, and
 `tofugraph apply` can try again. Applies that were running when the server
-was upgraded to this check are listed until the state object says how
-they ended.
+was upgraded to this check are recorded as started in the state object,
+even if their job ended before the server got to them, and are listed
+until someone commits or discards their transaction.
+
+A new push, `tofugraph unlock` or closing the pull request discards the
+plan of a listed transaction only once the server knows that nothing was
+applied in it: the transaction is aborted then, which frees what it
+reserved.
 
 A plan that reports no changes must reserve none; its transaction is then
 closed. A plan whose transaction reserves changes fails instead.

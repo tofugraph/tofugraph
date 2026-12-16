@@ -149,7 +149,8 @@ never ended on its own, because the resources it changed may exist without
 being in the state. It does not expire: it stays open, with its
 reservations, and `tofugraph tx list` shows why in its `attention` column.
 A server upgraded from a version that did not record when an apply started
-treats every open transaction that holds state this way.
+treats every open transaction that holds state this way; the pull request
+apply run of such a transaction is taken as the one that applied it.
 Commit it with `tofugraph tx commit ID`. If the apply changed nothing, an
 applier can discard it with `tofugraph tx abort ID --discard-state`; the
 state it held stays readable with `tofugraph tx state ID` for 30 days.

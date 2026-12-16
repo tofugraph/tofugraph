@@ -116,17 +116,22 @@ export class Harness {
     expect((await this.api("PUT", "/api/v1/tenants/acme/orchestration", this.adminKey, { repos: ["acme/infra"] })).status).toBe(200);
   }
 
-  /** Restarts the Worker on the storage and port it had, with these variables added. */
-  async restart(vars: Record<string, string> = {}): Promise<void> {
-    const port = Number(new URL(this.url).port);
-    await this.mf.dispose();
-    this.vars = { ...this.vars, ...vars };
-    ({ mf: this.mf, url: this.url } = await startServer(this.vars, port, this.persist));
-  }
-
   async stop(): Promise<void> {
     await this.mf?.dispose();
     await this.gh?.stop();
+  }
+
+  /**
+   * Stops the Worker, runs between on its stored files, and starts it again on the same port and storage, with
+   * these variables added.
+   */
+  async restart(between: (persist: string) => void = () => undefined, vars: Record<string, string> = {}): Promise<void> {
+    if (!this.persist) throw new Error("restart needs a harness started with persist");
+    const port = Number(new URL(this.url).port);
+    await this.mf.dispose();
+    between(this.persist);
+    this.vars = { ...this.vars, ...vars };
+    ({ mf: this.mf, url: this.url } = await startServer(this.vars, port, this.persist));
   }
 
   /** Creates the App and links the installation to tenant acme. */

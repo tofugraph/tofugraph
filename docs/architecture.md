@@ -90,19 +90,29 @@ or that GitHub refused with 400, 404, 410 or 422, is dropped and logged;
 GitHub's Redeliver button sends it again.
 
 Starting a run's workflow is retried the same way, as the same run, up to 6
-times. The runs that one comment or merge starts are all recorded before the
-first is dispatched, and each attempt is recorded before its request is
-sent, so a dispatch that was cut short is picked up by the alarm. A request
+times, and never more: the attempt is counted before its request is sent.
+The runs that one comment or merge starts are all recorded before the
+first is dispatched, each with the delivery that queued them, so a
+dispatch that was cut short is picked up by the alarm, and a delivery that
+is tried again after it queued its runs only shows them. A request
 whose answer was lost may have started the workflow anyway: that workflow
 can still claim the run, and of two workflows started for one run the first
-to claim it runs it. A workflow that ends
+to claim it runs it. After the last attempt, a workflow it started has the
+full claim time. A workflow that ends
 without claiming its run ends the run only when it was the only one started
-for it; otherwise the claim deadline does. Before an apply is dispatched
-again, it is checked again as a comment or a merge would be now, under the
-settings it was approved under: the person's write access, the apply teams,
+for it; otherwise the claim deadline does. A run is bound to the App and
+installation of its first attempt: if they change before it is sent again,
+it fails. Before an apply is dispatched
+again, and when a runner claims it, it is checked again as a comment or a
+merge would be now, under the settings it was approved under: the person's
+write access, the apply teams,
 the requirements (for a merge, also those of the configuration at the merge
 commit), and that the pull request is still open, or merged when it applies
-on merge.
+on merge. At the claim, a pull request whose mergeability GitHub is still
+working out counts as mergeable, since the comment checked it. Plans that
+wait for a pull request's applies are due as soon as the last of those
+ends, however it ends, so the alarm starts them even if the object stops
+first.
 
 The object's alarm fires at the earliest run deadline or retry, fails runs
 that stopped reporting, dispatches runs again and retries deliveries.
