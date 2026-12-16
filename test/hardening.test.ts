@@ -2,6 +2,7 @@
 // keys that name tenants that do not exist, diffs of pruned revisions, the
 // tenant summary, instances too large for a row, and encryption at rest.
 
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -542,6 +543,46 @@ describe.skipIf(!BIN)("states larger than the server takes", () => {
     }
   });
 
+  it("leaves no reservations behind when a plan-and-apply is refused before it applies", { timeout: 90_000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tofugraph-oneshot-"));
+    try {
+      writeFileSync(join(dir, "main.tf"), `terraform {\n  backend "http" {}\n}\nresource "terraform_data" "one" {\n  input = "one"\n}\n`);
+      const addr = `${url}/acme/oneshot`;
+      const tfEnv = { TF_HTTP_ADDRESS: addr, TF_HTTP_LOCK_ADDRESS: addr + "/lock", TF_HTTP_UNLOCK_ADDRESS: addr + "/lock", TF_HTTP_USERNAME: "tofugraph", TF_HTTP_PASSWORD: ROOT_KEY };
+      ok(await run(BIN!, ["init", "-input=false"], dir, tfEnv));
+      const cli = { TOFUGRAPH_URL: url, TOFUGRAPH_API_KEY: ROOT_KEY, TF_CMD: BIN! };
+      const txs = async () => (await call("GET", "/api/v1/states/acme/oneshot/default/transactions")).json.transactions as { id: string; status: string }[];
+      // An errored.tfstate from before is found before anything is planned or reserved.
+      writeFileSync(join(dir, "errored.tfstate"), "{}");
+      const early = await run(process.execPath, [CLI, "apply", "--auto-approve", "--state", "acme/oneshot"], dir, cli);
+      expect(early.code, early.stderr).toBe(1);
+      expect(early.stderr).toMatch(/errored\.tfstate already exists/);
+      expect(await txs()).toEqual([]);
+      rmSync(join(dir, "errored.tfstate"));
+      // One that appears while the plan waits for its confirmation refuses the apply, and the transaction is aborted
+      // with its reservations, so that the same apply can be run again.
+      const child = spawn(process.execPath, [CLI, "apply", "--state", "acme/oneshot"], { cwd: dir, env: { ...process.env, ...cli }, stdio: ["pipe", "pipe", "pipe"] });
+      let stderr = "";
+      child.stderr.on("data", (d: Buffer) => {
+        stderr += d;
+        if (stderr.includes("Do you want to apply this plan?") && !child.stdin.writableEnded) {
+          writeFileSync(join(dir, "errored.tfstate"), "{}");
+          child.stdin.end("yes\n");
+        }
+      });
+      const code = await new Promise<number | null>((done) => child.on("close", done));
+      expect(code, stderr).toBe(1);
+      expect(stderr).toMatch(/errored\.tfstate already exists/);
+      const [refused] = await txs();
+      expect(refused?.status).toBe("aborted");
+      rmSync(join(dir, "errored.tfstate"));
+      ok(await run(process.execPath, [CLI, "apply", "--auto-approve", "--state", "acme/oneshot"], dir, cli));
+      expect((await call("GET", "/acme/oneshot")).json.resources[0].instances[0].attributes.input.value).toBe("one");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("leaves an encrypted copy for the workflow to keep when the server takes no copy of the state", { timeout: 90_000 }, async () => {
     // The server stops answering just as the runner sends it the state it could not save.
     const proxy = createServer((req, res) => {
@@ -645,6 +686,14 @@ describe.skipIf(!BIN)("states larger than the server takes", () => {
     const commit = await call("POST", `${txUrl}/commit`);
     expect(commit.status, commit.text).toBe(409);
     expect(commit.json.error).toMatch(/refused a state the apply of transaction .* wrote/);
+    // The log, which a viewer reads, does not quote a body the server could not read: it can hold secrets.
+    const cut = JSON.stringify(stateFile(2, { a: "hunter2-secret" })).replace('"hunter2-secret"', "hunter2-secret");
+    const unquoted = await fetch(`${url}/acme/unreadable`, { method: "POST", headers: { authorization: `Basic ${btoa(`x:${ROOT_KEY}#${tx}`)}` }, body: cut });
+    expect(unquoted.status).toBe(400);
+    // The writer is told where.
+    expect(await unquoted.text()).toContain("hunter2");
+    expect(JSON.stringify((await call("GET", txUrl)).json)).not.toContain("hunter2");
+    expect(JSON.stringify((await call("GET", txUrl)).json)).toContain("the server could not read it as a state file");
     expect((await backend("unreadable", tx, stateFile(3, { a: "three" }))).status).toBe(200);
     expect((await call("GET", txUrl)).json.attention).toBeNull();
     // So does a state whose body does not match its Content-MD5.

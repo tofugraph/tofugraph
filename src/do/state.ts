@@ -25,7 +25,7 @@ import {
   type State,
 } from "../lib/tfstate";
 import { base64, gunzip, gzip, md5Base64, randomId, Sealer, sha256Hex } from "../lib/crypto";
-import { error, HttpError, intParam, json } from "../lib/http";
+import { drainRefused, error, HttpError, intParam, json } from "../lib/http";
 import { refString, type StateRef } from "../lib/names";
 import { allows, isRole, type Role } from "../lib/roles";
 import { backendMethods, backendPermission, stateRoute, validTxId, type BackendOp, type StateOp } from "../lib/access";
@@ -34,11 +34,6 @@ import { effectivePolicy, floorError, parsePolicy, revisionsToDelete, type Reten
 import { compileFilter, maskSensitive, type SearchItem } from "../lib/search";
 
 const CHUNK = 1024 * 1024; // revision blobs are stored in 1 MiB chunks
-/**
- * How much of a refused body is still read and dropped, so that the client finishes sending and reads the 413
- * instead of finding the connection closed under it. A body with more left than this is cut off.
- */
-const DRAIN_BYTES = 32 * 1024 * 1024;
 /** Durable Object SQLite refuses rows, strings and BLOBs over 8 MB; one instance's or output's row stays below this. */
 const MAX_ROW_BYTES = 7.5 * 1024 * 1024;
 const DAY = 86_400_000;
@@ -119,6 +114,8 @@ interface Caller {
   recoveryOnly: boolean;
   /** For the token of an apply run from before runners asked first: it may be applying without having said so. */
   legacyRun: boolean;
+  /** For a key limited to some states, which may not read the tenant's retention policy. */
+  scoped: boolean;
 }
 
 interface TxLog {
@@ -347,6 +344,7 @@ export class StateDO extends DurableObject<Env> {
         boundTx: req.headers.get("x-tg-bound-tx"),
         recoveryOnly: req.headers.get("x-tg-recovery-only") === "1",
         legacyRun: req.headers.get("x-tg-legacy-run") === "1",
+        scoped: req.headers.get("x-tg-scoped") === "1",
       };
       const [, area, ...rest] = url.pathname.split("/");
       if (area === "backend" && rest.length === 1) return await this.backend(req, url, ref, c, rest[0]!);
@@ -425,7 +423,7 @@ export class StateDO extends DurableObject<Env> {
     const tooLarge = `state is larger than ${max} bytes`;
     if (declared > max) {
       refused(tooLarge);
-      await drainRefused(reader, declared - max);
+      await drainRefused(reader, max, declared);
       throw new HttpError(413, tooLarge);
     }
     // Read a piece at a time, so that a body without a declared length is never held past the limit.
@@ -437,7 +435,7 @@ export class StateDO extends DurableObject<Env> {
       size += r.value.length;
       if (size > max) {
         refused(tooLarge);
-        await drainRefused(reader, null);
+        await drainRefused(reader, max, null);
         throw new HttpError(413, tooLarge);
       }
       parts.push(r.value);
@@ -1066,7 +1064,7 @@ export class StateDO extends DurableObject<Env> {
   private async receive(req: Request, max: number, what: string): Promise<{ upload: string; size: number; parts: number; sha256: string }> {
     const declared = Number(req.headers.get("content-length"));
     if (declared > max) {
-      await drainRefused(req.body?.getReader(), declared - max);
+      await drainRefused(req.body?.getReader(), max, declared);
       throw new HttpError(413, `${what} are limited to ${max} bytes`);
     }
     const upload = randomId();
@@ -1093,7 +1091,7 @@ export class StateDO extends DurableObject<Env> {
         let v = r.value;
         size += v.length;
         if (size > max) {
-          await drainRefused(reader, null);
+          await drainRefused(reader, max, null);
           throw new HttpError(413, `${what} are limited to ${max} bytes`);
         }
         while (v.length) {
@@ -1324,8 +1322,9 @@ export class StateDO extends DurableObject<Env> {
     try {
       s = parseState(text);
     } catch (e) {
-      // A state the server cannot read is refused like one too large to take, in turn with commits.
-      if (e instanceof StateError) this.refusedWrite(id, c, e.message, ticket);
+      // A state the server cannot read is refused like one too large to take, in turn with commits. The reason can
+      // quote the body, secrets included: only the writer is told it, and the log, which viewers read, says less.
+      if (e instanceof StateError) this.refusedWrite(id, c, "the server could not read it as a state file", ticket);
       throw e;
     }
     const z = await gzip(new TextEncoder().encode(text));
@@ -1800,6 +1799,10 @@ export class StateDO extends DurableObject<Env> {
       }
       case "tx.get": {
         const t = this.getTx(id);
+        // A run that stopped reporting may read only the apply it started, as it may use only that one (see mayUse).
+        if (c.recoveryOnly && t.apply_started_by !== c.principal && !(c.legacyRun && c.boundTx === t.id && t.apply_started_by === null)) {
+          throw new HttpError(409, `the run stopped reporting before it started the apply of transaction ${t.id}, so it may no longer use it; nothing was applied`);
+        }
         // What an apply may have left in it, so that callers can tell whether it is safe to abort.
         return json({ ...txView(t), applied: t.status === "open" ? this.appliedPart(t) : null });
       }
@@ -2037,7 +2040,7 @@ export class StateDO extends DurableObject<Env> {
       if ("error" in r) throw new HttpError(400, r.error);
       p = r.policy;
       const tenant = await this.tenantPolicy();
-      const msg = floorError(tenant, p);
+      const msg = floorError(tenant, p, !c.scoped);
       if (msg) throw new HttpError(400, msg);
     }
     // Read again: the tenant call above may have let another request in.
@@ -2067,17 +2070,20 @@ export class StateDO extends DurableObject<Env> {
    * Prunes now. The fields given replace those of the state's policy for this run only; the tenant's keep_days
    * stays a floor, and a max_days given may not be less than the keep_days that applies.
    */
-  private async pruneNow(body: unknown, by: { ref: StateRef; c: Caller }): Promise<{ policy: RetentionPolicy; deleted: number[] }> {
+  private async pruneNow(body: unknown, by: { ref: StateRef; c: Caller }): Promise<{ policy?: RetentionPolicy; deleted: number[] }> {
     const r = parsePolicy(body ?? {});
     if ("error" in r) throw new HttpError(400, r.error);
     const tenant = await this.tenantPolicy();
-    const msg = floorError(tenant, r.policy);
+    // A key limited to some states is not told the tenant's policy, neither in a refusal nor in the policy that applied.
+    const show = !by.c.scoped;
+    const msg = floorError(tenant, r.policy, show);
     if (msg) throw new HttpError(400, msg);
     const policy = this.statePolicy(tenant, r.policy);
     if (r.policy.max_days != null && policy.max_days !== r.policy.max_days) {
-      throw new HttpError(400, `max_days must not be less than keep_days (${policy.keep_days})`);
+      throw new HttpError(400, show ? `max_days must not be less than keep_days (${policy.keep_days})` : "max_days must not be less than the keep_days that applies");
     }
-    return { policy, ...(await this.prune(policy, by)) };
+    const done = await this.prune(policy, by);
+    return show ? { policy, ...done } : done;
   }
 
   // ---- audit outbox ----------------------------------------------------
@@ -2320,26 +2326,6 @@ class LockedError extends HttpError {
 
 function lockResponse(status: number, info: string): Response {
   return new Response(info, { status, headers: { "content-type": "application/json" } });
-}
-
-/**
- * Reads and drops the rest of a refused body, up to DRAIN_BYTES; left is how much is left when the length is known.
- * A body with more left is cancelled at once.
- */
-async function drainRefused(reader: ReadableStreamDefaultReader<Uint8Array> | undefined, left: number | null): Promise<void> {
-  if (!reader) return;
-  try {
-    if (left !== null && left > DRAIN_BYTES) return void (await reader.cancel());
-    let read = 0;
-    for (;;) {
-      const r = await reader.read();
-      if (r.done) return;
-      read += r.value.length;
-      if (read > DRAIN_BYTES) return void (await reader.cancel());
-    }
-  } catch {
-    // The client went away; there is nobody left to answer.
-  }
 }
 
 function concat(parts: Uint8Array[]): Uint8Array {

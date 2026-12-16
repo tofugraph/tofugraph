@@ -604,6 +604,37 @@ describe("what a command and a claim go by", () => {
     await close(33);
   });
 
+  it("does not claim an apply that GitHub finds has conflicts while its requirements are checked", async () => {
+    gh.configs.set("main", TOFUGRAPH_YML.replace("require: [approved]", "require: [approved, mergeable]"));
+    try {
+      await opened(34, "p34");
+      const seen = gh.dispatches.length;
+      await say(34, "tofugraph apply");
+      const d = await until("the apply's dispatch", async () => gh.dispatches[seen]);
+      // GitHub is still working out whether it can be merged when the claim starts, and finds conflicts meanwhile.
+      const pr = gh.pulls.get(34)!;
+      pr.mergeable = null;
+      let during: (() => void) | null = () => void (pr.mergeable = false);
+      gh.onRequest = (m, path) => {
+        if (during && m === "GET" && path === "/repos/acme/infra/pulls/34/reviews") {
+          const f = during;
+          during = null;
+          f();
+        }
+      };
+      const { id, res } = await claimAs(d);
+      gh.onRequest = () => undefined;
+      expect(during).toBeNull();
+      expect(((await res.json()) as { error: string }).error).toBe("The pull request has merge conflicts.");
+      expect(res.status).toBe(403);
+      expect((await h.runsOf(34)).find((r) => r.id === id)).toMatchObject({ status: "failed" });
+    } finally {
+      gh.onRequest = () => undefined;
+      gh.configs.delete("main");
+    }
+    await close(34);
+  });
+
   // Last: the server keeps the App it read for a minute.
   it("leaves out of the checks the statuses that the App it replaced set", async () => {
     gh.configs.set("main", WITH_CHECKS);

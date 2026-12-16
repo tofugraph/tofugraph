@@ -173,3 +173,5 @@ ended under it.
 Commit it with `tofugraph tx commit ID`. If the apply changed nothing, an
 applier can discard it with `tofugraph tx abort ID --discard-state`; the
 state it held stays readable with `tofugraph tx state ID` for 30 days.
+Ids never start with `-`; one made by an earlier version that does goes
+last, after `--`, for example `tofugraph tx commit --state T/S/W -- ID`.

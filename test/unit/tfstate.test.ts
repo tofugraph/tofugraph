@@ -116,6 +116,19 @@ describe("merging", () => {
     expect(merged.x!.value).toBe("2");
     expect(merged.y!.value).toBe("3");
   });
+
+  it("keeps an output named __proto__ when it merges outputs", () => {
+    const named = JSON.parse('{"__proto__": {"value": "p", "type": "string"}}') as Record<string, { value: string; type: string }>;
+    const merged = mergeOutputs(null, parseState(state([], named)), parseState(state([], { x: { value: "1", type: "string" } })));
+    expect(Object.keys(merged).sort()).toEqual(["__proto__", "x"]);
+    expect(JSON.stringify(merged)).toContain('"__proto__":{"value":"p"');
+    // A base without it does not count it as there.
+    const again = mergeOutputs(parseState(state([], {})), parseState(state([], named)), parseState(state([], {})));
+    expect(Object.keys(again)).toEqual(["__proto__"]);
+    // Not even when its body matches what the base inherits under that name.
+    const bare = JSON.parse('{"__proto__": {}}') as Record<string, { value: string; type: string }>;
+    expect(Object.keys(mergeOutputs(parseState(state([], {})), parseState(state([], bare)), parseState(state([], {}))))).toEqual(["__proto__"]);
+  });
 });
 
 export type { State };

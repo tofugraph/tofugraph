@@ -229,7 +229,7 @@ export class Runner {
    * committed and marks the transaction as being applied, so it is kept
    * until someone commits or discards it, whatever happens to this process.
    */
-  async apply(planPath: string, txId: string, extra: string[], tee?: (s: string) => void): Promise<Tx> {
+  async apply(planPath: string, txId: string, extra: string[], tee?: (s: string) => void, starting?: () => void): Promise<Tx> {
     // A saved plan carries its own backend addresses, which apply uses instead of the working directory's, and the
     // key goes to them. Whoever made the plan, it must name this state, and an address it leaves out comes from the
     // environment, which apply sets to this state's addresses whatever it held before.
@@ -238,15 +238,10 @@ export class Runner {
     } catch (e) {
       throw new Error(`${(e as Error).message}; nothing was applied`);
     }
-    // After the apply, errored.tfstate means the server refused the state it wrote. One from before would make that
-    // unclear, and may itself be the only copy of an earlier apply's state.
-    const before = fileState(ERRORED_STATE);
-    if (before !== "absent") {
-      throw new UsageError(
-        `${resolve(ERRORED_STATE)} ${before === "present" ? "already exists" : "could not be checked"}; it may be the only copy of the state an earlier apply wrote. Move it somewhere safe, then apply again; nothing was applied`,
-      );
-    }
+    noErroredState();
     let recoveryKey: string | null = null;
+    // From here on the server may take the transaction as being applied.
+    starting?.();
     try {
       recoveryKey = (await this.client.json<Tx & { recovery_key?: string }>("POST", this.txPath(txId, "/applying"))).recovery_key ?? null;
     } catch (e) {
@@ -416,6 +411,8 @@ export class Runner {
 
   /** Plans, asks for confirmation unless autoApprove, applies and commits. */
   async planAndApply(extra: string[], autoApprove: boolean): Promise<void> {
+    // Checked before the plan as well as before the apply, so that a refusal leaves no reservations behind.
+    noErroredState();
     const dir = mkdtempSync(join(tmpdir(), "tofugraph-"));
     try {
       const planPath = join(dir, "plan.tfplan");
@@ -434,10 +431,32 @@ export class Runner {
           throw new UsageError("apply cancelled");
         }
       }
-      await this.apply(planPath, tx.id, []);
+      let started = false;
+      try {
+        await this.apply(planPath, tx.id, [], undefined, () => (started = true));
+      } catch (e) {
+        // Refused before the server could take it as being applied: the plan file goes with this directory, so its
+        // transaction and reservations go too. After that point the server keeps a transaction that may stand for
+        // changed resources, whatever is asked.
+        if (!started) await this.abort(tx.id);
+        throw e;
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  }
+}
+
+/**
+ * After an apply, errored.tfstate means the server refused the state it wrote. One from before would make that
+ * unclear, and may itself be the only copy of an earlier apply's state.
+ */
+function noErroredState(): void {
+  const before = fileState(ERRORED_STATE);
+  if (before !== "absent") {
+    throw new UsageError(
+      `${resolve(ERRORED_STATE)} ${before === "present" ? "already exists" : "could not be checked"}; it may be the only copy of the state an earlier apply wrote. Move it somewhere safe, then apply again; nothing was applied`,
+    );
   }
 }
 

@@ -263,10 +263,12 @@ export function applyInstances(dst: State | null, src: State, keys: string[]): S
 export function mergeOutputs(base: State | null, ours: State, theirs: State | null): Record<string, Output> {
   const b = base?.outputs ?? {};
   const o = ours.outputs ?? {};
-  const out: Record<string, Output> = { ...(theirs?.outputs ?? {}) };
+  // Output names are chosen by the configuration, "__proto__" among them: a dictionary without a prototype keeps each
+  // name as its own key, and only own keys count.
+  const out: Record<string, Output> = Object.assign(Object.create(null) as Record<string, Output>, theirs?.outputs ?? {});
   for (const name of new Set([...Object.keys(b), ...Object.keys(o)])) {
-    const inBase = name in b;
-    const inOurs = name in o;
+    const inBase = Object.hasOwn(b, name);
+    const inOurs = Object.hasOwn(o, name);
     if (inBase === inOurs && (!inOurs || canonical(b[name] as Json) === canonical(o[name] as Json))) continue;
     if (inOurs) out[name] = o[name]!;
     else delete out[name];
@@ -280,6 +282,7 @@ export function plain(v: Json | undefined): unknown {
   if (isRawJSON(v)) return Number((v as RawJson).rawJSON);
   if (Array.isArray(v)) return v.map(plain);
   const o: Record<string, unknown> = {};
-  for (const [k, x] of Object.entries(v)) o[k] = plain(x as Json);
+  // Defined, not assigned, so that a key named "__proto__" stays a key.
+  for (const [k, x] of Object.entries(v)) Object.defineProperty(o, k, { value: plain(x as Json), enumerable: true, writable: true, configurable: true });
   return o;
 }

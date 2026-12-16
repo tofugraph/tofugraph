@@ -52,11 +52,12 @@ function given(p: RetentionPolicy): RetentionPolicy {
  * Refuses a policy that would delete revisions younger than the tenant's keep_days, the floor that no state
  * override or prune may lower.
  */
-export function floorError(tenant: RetentionPolicy, p: RetentionPolicy): string | null {
+export function floorError(tenant: RetentionPolicy, p: RetentionPolicy, showFloor = true): string | null {
   const floor = tenant.keep_days;
   if (!floor) return null;
-  if (p.keep_days != null && p.keep_days < floor) return `keep_days must not be less than the tenant's keep_days (${floor})`;
-  if (p.max_days != null && p.max_days < floor) return `max_days must not be less than the tenant's keep_days (${floor})`;
+  const what = showFloor ? `the tenant's keep_days (${floor})` : "the tenant's keep_days";
+  if (p.keep_days != null && p.keep_days < floor) return `keep_days must not be less than ${what}`;
+  if (p.max_days != null && p.max_days < floor) return `max_days must not be less than ${what}`;
   return null;
 }
 

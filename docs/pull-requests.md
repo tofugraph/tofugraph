@@ -219,7 +219,8 @@ apply requirements:
   change request, both counted only from reviewers with write access to the
   repository. An approval of an earlier commit does not count, so a push
   after the approval needs a new one.
-- `mergeable`: no merge conflicts.
+- `mergeable`: no merge conflicts. It is read from GitHub again just
+  before the apply starts, and conflicts found then refuse the apply.
 - `checks`: every other commit status and check run of the head commit
   passed, and at least one has reported. Tofugraph's own statuses,
   `tofugraph/plan` and `tofugraph/apply`, are left out, so a repository
@@ -247,7 +248,9 @@ Comments on pull requests from forks are ignored.
 The pull request has one comment that Tofugraph keeps editing, with a row
 per project and each plan's output, and two commit statuses:
 `tofugraph/plan` and `tofugraph/apply`. Make `tofugraph/apply` a required
-status to keep unapplied plans from being merged.
+status to keep unapplied plans from being merged. A pull request that had
+statuses keeps getting them on every new head, also one that removes
+`.tofugraph.yml`: with no projects, both pass.
 
 ## Runs and timeouts
 

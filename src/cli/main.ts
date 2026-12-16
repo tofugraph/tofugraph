@@ -52,6 +52,15 @@ const program = new Command("tofugraph")
   .version(VERSION, "-v, --version")
   // A command's options end at its subcommand's name, so `resources summary --tenant X` reaches summary, not resources.
   .enablePositionalOptions()
+  // Ids made before ids stopped starting with "-" look like options: they go last, after "--".
+  .configureOutput({
+    outputError: (str, write) =>
+      write(
+        /unknown option '-[A-Za-z0-9_-]{15}'/.test(str)
+          ? `${str}An id that starts with "-" goes last, after "--", for example: tofugraph tx commit --state TENANT/STATE/WORKSPACE -- ID\n`
+          : str,
+      ),
+  })
   .showHelpAfterError()
   .addHelpText(
     "after",

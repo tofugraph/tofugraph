@@ -400,6 +400,13 @@ describe("sizes", () => {
     const put = await fetch(`${url}/api/v1/states/acme/big/default/transactions/${t.id}/plan`, { method: "PUT", headers: auth, body, duplex: "half" } as RequestInit);
     expect(put.status).toBe(413);
     expect((await fetch(`${url}/api/v1/states/acme/big/default/transactions/${t.id}/plan`, { headers: auth })).status).toBe(404);
+    // With a declared length just over the limit, the body is read so that the client gets the answer.
+    const declared = await fetch(`${url}/api/v1/states/acme/big/default/transactions/${t.id}/plan`, { method: "PUT", headers: auth, body: new Uint8Array(65 * 1024 * 1024) }).then(
+      async (r) => ({ status: r.status, text: await r.text() }),
+      (e: Error) => ({ status: 0, text: `the request failed: ${e.message}` }),
+    );
+    expect(declared.status, declared.text).toBe(413);
+    expect(declared.text).toContain("limited to 67108864 bytes");
   });
 
   it("refuses states over 8 MiB, reading the body so that the client gets the answer", async () => {

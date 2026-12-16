@@ -1109,7 +1109,9 @@ export class Orchestrator {
       if (moved) pull.projects = "[]";
       this.savePull(pull);
       this.markMoved(false);
-      if (pull.config_error || this.heldOf(pull).length) await this.publish(pull);
+      // One that had statuses keeps getting them, so that a required status does not wait forever on a head without
+      // the file.
+      if (pull.config_error || this.heldOf(pull).length || pull.statuses !== "{}") await this.publish(pull);
       return true;
     }
     const files = await this.changedFiles(gh, pull);
@@ -1817,10 +1819,12 @@ export class Orchestrator {
     if (failed.length) return failed.join(" ");
     // The pull request can change while GitHub is asked: what was checked must still be its head, and it must still be
     // open, or merged, as it was.
-    const live = await gh.json<PullPayload>("GET", `/repos/${pull.repo}/pulls/${pull.number}`);
+    const live = await gh.json<PullPayload & { mergeable: boolean | null }>("GET", `/repos/${pull.repo}/pulls/${pull.number}`);
     if (live.head.sha !== r.sha) return "a newer commit was pushed.";
     if (pull.state === "open" && live.merged) return "the pull request was merged before its apply started; apply from a new pull request.";
     if (pull.state === "open" && live.state !== "open") return "the pull request was closed without being merged.";
+    // A pull request taken as mergeable while GitHub was still working it out is not, once GitHub says it has conflicts.
+    if (pull.state === "open" && require.includes("mergeable") && live.mergeable === false) return "The pull request has merge conflicts.";
     // The tenant's settings can change while GitHub is asked, even and back; what was checked must be what applies.
     return this.settingsGeneration !== generation || (await this.policyDigest(cfg)) !== r.policy ? changed : null;
   }
@@ -2850,8 +2854,9 @@ export class Orchestrator {
     // Transactions that are only waiting to be aborted are not shown.
     const held = kept.filter((h) => !h.aborting);
     const sent = JSON.parse(pull.statuses) as Record<string, string>;
-    // A comment or statuses already posted are kept up to date, for example once the last held transaction is resolved.
-    const posted = Object.keys(sent).some((k) => k.startsWith(pull.head_sha + ":"));
+    // A comment or statuses already posted are kept up to date, for example once the last held transaction is resolved,
+    // also on a newer head: a required status is not left waiting on a head that removed the configuration file.
+    const posted = Object.keys(sent).length > 0;
     const comment = !!(cfg || pull.config_error || pull.note || held.length || pull.comment_id);
     const withStatuses = !!(cfg || pull.config_error || held.length || posted);
     if (!comment && !withStatuses) return unknown;

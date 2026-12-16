@@ -249,3 +249,41 @@ describe("exit codes", () => {
     expect(exitCode(new Error("other"))).toBe(1);
   });
 });
+
+describe("ids that start with -", () => {
+  it("are taken after --, and the CLI says so", async () => {
+    const paths: string[] = [];
+    const server = createServer((req, res) => {
+      paths.push(req.url ?? "");
+      res.setHeader("content-type", "application/json");
+      res.end("{}");
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const at = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const dir = mkdtempSync(join(tmpdir(), "tofugraph-dash-id-"));
+    const cli = (...args: string[]) =>
+      new Promise<{ status: number | null; stderr: string }>((done) => {
+        const child = spawn(process.execPath, [resolve("dist/cli.js"), ...args], {
+          cwd: dir,
+          env: { PATH: process.env.PATH ?? "", HOME: dir, TOFUGRAPH_URL: at, TOFUGRAPH_API_KEY: "tg_acme_secret" },
+        });
+        let stderr = "";
+        child.stderr.on("data", (d: Buffer) => (stderr += d));
+        child.on("close", (status) => done({ status, stderr }));
+      });
+    try {
+      const plain = await cli("tx", "commit", "-AbCdEfGhIjKlMnO", "--state", "acme/net");
+      expect(plain.status).not.toBe(0);
+      expect(plain.stderr).toContain('An id that starts with "-" goes last, after "--"');
+      expect(paths).toEqual([]);
+      const after = await cli("tx", "commit", "--state", "acme/net", "--", "-AbCdEfGhIjKlMnO");
+      expect(after.status, after.stderr).toBe(0);
+      expect(paths).toEqual(["/api/v1/states/acme/net/default/transactions/-AbCdEfGhIjKlMnO/commit"]);
+      // Other mistakes get no such hint.
+      expect((await cli("tx", "commit", "t1", "--nope")).stderr).not.toContain("goes last");
+    } finally {
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

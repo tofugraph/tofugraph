@@ -35,8 +35,12 @@ export async function md5Base64(data: Uint8Array): Promise<string> {
   return base64(new Uint8Array(await crypto.subtle.digest("MD5", data)));
 }
 
+/** A random base64url id. It never starts with "-", which a command line would take for an option. */
 export function randomId(bytes = 12): string {
-  return base64url(crypto.getRandomValues(new Uint8Array(bytes)));
+  for (;;) {
+    const id = base64url(crypto.getRandomValues(new Uint8Array(bytes)));
+    if (!id.startsWith("-")) return id;
+  }
 }
 
 /** A 32-byte random secret, base64url encoded (43 characters). */
