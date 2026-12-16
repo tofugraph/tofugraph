@@ -117,7 +117,10 @@ describe.skipIf(!BIN)("pull requests", () => {
     // When the job fails, what the runner left in that directory is kept as an artifact, by an action pinned to a commit.
     const keep = steps[start + 1] as Step & { uses?: string; with?: Record<string, string> };
     expect(keep.uses).toMatch(/^actions\/upload-artifact@[0-9a-f]{40}$/);
-    expect(keep.if).toBe("failure()");
+    expect(keep.if).toBe("failure() || cancelled()");
+    // The runner's step ends before the job, so that this step has time to run.
+    expect(steps[start]!["timeout-minutes"]).toBe(345);
+    expect((parse(wf.body.content) as { jobs: { run: { "timeout-minutes": number } } }).jobs.run["timeout-minutes"]).toBe(360);
     expect(keep.with).toEqual({ name: "tofugraph-recovery", path: "${{ runner.temp }}/tofugraph-recovery", "if-no-files-found": "ignore" });
     for (const s of [steps[download]!, steps[start]!]) {
       // GitHub runs shell: bash with -e, so a failed check ends the step and the job.

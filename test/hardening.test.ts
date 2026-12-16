@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Miniflare } from "miniflare";
@@ -42,7 +42,7 @@ function client(url: () => string) {
 }
 
 /** A request body that sends first now, and the rest once end is called. */
-function held(first: string): { body: ReadableStream<Uint8Array>; end: (rest?: string) => void } {
+function held(first: string): { body: ReadableStream<Uint8Array>; end: (rest?: string) => void; fail: () => void } {
   const enc = new TextEncoder();
   let ctl!: ReadableStreamDefaultController<Uint8Array>;
   const body = new ReadableStream<Uint8Array>({
@@ -57,6 +57,7 @@ function held(first: string): { body: ReadableStream<Uint8Array>; end: (rest?: s
       if (rest) ctl.enqueue(enc.encode(rest));
       ctl.close();
     },
+    fail: () => ctl.error(new Error("the connection was lost")),
   };
 }
 
@@ -402,6 +403,45 @@ describe.skipIf(!BIN)("pull request runs", () => {
     }
   });
 
+  it("applies a plan only in the transaction it was planned in, also when the plan names no backend address", { timeout: 90_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "tofugraph-planbind-"));
+    const cwd = process.cwd();
+    const env = { ...process.env };
+    try {
+      process.env.CHECKPOINT_DISABLE = "1";
+      delete process.env.TF_HTTP_ADDRESS;
+      // Unpinned, as on a laptop: the addresses come from the environment, so the plan files name none.
+      const plan = async (name: string, input: string) => {
+        const dir = join(root, name);
+        mkdirSync(dir);
+        writeFileSync(join(dir, "main.tf"), `terraform {\n  backend "http" {}\n}\nresource "terraform_data" "a" {\n  input = "${input}"\n}\n`);
+        process.chdir(dir);
+        const runner = new Runner({ client: new Client(url, ROOT_KEY), state: { tenant: "acme", state: name, workspace: "default" } }, BIN!, () => undefined);
+        const tx = (await call("POST", `/api/v1/states/acme/${name}/default/transactions`, ROOT_KEY, {})).json.id as string;
+        await runner.init(tx, () => undefined);
+        await runner.plan(join(dir, "p.tfplan"), [], tx, () => undefined);
+        return { dir, runner, tx, file: join(dir, "p.tfplan") };
+      };
+      const mine = await plan("bound-mine", "mine");
+      const theirs = await plan("bound-theirs", "theirs");
+      expect(() => checkPlanBackend(readFileSync(theirs.file), mine.runner.acceptedAddresses(), mine.runner.addresses())).not.toThrow();
+      // The other state's plan, named by a stale or swapped sidecar, is refused before anything is marked as applying.
+      process.chdir(mine.dir);
+      await expect(mine.runner.apply(theirs.file, mine.tx, [], () => undefined)).rejects.toThrow(
+        new RegExp(`is not the plan transaction ${mine.tx} was planned with`),
+      );
+      expect((await call("GET", `/api/v1/states/acme/bound-mine/default/transactions/${mine.tx}`)).json).toMatchObject({ status: "open", applied: null });
+      // Its own plan applies.
+      await mine.runner.apply(mine.file, mine.tx, [], () => undefined);
+      expect((await call("GET", "/acme/bound-mine")).json.resources[0].instances[0].attributes.input).toEqual({ type: "string", value: "mine" });
+      expect((await call("POST", `/api/v1/states/acme/bound-theirs/default/transactions/${theirs.tx}/abort`, ROOT_KEY, {})).status).toBe(200);
+    } finally {
+      process.chdir(cwd);
+      process.env = env;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("applies a saved plan whose backend block uses the documented address without the workspace", { timeout: 90_000 }, async () => {
     const dir = mkdtempSync(join(tmpdir(), "tofugraph-short-"));
     const cwd = process.cwd();
@@ -651,6 +691,49 @@ describe.skipIf(!BIN)("states larger than the server takes", () => {
     }
   });
 
+  it("leaves the encrypted copy before it sends the state to the server, and drops it once the server keeps the state", { timeout: 90_000 }, async () => {
+    // Whether the copy was there when the server was first asked to keep the state.
+    let copyPath = "";
+    let copyThere: boolean | null = null;
+    const proxy = createServer((req, res) => {
+      const parts: Buffer[] = [];
+      req.on("data", (d: Buffer) => parts.push(d));
+      req.on("end", async () => {
+        if (req.method === "PUT" && req.url!.endsWith("/unsaved-state")) copyThere ??= existsSync(copyPath);
+        const headers = new Headers();
+        for (const [k, v] of Object.entries(req.headers)) if (typeof v === "string" && !["host", "connection", "content-length"].includes(k)) headers.set(k, v);
+        const r = await fetch(url + req.url, { method: req.method, headers, body: parts.length ? Buffer.concat(parts) : undefined });
+        const out: Record<string, string> = {};
+        r.headers.forEach((v, k) => {
+          if (!["content-length", "content-encoding", "transfer-encoding"].includes(k)) out[k] = v;
+        });
+        res.writeHead(r.status, out).end(Buffer.from(await r.arrayBuffer()));
+      });
+    });
+    await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", r));
+    const via = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+    const dir = mkdtempSync(join(tmpdir(), "tofugraph-early-"));
+    try {
+      writeFileSync(join(dir, "main.tf"), `terraform {\n  backend "http" {}\n}\nresource "terraform_data" "big" {\n  input = "${"z".repeat(6000)}"\n}\n`);
+      const addr = `${via}/acme/early`;
+      ok(await run(BIN!, ["init", "-input=false"], dir, { TF_HTTP_ADDRESS: addr, TF_HTTP_LOCK_ADDRESS: addr + "/lock", TF_HTTP_UNLOCK_ADDRESS: addr + "/lock", TF_HTTP_USERNAME: "tofugraph", TF_HTTP_PASSWORD: ROOT_KEY }));
+      const recoveryDir = join(dir, "recovery");
+      const cli = { TOFUGRAPH_URL: via, TOFUGRAPH_API_KEY: ROOT_KEY, TF_CMD: BIN!, TOFUGRAPH_COMMIT_RETRY_SECONDS: "0", TOFUGRAPH_RECOVERY_DIR: recoveryDir, GITHUB_ACTIONS: "true" };
+      ok(await run(process.execPath, [CLI, "plan", "--state", "acme/early", "--out", "p.tfplan"], dir, cli));
+      const txId = (JSON.parse(readFileSync(join(dir, "p.tfplan.tofugraph.json"), "utf8")) as { tx_id: string }).tx_id;
+      copyPath = join(recoveryDir, `${txId}.tfstate.enc`);
+      const applied = await run(process.execPath, [CLI, "apply", "p.tfplan"], dir, cli);
+      expect(applied.code, applied.stderr).toBe(1);
+      expect(applied.stderr).toContain(`The state is kept with transaction ${txId}, which stays open`);
+      expect(copyThere).toBe(true);
+      expect(existsSync(copyPath)).toBe(false);
+      expect((await call("POST", `/api/v1/states/acme/early/default/transactions/${txId}/abort`, ROOT_KEY, { discard_state: true })).status).toBe(200);
+    } finally {
+      proxy.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("does not commit an older state after the server refused the one an apply wrote", async () => {
     const tx = (await call("POST", "/api/v1/states/acme/refused/default/transactions", ROOT_KEY, {})).json.id as string;
     const backend = (body: unknown) =>
@@ -707,6 +790,37 @@ describe.skipIf(!BIN)("states larger than the server takes", () => {
     expect((await backend("unreadable", tx, stateFile(5, { a: "five" }))).status).toBe(200);
     expect((await call("POST", `${txUrl}/commit`)).status).toBe(200);
     expect((await call("GET", "/acme/unreadable")).json.resources[0].instances[0].attributes.input).toBe("five");
+  });
+
+  it("does not commit an older state after a state an apply wrote was cut off, or could not be read at all", async () => {
+    const tx = (await call("POST", "/api/v1/states/acme/cutoff/default/transactions", ROOT_KEY, {})).json.id as string;
+    const txUrl = `/api/v1/states/acme/cutoff/default/transactions/${tx}`;
+    expect((await backend("cutoff", tx, stateFile(1, { a: "one" }))).status).toBe(200);
+    // The final state is cut off part way: the connection is lost, and nothing tells the server what the apply made.
+    const text = JSON.stringify(stateFile(2, { a: "two" }));
+    const cut = held(text.slice(0, 20));
+    const sent = backend("cutoff", tx, cut.body).catch((e: Error) => e);
+    await new Promise((r) => setTimeout(r, 300));
+    cut.fail();
+    expect(await sent).toBeInstanceOf(Error);
+    const commit = await call("POST", `${txUrl}/commit`);
+    expect(commit.status, commit.text).toBe(409);
+    expect(commit.json.error).toMatch(/was writing did not reach the server whole/);
+    expect(commit.json.applied).toBe("state");
+    // A full state written afterwards can be committed.
+    expect((await backend("cutoff", tx, stateFile(3, { a: "three" }))).status).toBe(200);
+    expect((await call("POST", `${txUrl}/commit`)).status).toBe(200);
+    expect((await call("GET", "/acme/cutoff")).json.resources[0].instances[0].attributes.input).toBe("three");
+
+    // An instance that is not an object is refused as a state the server cannot read.
+    const tx2 = (await call("POST", "/api/v1/states/acme/cutoff/default/transactions", ROOT_KEY, {})).json.id as string;
+    const bad = stateFile(4, { a: "four" }) as { resources: { instances: unknown[] }[] };
+    bad.resources[0]!.instances.push(null);
+    const refused = await backend("cutoff", tx2, bad);
+    expect(refused.status).toBe(400);
+    expect(await refused.text()).toContain("instance 1 is not an object");
+    expect((await call("POST", `/api/v1/states/acme/cutoff/default/transactions/${tx2}/commit`)).status).toBe(409);
+    expect((await call("POST", `/api/v1/states/acme/cutoff/default/transactions/${tx2}/abort`, ROOT_KEY, { discard_state: true })).status).toBe(200);
   });
 
   it("records that it refused a state too large before it has read the rest of it", async () => {

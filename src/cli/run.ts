@@ -9,7 +9,8 @@
 
 import { spawn } from "node:child_process";
 import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { createHash, randomUUID } from "node:crypto";
+import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { sealRecovery } from "../lib/recovery";
@@ -86,6 +87,8 @@ export function plannedChanges(showJson: string): string[] {
 export class Runner {
   private readonly client: Client;
   private readonly state: StateRef;
+  /** The working directory this runner holds for an apply, while planAndApply plans and applies in it. */
+  private locked: string | null = null;
 
   /**
    * With pin, as for a pull request run, the run always uses the state's own addresses on this server: they override
@@ -208,7 +211,8 @@ export class Runner {
       showJson = await this.run(tx.id, ["show", "-json", planPath], true);
       const keys = plannedChanges(showJson);
       try {
-        tx = await this.client.json<Tx>("PUT", this.txPath(tx.id, "/intent"), { addresses: keys });
+        // The plan file is bound to the transaction with its digest: only this plan can be applied in it.
+        tx = await this.client.json<Tx>("PUT", this.txPath(tx.id, "/intent"), { addresses: keys, plan_sha256: fileSha256(planPath) });
       } catch (e) {
         if (e instanceof ApiError && e.status === 409) throw new Error(`the plan conflicts with other changes to this state; nothing was applied:\n${e.message}`);
         throw e;
@@ -230,11 +234,25 @@ export class Runner {
    * until someone commits or discards it, whatever happens to this process.
    */
   async apply(planPath: string, txId: string, extra: string[], tee?: (s: string) => void, starting?: () => void): Promise<Tx> {
+    // One apply at a time in a working directory: an apply takes the errored.tfstate it finds there for its own.
+    if (this.locked === process.cwd()) return this.applyLocked(planPath, txId, extra, tee, starting);
+    const release = lockApplyDir(txId);
+    try {
+      return await this.applyLocked(planPath, txId, extra, tee, starting);
+    } finally {
+      release();
+    }
+  }
+
+  private async applyLocked(planPath: string, txId: string, extra: string[], tee?: (s: string) => void, starting?: () => void): Promise<Tx> {
     // A saved plan carries its own backend addresses, which apply uses instead of the working directory's, and the
     // key goes to them. Whoever made the plan, it must name this state, and an address it leaves out comes from the
     // environment, which apply sets to this state's addresses whatever it held before.
+    let planSha: string;
     try {
-      checkPlanBackend(readFileSync(planPath), this.acceptedAddresses(), this.addresses());
+      const plan = readFileSync(planPath);
+      checkPlanBackend(plan, this.acceptedAddresses(), this.addresses());
+      planSha = createHash("sha256").update(plan).digest("hex");
     } catch (e) {
       throw new Error(`${(e as Error).message}; nothing was applied`);
     }
@@ -243,7 +261,7 @@ export class Runner {
     // From here on the server may take the transaction as being applied.
     starting?.();
     try {
-      recoveryKey = (await this.client.json<Tx & { recovery_key?: string }>("POST", this.txPath(txId, "/applying"))).recovery_key ?? null;
+      recoveryKey = (await this.client.json<Tx & { recovery_key?: string }>("POST", this.txPath(txId, "/applying"), { plan_sha256: planSha })).recovery_key ?? null;
     } catch (e) {
       if (e instanceof ApiError && (e.status === 409 || e.status === 404)) throw new Error(`the plan can no longer be applied; nothing was changed:\n${e.message}`);
       throw e;
@@ -311,6 +329,10 @@ export class Runner {
         file,
       );
     }
+    // A workflow job's files go with it: the state is left encrypted where the workflow keeps it as an artifact, at
+    // once, so that it is there however long sending it to the server takes and wherever the job is stopped.
+    const copy = await this.keepEncrypted(txId, data, recoveryKey);
+    if (copy) this.log(`tofugraph: kept an encrypted copy of the state the server did not take in ${copy} while it is sent to the server`);
     try {
       // On a hosted runner nothing outlives the job, so the server is the only safe place: keep trying for as long
       // as a commit would.
@@ -319,8 +341,6 @@ export class Runner {
       );
     } catch (e) {
       const failed = `apply failed (${why}), and the server did not take the state it wrote (${data.length} bytes), nor keep it with transaction ${txId}: ${(e as Error).message}.`;
-      // A workflow job's files go with it: the state is left encrypted where the workflow keeps it as an artifact.
-      const copy = await this.keepEncrypted(txId, data, recoveryKey);
       if (copy) {
         throw new UnsavedStateError(
           `${failed} It is in ${file}, and encrypted in ${copy}, which the workflow keeps as the artifact ${RECOVERY_ARTIFACT}. Download that artifact and decrypt the copy with tofugraph tx recover ${txId} <file> --state ${refString(this.state)}. Transaction ${txId} stays open. ${next}`,
@@ -329,6 +349,14 @@ export class Runner {
       }
       const hosted = process.env.GITHUB_ACTIONS === "true" ? " This machine's files may be deleted when the job ends, and that state with them." : "";
       throw new UnsavedStateError(`${failed} The only copy of that state is ${file}: keep it.${hosted} Transaction ${txId} stays open. ${next}`, file);
+    }
+    // The server keeps the state now: the copy is not needed.
+    if (copy) {
+      try {
+        unlinkSync(copy);
+      } catch {
+        /* already gone */
+      }
     }
     throw new Error(
       `apply failed (${why}), and the server did not take the state it wrote (${data.length} bytes). The state is kept with transaction ${txId}, which stays open: read it with tofugraph tx state ${txId} --unsaved. It is also in ${file}. ${next}`,
@@ -411,10 +439,14 @@ export class Runner {
 
   /** Plans, asks for confirmation unless autoApprove, applies and commits. */
   async planAndApply(extra: string[], autoApprove: boolean): Promise<void> {
-    // Checked before the plan as well as before the apply, so that a refusal leaves no reservations behind.
-    noErroredState();
-    const dir = mkdtempSync(join(tmpdir(), "tofugraph-"));
+    // Checked before the plan as well as before the apply, so that a refusal leaves no reservations behind; the
+    // working directory is held from before the plan for the same reason.
+    const release = lockApplyDir(null);
+    this.locked = process.cwd();
+    let dir: string | null = null;
     try {
+      noErroredState();
+      dir = mkdtempSync(join(tmpdir(), "tofugraph-"));
       const planPath = join(dir, "plan.tfplan");
       const tx = await this.plan(planPath, extra);
       if (!tx.hasChanges) {
@@ -442,8 +474,74 @@ export class Runner {
         throw e;
       }
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      if (dir) rmSync(dir, { recursive: true, force: true });
+      this.locked = null;
+      release();
     }
+  }
+}
+
+/** The SHA-256 of a file, in hex. */
+function fileSha256(path: string): string {
+  return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
+/** The file that holds a working directory for one apply; see lockApplyDir. */
+export const APPLY_LOCK = ".tofugraph-apply.lock";
+
+/**
+ * Holds the working directory for one apply, and returns what gives it back. OpenTofu and Terraform write a state
+ * that the backend refused to errored.tfstate there, and an apply sends the one it finds to its own transaction: two
+ * applies at once in one directory could send one's state to the other's transaction. A hold left by a process on
+ * this machine that is no longer running is taken over.
+ */
+export function lockApplyDir(txId: string | null): () => void {
+  const file = resolve(APPLY_LOCK);
+  const host = hostname();
+  const mine = { pid: process.pid, host, tx: txId, token: randomUUID(), at: new Date().toISOString() };
+  for (let tries = 0; ; tries++) {
+    try {
+      writeFileSync(file, JSON.stringify(mine) + "\n", { flag: "wx", mode: 0o600 });
+      return () => {
+        try {
+          if ((JSON.parse(readFileSync(file, "utf8")) as { token?: string }).token === mine.token) unlinkSync(file);
+        } catch {
+          /* already gone */
+        }
+      };
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw new Error(`could not hold ${process.cwd()} for the apply (${file}): ${(e as Error).message}; nothing was applied`);
+    }
+    let other: { pid?: unknown; host?: unknown; tx?: unknown } = {};
+    try {
+      other = JSON.parse(readFileSync(file, "utf8")) as typeof other;
+    } catch {
+      /* still being written, or unreadable: taken as held */
+    }
+    if (tries === 0 && other.host === host && typeof other.pid === "number" && !running(other.pid)) {
+      try {
+        unlinkSync(file);
+      } catch {
+        /* another process took it over first */
+      }
+      continue;
+    }
+    const who = [typeof other.tx === "string" ? `of transaction ${other.tx}` : "", typeof other.pid === "number" ? `(process ${other.pid}${typeof other.host === "string" && other.host !== host ? ` on ${other.host}` : ""})` : ""]
+      .filter(Boolean)
+      .join(" ");
+    throw new UsageError(
+      `another tofugraph apply${who ? ` ${who}` : ""} is running in ${process.cwd()}, and an apply takes the ${ERRORED_STATE} it finds there for its own. Wait for it to end, or delete ${file} if no apply is running; nothing was applied`,
+    );
+  }
+}
+
+/** Whether a process with this id runs on this machine. */
+function running(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
   }
 }
 

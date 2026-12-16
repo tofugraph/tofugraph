@@ -81,9 +81,12 @@ Both run the same code, and a run is claimed by exactly one of them.
    ```
 
    Add steps that log in to your cloud before the step that runs the
-   runner. When an apply fails and the server takes no copy of the state
-   it wrote, the last step keeps an encrypted copy as the artifact
-   `tofugraph-recovery`; see [Transactions](transactions.md). The job downloads the runner from your server and runs it only
+   runner. When an apply fails or the job is cancelled and the server took
+   no copy of the state it wrote, the last step keeps an encrypted copy as
+   the artifact `tofugraph-recovery`; see [Transactions](transactions.md).
+   The runner step stops after 345 minutes so that the last step still
+   runs inside the job's 360-minute limit; your login steps count against
+   that limit too, so keep them short. The job downloads the runner from your server and runs it only
    if its SHA-256 matches the one in the file, which is the runner of the
    server version that printed it; it checks the file again right before
    running it.

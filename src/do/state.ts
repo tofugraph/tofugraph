@@ -99,6 +99,17 @@ interface TxRow {
   /** The number of the newest write whose state the transaction took, refused or kept; an older write is not taken. */
   state_ticket: number;
   /**
+   * The number of the newest state write that a caller who may apply began, recorded before its body is read. While
+   * it is above state_ticket, a write was cut off or failed in a way the server could not record, so the transaction
+   * may hold an older state than the apply made, and cannot be committed.
+   */
+  write_pending: number;
+  /**
+   * The SHA-256 of the plan file the intent was made from, when the planner sent it: the apply must name the same
+   * plan, so that a plan made in another transaction, for example of another state, is not applied in this one.
+   */
+  intent_plan: string | null;
+  /**
    * 1 for a transaction without state from before applies were marked: a run of the older server may be applying it
    * without having said so, so it is not ended before the tenant says whether one is.
    */
@@ -189,6 +200,8 @@ const ADDED_COLUMNS: [string, string, string][] = [
   ["transactions", "unsaved_sha256", "TEXT"],
   ["transactions", "writes", "INTEGER NOT NULL DEFAULT 0"],
   ["transactions", "state_ticket", "INTEGER NOT NULL DEFAULT 0"],
+  ["transactions", "write_pending", "INTEGER NOT NULL DEFAULT 0"],
+  ["transactions", "intent_plan", "TEXT"],
   ["transactions", "recovery_key", "BLOB"],
   ["transactions", "legacy_wait", "INTEGER"],
 ];
@@ -795,6 +808,8 @@ export class StateDO extends DurableObject<Env> {
       unsaved_sha256: null,
       writes: 0,
       state_ticket: 0,
+      write_pending: 0,
+      intent_plan: null,
       legacy_wait: null,
     };
   }
@@ -1017,8 +1032,11 @@ export class StateDO extends DurableObject<Env> {
     return new Map(rows.map((r) => [r.address, r.last_tx]));
   }
 
-  private setIntent(id: string, keys: string[], c: Caller): TxRow {
+  private setIntent(id: string, keys: string[], c: Caller, planSha: unknown = undefined): TxRow {
     if (!Array.isArray(keys) || keys.some((k) => typeof k !== "string")) throw new HttpError(400, "intent must be a list of instance addresses");
+    if (planSha !== undefined && planSha !== null && !(typeof planSha === "string" && /^[0-9a-f]{64}$/.test(planSha))) {
+      throw new HttpError(400, "plan_sha256 must be 64 lowercase hexadecimal digits");
+    }
     let t!: TxRow;
     this.ctx.storage.transactionSync(() => {
       t = this.openTx(id);
@@ -1045,8 +1063,10 @@ export class StateDO extends DurableObject<Env> {
       // What is left on these addresses belongs to transactions from before a delete.
       for (const a of addrs) this.sql.exec("INSERT INTO reservations (address, tx_id) VALUES (?, ?) ON CONFLICT (address) DO UPDATE SET tx_id = excluded.tx_id", a, id);
       t.intent = JSON.stringify(addrs);
-      this.log(t, "info", `plan will change ${addrs.length} instances`);
+      t.intent_plan = typeof planSha === "string" ? planSha : null;
+      this.log(t, "info", `plan will change ${addrs.length} instances${t.intent_plan ? ` (plan sha256 ${t.intent_plan})` : ""}`);
       this.putTx(t);
+      this.sql.exec("UPDATE transactions SET intent_plan = ? WHERE id = ?", t.intent_plan, id);
     });
     return t;
   }
@@ -1214,6 +1234,7 @@ export class StateDO extends DurableObject<Env> {
     if (first.apply_started_at === null) throw new HttpError(409, `transaction ${id} is not being applied; only an apply can keep a state it could not save`);
     this.startedByCaller(first, c, "keep its state");
     const ticket = this.ticket(id);
+    this.beginWrite(id, c, ticket);
     const up = await this.receive(req, MAX_UNSAVED_STATE_BYTES, "unsaved states");
     try {
       if (up.size === 0) throw new HttpError(400, "the state is empty");
@@ -1259,6 +1280,30 @@ export class StateDO extends DurableObject<Env> {
   private ticket(id: string): number {
     this.sql.exec("UPDATE transactions SET writes = writes + 1 WHERE id = ?", id);
     return this.sql.exec<{ n: number }>("SELECT writes AS n FROM transactions WHERE id = ?", id).one().n;
+  }
+
+  /**
+   * Records, before a write's body is read, that a caller who may apply began to write the transaction's state: should
+   * the write be cut off, or fail in a way nothing records, the transaction is not committed with the older state it
+   * holds (see TxRow.write_pending). Such a write starts the apply, as one the server takes or refuses does. A caller
+   * whose write would be refused whatever it sends, such as a run token of an apply someone else started, counts not.
+   */
+  private beginWrite(id: string, c: Caller, ticket: number): void {
+    if (!allows(c.role, "apply")) return;
+    this.ctx.storage.transactionSync(() => {
+      const t = this.sql.exec<TxRow>("SELECT * FROM transactions WHERE id = ?", id).toArray()[0];
+      if (!t || t.status !== "open") return;
+      if (c.boundTx !== null && t.apply_started_by && t.apply_started_by !== c.principal) return;
+      if (t.apply_started_at === null) {
+        if (c.boundTx !== null && (JSON.parse(t.fenced) as string[]).includes(c.principal)) return;
+        t.apply_started_at = Date.now();
+        t.apply_started_by = c.principal;
+        t.frozen = 1;
+        this.log(t, "info", `apply started by ${c.actor}, who wrote state to the transaction`);
+        this.putTx(t);
+      }
+      this.sql.exec("UPDATE transactions SET write_pending = MAX(write_pending, ?) WHERE id = ?", ticket, id);
+    });
   }
 
   /** Refuses a run token whose transaction's apply someone else started: it may not write or keep that apply's state. */
@@ -1310,6 +1355,13 @@ export class StateDO extends DurableObject<Env> {
       return new HttpError(
         409,
         `the server refused a state the apply of transaction ${id} wrote, at ${new Date(t.refused_at).toISOString()}, so the transaction holds an older state than the apply made; committing now would record it. Write the full state to the transaction first, or discard it with tofugraph tx abort ${id} --discard-state`,
+        { applied: "state" },
+      );
+    }
+    if ((t.write_pending ?? 0) > (t.state_ticket ?? 0)) {
+      return new HttpError(
+        409,
+        `a state the apply of transaction ${id} was writing did not reach the server whole, or the server failed while it read it, so the transaction may hold an older state than the apply made; committing now could record it. Write the full state to the transaction first, or discard it with tofugraph tx abort ${id} --discard-state`,
         { applied: "state" },
       );
     }
@@ -1672,7 +1724,7 @@ export class StateDO extends DurableObject<Env> {
    * the plan is frozen, the expiry moves out, and the transaction is no
    * longer aborted unless someone discards it.
    */
-  private startApply(id: string, c: Caller, recoveryKey: Uint8Array): TxRow {
+  private startApply(id: string, c: Caller, recoveryKey: Uint8Array, planSha: unknown = undefined): TxRow {
     let t!: TxRow;
     this.ctx.storage.transactionSync(() => {
       t = this.openTx(id);
@@ -1687,6 +1739,14 @@ export class StateDO extends DurableObject<Env> {
       this.sameGeneration(t, "nothing was applied");
       this.sameLineage(t);
       if (this.hasTxState(id)) throw new HttpError(409, `transaction ${id} holds state written before its apply; nothing was applied, plan again`);
+      // The plan applied must be the one the intent was made from: a plan of another transaction, for example of
+      // another state with a plan file that names no backend address, would be applied here otherwise.
+      if (t.intent_plan && planSha !== t.intent_plan) {
+        throw new HttpError(
+          409,
+          `the plan to apply (sha256 ${typeof planSha === "string" ? planSha : "not given"}) is not the plan transaction ${id} was planned with (sha256 ${t.intent_plan}); nothing was applied`,
+        );
+      }
       if (t.intent) {
         const committed = this.committedSince(t.base_revision);
         const conflicts: Conflict[] = (JSON.parse(t.intent) as string[])
@@ -1782,6 +1842,7 @@ export class StateDO extends DurableObject<Env> {
       case "put": {
         // Numbered as it arrives, before its body is read, so that a state sent earlier never replaces one sent later.
         const ticket = this.ticket(txId);
+        this.beginWrite(txId, c, ticket);
         // OpenTofu and Terraform keep a refused state in errored.tfstate; the transaction must not pass for holding it.
         // The refusal is recorded as soon as it is known, before the rest of the body is read and dropped.
         const text = await this.readBody(req, (why) => this.refusedWrite(txId, c, why, ticket));
@@ -1861,8 +1922,8 @@ export class StateDO extends DurableObject<Env> {
       case "tx.plan.put":
         return json(txView(await this.writeTxPlan(id, req, c)));
       case "tx.intent": {
-        const body = (await req.json()) as { addresses?: string[] };
-        return json(txView(await this.serialize(async () => this.setIntent(id, body.addresses ?? [], c))));
+        const body = (await req.json()) as { addresses?: string[]; plan_sha256?: unknown };
+        return json(txView(await this.serialize(async () => this.setIntent(id, body.addresses ?? [], c, body.plan_sha256))));
       }
       case "tx.commit":
         return json(txView(await this.serialize(() => this.commitTx(ref, id, c))));
@@ -1886,9 +1947,10 @@ export class StateDO extends DurableObject<Env> {
       case "tx.applying": {
         // A key for the copy of the state that a runner keeps encrypted when the server takes no copy of it; given only
         // to whoever starts the apply, and to those who may read the transaction's state.
+        const body = (await req.json().catch(() => ({}))) as { plan_sha256?: unknown } | null;
         const key = crypto.getRandomValues(new Uint8Array(32));
         const sealed = await this.sealer.seal(key);
-        const t = await this.serialize(async () => this.startApply(id, c, sealed));
+        const t = await this.serialize(async () => this.startApply(id, c, sealed, body?.plan_sha256));
         return json({ ...txView(t), recovery_key: base64(key) });
       }
       case "tx.recovery_key": {

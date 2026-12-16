@@ -59,7 +59,9 @@ jobs:
           curl -fsS --connect-timeout 20 --max-time 60 --retry 3 --retry-max-time 180 -o "$RUNNER_TEMP/tofugraph-runner.mjs" "${publicUrl}/api/v1/runner.js"
           ${check}
       # Add steps here that log in to your cloud, for example with OIDC.
+      # Ends before the job does, so that the step after it still has time to keep what the runner left.
       - name: Run the Tofugraph runner
+        timeout-minutes: 345
         shell: bash
         run: |
           ${check}
@@ -69,9 +71,9 @@ jobs:
           TOFUGRAPH_RUN: \${{ inputs.run }}
           TOFUGRAPH_RECOVERY_DIR: \${{ runner.temp }}/tofugraph-recovery
       # When the server took no copy of the state an apply wrote, the runner leaves one here, encrypted with a key
-      # that only the server holds; tofugraph tx recover decrypts it.
+      # that only the server holds, before it tries to send it; tofugraph tx recover decrypts it.
       - name: Keep the state the server did not take
-        if: failure()
+        if: failure() || cancelled()
         uses: ${UPLOAD_ARTIFACT}
         with:
           name: tofugraph-recovery

@@ -100,6 +100,9 @@ export function parseState(text: string): State {
     }
     if (!r.type || !r.name) throw new StateError(`resource ${i}: missing type or name`);
     if (!Array.isArray(r.instances)) r.instances = [];
+    r.instances.forEach((inst, j) => {
+      if (inst === null || typeof inst !== "object" || Array.isArray(inst)) throw new StateError(`resource ${resourceAddress(r)}: instance ${j} is not an object`);
+    });
     for (const inst of r.instances) {
       const k = instanceKey(r, inst);
       if (seen.has(k)) throw new StateError(`duplicate instance ${k}`);

@@ -46,7 +46,11 @@ cannot be committed until a state written after the refusal replaces it,
 even if the CLI is stopped before it can say so. The server numbers the
 state writes to a transaction as they arrive: a write that arrives after a
 later one was taken, kept or refused, such as a slow earlier write, is
-refused with 409 and changes nothing.
+refused with 409 and changes nothing. A write that the server began to read
+for someone who may apply, but that never arrived whole (the connection was
+lost) or failed in a way the server could not record, also keeps the
+transaction from being committed until a full state is written to it again,
+since the transaction may hold an older state than the apply made.
 The CLI does not commit. It sends the file to the server, trying again after
 lost connections and server errors for as long as it tries a commit, and the
 server keeps it with the transaction (up to 64 MiB) and marks the
@@ -59,8 +63,12 @@ limit was raised, or it is discarded with `tofugraph tx abort ID
 that the file is the only copy and exits with code 3. When
 `TOFUGRAPH_RECOVERY_DIR` is set, as the workflow sets it, the CLI also
 leaves a copy there encrypted with a key the server made for the
-transaction when its apply started, and the workflow keeps that directory
-as the artifact `tofugraph-recovery`. The server holds the key and gives it
+transaction when its apply started. It writes that copy before it first
+tries to send the state, so a job that is cancelled or runs out of time
+while the CLI retries still has it, and deletes it once the server keeps
+the state. The workflow keeps that directory as the artifact
+`tofugraph-recovery`, also when the job is cancelled; the runner step ends
+at 345 minutes so that this step still runs inside the job's 360. The server holds the key and gives it
 only to those who may read the transaction's state: download the artifact
 and run `tofugraph tx recover ID FILE`, which writes the state to
 `recovered.tfstate` (`--out` names another file; it never writes over
@@ -74,11 +82,20 @@ than the server takes; the transaction stays open with its state.
 
 `tofugraph apply` refuses to start when an `errored.tfstate` is already in
 the directory, since it may be the only copy of a state an earlier apply
-wrote: move it somewhere safe first. It applies a saved plan only at the
+wrote: move it somewhere safe first. It also holds the directory while it
+applies, in the file `.tofugraph-apply.lock`, and refuses to start while
+another apply holds it, since one apply would send the `errored.tfstate`
+of the other to its own transaction. A hold left by a process on the same
+machine that is no longer running is taken over; delete the file if no
+apply is running on another machine that shares the directory. It applies a saved plan only at the
 state the plan was made for: the backend addresses in the plan must be that
 state's (for the default workspace, either `/TENANT/STATE` or
 `/TENANT/STATE/default`), and the apply is pointed at them whatever
-`TF_HTTP_ADDRESS` and the other backend variables say.
+`TF_HTTP_ADDRESS` and the other backend variables say. It also applies a
+plan only in the transaction it was planned in: `tofugraph plan` records
+the plan file's SHA-256 with the intent, and the server refuses to start an
+apply of another file, for example one whose plan names no backend address
+because the addresses came from the environment.
 
 A runner that applied and committed but could not report the result to the
 server exits with code 4. The agent then reports nothing either, since a
