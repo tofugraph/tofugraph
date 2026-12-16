@@ -817,7 +817,8 @@ describe("what a command and a claim go by", () => {
     // The projects recorded are the earlier head's: a plan reads this head's settings, and plans what it changes.
     await say(n, "tofugraph plan");
     await until("a plan of db at p43b", async () => (await h.runsOf(n)).some((r) => r.sha === "p43b" && r.project === "db"));
-    expect((await h.runsOf(n)).filter((r) => r.sha === "p43b").map((r) => r.project)).toEqual(["db"]);
+    // The push's autoplan of db is started first, as its event would start it; the comment's plan replaces it.
+    expect((await h.runsOf(n)).filter((r) => r.sha === "p43b" && r.status !== "cancelled").map((r) => r.project)).toEqual(["db"]);
     gh.pulls.get(n)!.state = "closed";
     await gh.webhook(h.url, "pull_request", gh.pullEvent("closed", n));
     await until("#43 closed", async () => (await h.runsOf(n)).every((r) => !["waiting", "dispatched", "running"].includes(r.status)));

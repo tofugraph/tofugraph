@@ -198,7 +198,7 @@ describe("a merge tried again", () => {
     t.db.prepare("UPDATE runs SET plan_sha256 = 'f00d', policy = ? WHERE command = 'plan'").run(await t.o.policyDigest(two));
     // An earlier attempt, of a server that started a merge's applies one by one, started app's and stopped.
     addRun(t, { id: "a-app", number: 13, project: "app", command: "apply", status: "dispatched", tx: "TA" });
-    t.db.prepare("UPDATE runs SET started_at = NULL, finished_at = NULL WHERE id = 'a-app'").run();
+    t.db.prepare("UPDATE runs SET started_at = NULL, finished_at = NULL, policy = ? WHERE id = 'a-app'").run(await t.o.policyDigest(two));
     const merged = { ...closeEvent(13, "s1", true), merged_by: { login: "dave" }, merge_commit_sha: "m13" };
     t.o.gh = async () => github(merged);
     t.o.mergedPolicy = async () => ({ require: [], live: { runner: "actions", apply: "on_merge", require: [] } });
@@ -211,6 +211,34 @@ describe("a merge tried again", () => {
     expect(started).toEqual(["db"]);
     expect(t.o.getRun("a-app")).toMatchObject({ status: "dispatched" });
     expect(aborted).toEqual([]);
+  });
+
+  it("cancels an apply handed over without the settings it was approved under, which cannot be claimed, and ends its plan", async () => {
+    const { t, aborted } = withAborts();
+    addPull(t, 14, "s1");
+    const app = { name: "app", dir: "infra/app", state: "app", workspace: "default" };
+    const db = { name: "db", dir: "infra/db", state: "db", workspace: "default" };
+    const two = { apply: "on_merge", runner: "actions", require: [], base_require: [], policy: 1, projects: [app, db] };
+    t.db.prepare(`UPDATE pulls SET projects = '["app","db"]' WHERE number = 14`).run();
+    addRun(t, { id: "p-app", number: 14, project: "app", command: "plan", status: "succeeded", tx: "TA", changes: 1 });
+    addRun(t, { id: "p-db", number: 14, project: "db", command: "plan", status: "succeeded", tx: "TB", changes: 1 });
+    t.o.config = () => two;
+    t.db.prepare("UPDATE runs SET plan_sha256 = 'f00d', policy = ? WHERE command = 'plan'").run(await t.o.policyDigest(two));
+    // A server before the one that recorded how an apply was approved handed app's apply over, and was replaced.
+    addRun(t, { id: "a-app", number: 14, project: "app", command: "apply", status: "dispatched", tx: "TA" });
+    t.db.prepare("UPDATE runs SET started_at = NULL, finished_at = NULL WHERE id = 'a-app'").run();
+    const merged = { ...closeEvent(14, "s1", true), merged_by: { login: "dave" }, merge_commit_sha: "m14" };
+    t.o.gh = async () => github(merged);
+    t.o.mergedPolicy = async () => ({ require: [], live: { runner: "actions", apply: "on_merge", require: [] } });
+    t.o.requirements = async () => [];
+    t.o.applyRefusal = () => null;
+    t.o.publish = async () => undefined;
+    const started: string[] = [];
+    t.o.startApplies = async (_: unknown, names: string[]) => void started.push(...names);
+    await t.o.closed(1, REPO, merged, true, false);
+    expect(started).toEqual(["db"]);
+    expect(t.o.getRun("a-app")).toMatchObject({ status: "cancelled" });
+    expect(aborted).toEqual(["TA"]);
   });
 });
 

@@ -1311,12 +1311,16 @@ export class Orchestrator {
     // Open now, but recorded as closed: it was reopened and the reopen was not handled yet. It is handled here,
     // so that the late reopen event does not discard what this comment starts.
     const reopened = !!known && known.state !== "open";
+    // Settings not read at the head, as when handling its push stopped before its plans were started, leave the
+    // head's discards, projects and autoplan to do: they are done here first, as the push's event would, since
+    // this command may read the settings at the head and that event would then find the head handled.
+    const unread = !!known && this.config(known)?.sha !== pr.head.sha;
     // The head can move, and the pull request close, while its settings are read: the command is not run then. An
     // earlier attempt that moved the pull request and was cut short before it planned it has it planned afresh. The
     // plans the head gets are not the command's: they are not recorded as the delivery's, so that an attempt after
     // one that failed later still runs the command.
     const afresh = reopened || this.deliveryMoved();
-    if (fresh || afresh) {
+    if (fresh || afresh || unread) {
       this.commentRefresh = true;
       let refreshed: boolean;
       try {
@@ -1907,21 +1911,23 @@ export class Orchestrator {
    * their plans, and the transactions in keep are left alone.
    */
   private async discardPlans(pull: PullRow, names: Set<string> | null, why: string, keepApplies = false, keep: Set<string> | null = null): Promise<void> {
-    if (!keepApplies) {
-      // Applies that have not been claimed yet go first, so that the plans they would apply are aborted with them:
-      // those that wait to be dispatched, and those whose workflow or agent has not claimed them yet. An apply of a
-      // kept plan is not.
-      for (const r of this.runs(pull)) {
-        if (r.command === "apply" && (r.status === "waiting" || r.status === "dispatched") && (!names || names.has(r.project)) && !(r.tx_id && keep?.has(r.tx_id))) {
-          r.status = "cancelled";
-          r.error = why;
-          r.finished_at = Date.now();
-          r.deadline = null;
-          this.putRun(r);
-        }
+    // Applies that have not been claimed yet go first, so that the plans they would apply are aborted with them:
+    // those that wait to be dispatched, and those whose workflow or agent has not claimed them yet. An apply of a
+    // kept plan is not. With keepApplies they are kept, except one handed over by a server before this one without
+    // the settings it was approved under: its claim is refused, so it would only keep its plan's reservations
+    // unseen until it fails.
+    for (const r of this.runs(pull)) {
+      const unclaimed = r.status === "waiting" || r.status === "dispatched";
+      const unclaimable = r.status === "dispatched" && !r.policy;
+      if (r.command === "apply" && (keepApplies ? unclaimable : unclaimed) && (!names || names.has(r.project)) && !(r.tx_id && keep?.has(r.tx_id))) {
+        r.status = "cancelled";
+        r.error = why;
+        r.finished_at = Date.now();
+        r.deadline = null;
+        this.putRun(r);
       }
-      this.armAlarm();
     }
+    this.armAlarm();
     // Holds that are settled by now are dropped first, so their plans are discarded below.
     await this.refreshHeld(pull);
     const runs = this.runs(pull);
