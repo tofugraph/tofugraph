@@ -6,6 +6,15 @@ Responses are JSON. Errors look like `{"error": "..."}`, and conflicts add a
 `conflicts` list of `{address, tx_id, reason, label}`, where `label` is the
 other transaction's label when it has one.
 
+Path segments are names and ids of letters, digits, `.`, `-` and `_`. The
+path is checked as the URL parser leaves it, after it has resolved `.` and
+`..` segments: a path with any other segment, including an encoded `/`,
+`\`, `?` or `#`, or with malformed percent-encoding, gets 400. A path must
+match an endpoint below exactly; a longer or shorter one gets 404. One
+trailing slash is allowed, except on the run claim and the agent
+endpoints. `GET /states/{t}/{s}/{w}/meta` is the same as
+`GET /states/{t}/{s}/{w}`.
+
 ## Keys and roles
 
 There are these kinds of key:
@@ -47,7 +56,7 @@ a minute, because lookups are cached.
 | `GET /states/{t}/{s}/{w}` | viewer | metadata of one state |
 | `GET /states/{t}/{s}/{w}/revisions[?limit=&before=]` | viewer | revisions, newest first |
 | `GET /states/{t}/{s}/{w}/revisions/{n}` | viewer | the state file of revision n |
-| `GET /states/{t}/{s}/{w}/outputs[?show_sensitive=true]` | viewer | root outputs |
+| `GET /states/{t}/{s}/{w}/outputs[?show_sensitive=true]` | viewer; applier with `show_sensitive=true` | root outputs, sensitive values masked unless `show_sensitive=true` |
 | `GET /states/{t}/{s}/{w}/resources` | viewer | search one state |
 | `GET /states/{t}/{s}/{w}/summary` | viewer | instance counts |
 | `GET /states/{t}/{s}/{w}/diff?from=&to=` | viewer | instances that changed between two revisions |

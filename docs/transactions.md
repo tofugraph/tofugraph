@@ -14,7 +14,8 @@ running the unmodified `tofu` or `terraform` binary.
 2. **Plan.** The CLI runs `tofu plan -out=FILE` with the API key sent as
    `KEY#TXID`. The server routes this run's backend requests to the
    transaction: reads return the base state, locking always succeeds, and
-   writes are kept in the transaction instead of the state.
+   writes are kept in the transaction instead of the state. A password
+   with a `#` that is not followed by a transaction id gets 400.
 3. **Reserve.** The CLI reads the plan with `tofu show -json` and sends the
    addresses of the instances it creates, updates, deletes, replaces or moves
    (its *intent*). Data source reads are left out. The server refuses the

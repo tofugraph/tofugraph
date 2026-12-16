@@ -5,6 +5,7 @@ import { sha256Hex, timingSafeEqual } from "./lib/crypto";
 import { error, HttpError, intParam, json } from "./lib/http";
 import { DEFAULT_WORKSPACE, globMatch, validRef, validTenant, type StateRef } from "./lib/names";
 import { allows, type Permission, type Principal } from "./lib/roles";
+import { backendPermission, pathSegment, pathSegments, stateRoute, validTxId, type BackendOp } from "./lib/access";
 import type { SearchItem } from "./lib/search";
 import { handleGitHub } from "./github";
 import { githubUrls, TokenError, verifyActionsToken } from "./lib/github";
@@ -29,7 +30,8 @@ interface Credentials {
  * Reads the API key from the basic-auth password (what the HTTP backend
  * sends) or an "Authorization: Bearer" header. A secret of the form
  * KEY#TXID also names a transaction: reads and writes then go to that
- * transaction instead of the live state.
+ * transaction instead of the live state. A '#' followed by anything but a
+ * transaction id, an empty one included, is refused rather than ignored.
  */
 function credentials(req: Request): Credentials | null {
   const h = req.headers.get("authorization") ?? "";
@@ -46,7 +48,10 @@ function credentials(req: Request): Credentials | null {
   }
   if (!secret) return null;
   const i = secret.indexOf("#");
-  return i >= 0 ? { secret: secret.slice(0, i), txId: secret.slice(i + 1) || null } : { secret, txId: null };
+  if (i < 0) return { secret, txId: null };
+  const txId = secret.slice(i + 1);
+  if (!validTxId(txId)) throw new HttpError(400, "the transaction id after '#' in the password must be 1 to 64 letters, digits, '-' and '_'");
+  return { secret: secret.slice(0, i), txId };
 }
 
 /** The tenant named in a tgk_ or tgr_ secret, which is <prefix>_<tenant>_<43 characters>. */
@@ -128,7 +133,7 @@ export default {
       if (url.pathname === "/healthz") return json({ status: "ok", version: VERSION });
       if (url.pathname.startsWith("/github/")) return await handleGitHub(req, url, env);
       const claim = /^\/api\/v1\/tenants\/([^/]+)\/runs\/([^/]+)\/claim$/.exec(url.pathname);
-      if (claim && req.method === "POST") return await claimRun(req, env, url, decodeURIComponent(claim[1]!), decodeURIComponent(claim[2]!));
+      if (claim && req.method === "POST") return await claimRun(req, env, url, pathSegment(claim[1]!), pathSegment(claim[2]!));
       if (url.pathname.startsWith("/api/v1/agent/")) return await agentApi(req, env, url);
       const creds = credentials(req);
       if (!creds) return unauthorized("an API key is required");
@@ -168,45 +173,61 @@ async function backend(req: Request, url: URL, env: Env, p: Principal, txId: str
   if (!parsed) return error(404, "expected /{tenant}/{state}[/{workspace}][/lock] with names of letters, digits, '.', '-' and '_'");
   const { ref, lock } = parsed;
   const m = req.method;
-  let op: string;
-  let perm: Permission;
+  let op: BackendOp;
   if (lock) {
-    if (m === "LOCK" || m === "POST" || m === "PUT") [op, perm] = ["lock", "plan"];
-    else if (m === "UNLOCK" || m === "DELETE") [op, perm] = ["unlock", "plan"];
-    else if (m === "GET") [op, perm] = ["getlock", "read"];
+    if (m === "LOCK" || m === "POST" || m === "PUT") op = "lock";
+    else if (m === "UNLOCK" || m === "DELETE") op = "unlock";
+    else if (m === "GET") op = "getlock";
     else return error(405, "method not allowed", {});
   } else {
-    if (m === "GET" || m === "HEAD") [op, perm] = ["get", "read"];
-    else if (m === "POST" || m === "PUT") [op, perm] = ["put", txId ? "plan" : "apply"];
-    else if (m === "DELETE" && !txId) [op, perm] = ["delete", "admin"];
+    if (m === "GET" || m === "HEAD") op = "get";
+    else if (m === "POST" || m === "PUT") op = "put";
+    else if (m === "DELETE") op = "delete";
     else return error(405, "method not allowed", {});
   }
+  const perm = backendPermission(op, !!txId);
+  if (!perm) return error(405, "method not allowed", {});
   need(p, perm, ref.tenant, ref.state);
   if (perm !== "read") await tenantExists(env, p, ref.tenant);
   const target = new URL(`https://state/backend/${op}`);
-  for (const [k, v] of url.searchParams) target.searchParams.set(k, v);
-  const headers = new Headers(req.headers);
-  headers.delete("authorization");
-  headers.set("x-tg-ref", JSON.stringify(ref));
-  headers.set("x-tg-actor", actorOf(p));
+  target.search = url.search;
+  // Only the headers the state object reads are passed on, so a client cannot set the internal x-tg-* headers.
+  const headers = internalHeaders(ref, p);
+  for (const h of ["content-length", "content-md5", "content-type"]) {
+    const v = req.headers.get(h);
+    if (v !== null) headers.set(h, v);
+  }
   if (txId) headers.set("x-tg-tx", txId);
-  return stateStub(env, ref).fetch(new Request(target, { method: m === "HEAD" ? "HEAD" : m === "GET" ? "GET" : "POST", headers, body: m === "GET" || m === "HEAD" ? null : req.body }));
+  const read = op === "get" || op === "getlock";
+  return stateStub(env, ref).fetch(new Request(target, { method: m === "HEAD" ? "HEAD" : read ? "GET" : "POST", headers, body: read ? null : req.body }));
 }
 
 function stateStub(env: Env, ref: StateRef) {
   return env.STATE.getByName(`${ref.tenant}/${ref.state}/${ref.workspace}`);
 }
 
-async function stateApi(env: Env, ref: StateRef, p: Principal, method: string, path: string, query: URLSearchParams, body?: unknown): Promise<Response> {
-  const target = new URL(`https://state/api/${path}`);
-  for (const [k, v] of query) target.searchParams.set(k, v);
-  return stateStub(env, ref).fetch(
-    new Request(target, {
-      method,
-      headers: { "x-tg-ref": JSON.stringify(ref), "x-tg-actor": actorOf(p), "content-type": "application/json" },
-      body: body === undefined ? null : JSON.stringify(body),
-    }),
-  );
+/** Headers that tell a state object which state it is and who is calling with which role. */
+function internalHeaders(ref: StateRef, p: Principal): Headers {
+  return new Headers({ "x-tg-ref": JSON.stringify(ref), "x-tg-actor": actorOf(p), "x-tg-role": p.role });
+}
+
+/**
+ * Calls a state object's REST API. Each path segment is encoded on its own
+ * and the query is passed on unchanged, so the state object sees the same
+ * route and parameters the Worker checked.
+ */
+async function stateApi(env: Env, ref: StateRef, p: Principal, method: string, path: readonly string[], query: URLSearchParams, body?: { json: unknown } | { raw: ReadableStream | null }): Promise<Response> {
+  const target = new URL(`https://state/api/${path.map(encodeURIComponent).join("/")}`);
+  target.search = query.toString();
+  const headers = internalHeaders(ref, p);
+  let b: BodyInit | null = null;
+  if (body && "json" in body) {
+    headers.set("content-type", "application/json");
+    b = JSON.stringify(body.json);
+  } else if (body) {
+    b = body.raw;
+  }
+  return stateStub(env, ref).fetch(new Request(target, { method, headers, body: b }));
 }
 
 // ---- REST API ---------------------------------------------------------------
@@ -220,13 +241,13 @@ async function readJson<T>(req: Request): Promise<T> {
 }
 
 async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Response> {
-  const parts = url.pathname.slice("/api/v1/".length).split("/").filter(Boolean).map(decodeURIComponent);
+  const parts = pathSegments(url.pathname.slice("/api/v1/".length));
   const m = req.method;
   const q = url.searchParams;
   const root = env.ROOT.getByName("root");
   const actor = actorOf(p);
 
-  if (parts[0] === "whoami" && m === "GET") return json({ id: p.id, name: p.name, tenant: p.tenant, role: p.role, states: p.states ?? null });
+  if (parts[0] === "whoami" && parts.length === 1 && m === "GET") return json({ id: p.id, name: p.name, tenant: p.tenant, role: p.role, states: p.states ?? null });
 
   // Tenants and admin keys.
   if (parts[0] === "tenants" && parts.length === 1) {
@@ -343,7 +364,7 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
         return "error" in r ? error(r.status as number, r.error) : json(r);
       }
     }
-    if (what === "retention") {
+    if (what === "retention" && parts.length === 3) {
       if (m === "GET") {
         need(p, "read", tenant);
         return json({ policy: await t.retention() });
@@ -360,7 +381,7 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
       const states = (await t.listStates(q.get("deleted") === "true")).filter((s) => canReach(p, tenant, s.state));
       return json({ states });
     }
-    if (what === "audit" && m === "GET") {
+    if (what === "audit" && parts.length === 3 && m === "GET") {
       need(p, "admin", tenant);
       return json(await t.listAudit(Math.min(intParam(q.get("limit"), "limit", 100)!, 1000), intParam(q.get("before"), "before")));
     }
@@ -369,7 +390,7 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
       if (q.get("show_sensitive") === "true") need(p, "apply", tenant);
       return json(await tenantSearch(env, p, tenant, q));
     }
-    if (what === "resources" && parts[3] === "summary" && m === "GET") {
+    if (what === "resources" && parts[3] === "summary" && parts.length === 4 && m === "GET") {
       need(p, "read", tenant);
       return json(await tenantSummary(env, p, tenant, q));
     }
@@ -379,28 +400,15 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
   if (parts[0] === "states" && parts.length >= 4) {
     const ref = { tenant: parts[1]!, state: parts[2]!, workspace: parts[3]! };
     if (!validRef(ref)) return error(404, "no such state");
-    const rest = parts.slice(4);
-    if (rest[0] === "transactions" && rest[1] && rest[2] === "plan" && rest.length === 3 && (m === "GET" || m === "PUT")) {
-      // Saved plan files hold secrets, so reading one needs the plan permission too.
-      need(p, "plan", ref.tenant, ref.state);
-      await tenantExists(env, p, ref.tenant);
-      const target = new URL(`https://state/api/${rest.map(encodeURIComponent).join("/")}`);
-      return stateStub(env, ref).fetch(
-        new Request(target, { method: m, headers: { "x-tg-ref": JSON.stringify(ref), "x-tg-actor": actorOf(p) }, body: m === "PUT" ? req.body : null }),
-      );
-    }
-    let perm: Permission = "read";
-    if (m !== "GET") {
-      const [a, , c] = rest;
-      if (a === "transactions" && c === "commit") perm = "apply";
-      else if (a === "transactions") perm = "plan";
-      else perm = "admin"; // retention, prune
-    }
-    if (q.get("show_sensitive") === "true") perm = perm === "admin" ? "admin" : "apply";
-    need(p, perm, ref.tenant, ref.state);
-    if (perm !== "read") await tenantExists(env, p, ref.tenant);
-    const body = m === "GET" ? undefined : await req.json().catch(() => ({}));
-    return stateApi(env, ref, p, m, (rest.length ? rest : ["meta"]).join("/"), q, body);
+    const rest = parts.length > 4 ? parts.slice(4) : ["meta"];
+    const route = stateRoute(m, rest, q);
+    if (!route) return error(404, "not found");
+    need(p, route.perm, ref.tenant, ref.state);
+    if (route.perm !== "read") await tenantExists(env, p, ref.tenant);
+    if (m === "GET") return stateApi(env, ref, p, m, rest, q);
+    // Plan files are raw bytes; every other body is JSON.
+    if (route.op === "tx.plan.put") return stateApi(env, ref, p, m, rest, q, { raw: req.body });
+    return stateApi(env, ref, p, m, rest, q, { json: await req.json().catch(() => ({})) });
   }
 
   return error(404, "not found");
@@ -446,7 +454,7 @@ async function tenantSearch(env: Env, p: Principal, tenant: string, q: URLSearch
         sq.delete("workspace");
         sq.set("limit", String(limit));
         if (i + j === 0 && resumeKey) sq.set("after", resumeKey);
-        const r = await stateApi(env, { tenant, state: s.state, workspace: s.workspace }, p, "GET", "resources", sq);
+        const r = await stateApi(env, { tenant, state: s.state, workspace: s.workspace }, p, "GET", ["resources"], sq);
         if (!r.ok) throw new HttpError(r.status, ((await r.json()) as { error: string }).error);
         return (await r.json()) as { resources: SearchItem[]; next?: string };
       }),
@@ -488,7 +496,7 @@ async function tenantSummary(env: Env, p: Principal, tenant: string, q: URLSearc
     const batch = states.slice(i, i + FANOUT);
     const rs = await Promise.all(
       batch.map(async (s) => {
-        const r = await stateApi(env, { tenant, state: s.state, workspace: s.workspace }, p, "GET", "summary", new URLSearchParams());
+        const r = await stateApi(env, { tenant, state: s.state, workspace: s.workspace }, p, "GET", ["summary"], new URLSearchParams());
         return { s, sum: (await r.json()) as { instances: number; by_type: Record<string, number>; by_module: Record<string, number>; by_provider: Record<string, number> } };
       }),
     );
@@ -541,6 +549,8 @@ const MAX_AGENT_CONCURRENCY = 256;
 
 /** GET /api/v1/agent/connect opens the agent's WebSocket; GET /api/v1/agent/runs lists the runs waiting for it. */
 async function agentApi(req: Request, env: Env, url: URL): Promise<Response> {
+  // The same path rule as every other API path, before the key is looked at.
+  pathSegments(url.pathname.slice("/api/v1/".length));
   const a = await authenticateAgent(env, req);
   if (!a) return unauthorized("an agent key is required");
   const t = env.TENANT.getByName(a.tenant);
@@ -550,6 +560,7 @@ async function agentApi(req: Request, env: Env, url: URL): Promise<Response> {
   if (url.pathname === "/api/v1/agent/connect" && req.method === "GET") {
     if (req.headers.get("upgrade")?.toLowerCase() !== "websocket") return error(426, "this endpoint takes a WebSocket");
     const headers = new Headers(req.headers);
+    for (const k of [...headers.keys()]) if (k.startsWith("x-tg-")) headers.delete(k);
     headers.set("x-tg-agent", JSON.stringify(a.agent));
     return t.fetch(new Request(req.url, { headers }));
   }
