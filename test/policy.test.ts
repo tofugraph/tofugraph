@@ -791,6 +791,38 @@ describe("what a command and a claim go by", () => {
     await close(34);
   });
 
+  it("plans what a push changed when the push could not be handled after it discarded the plans", async () => {
+    const n = 43;
+    const two = TOFUGRAPH_YML + "  - name: db\n    dir: infra/db\n    state: db\n";
+    h.commit("p43", "a2", "b1", two);
+    gh.pulls.set(n, { number: n, sha: "p43", ref: `pr${n}`, files: ["infra/app/main.tf"], mergeable: true, reviews: [] });
+    const first = gh.dispatches.length;
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("opened", n));
+    await planJob(first);
+    // A push changes only the other project. Its plans are discarded, and GitHub fails while its settings are read.
+    h.commit("p43b", "a2", "b1", two);
+    Object.assign(gh.pulls.get(n)!, { sha: "p43b", files: ["infra/db/main.tf"] });
+    let failed = 0;
+    gh.onRequest = (m, path) => {
+      if (m === "GET" && path === "/repos/acme/infra/contents/.tofugraph.yml") {
+        failed++;
+        throw new Error("GitHub is unavailable");
+      }
+    };
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("synchronize", n));
+    await until("the settings read to fail", async () => failed > 0);
+    await until("the plan of p43 to be discarded", async () => (await h.api<{ transactions: unknown[] }>("GET", "/api/v1/states/acme/app/default/transactions?status=open", h.adminKey)).body.transactions.length === 0);
+    await new Promise((r) => setTimeout(r, 300));
+    gh.onRequest = () => undefined;
+    // The projects recorded are the earlier head's: a plan reads this head's settings, and plans what it changes.
+    await say(n, "tofugraph plan");
+    await until("a plan of db at p43b", async () => (await h.runsOf(n)).some((r) => r.sha === "p43b" && r.project === "db"));
+    expect((await h.runsOf(n)).filter((r) => r.sha === "p43b").map((r) => r.project)).toEqual(["db"]);
+    gh.pulls.get(n)!.state = "closed";
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("closed", n));
+    await until("#43 closed", async () => (await h.runsOf(n)).every((r) => !["waiting", "dispatched", "running"].includes(r.status)));
+  });
+
   it("keeps a pull request's settings at the same head while they cannot be read", async () => {
     gh.configs.set("main", ON_MERGE);
     await opened(33, "p33");

@@ -77,6 +77,11 @@ export interface CommentInput {
   projects: ProjectView[];
   note: string | null;
   configError: string | null;
+  /**
+   * The settings recorded were read at an earlier commit and not yet at this one, as when handling the push was cut
+   * short: the projects this commit changes are not known.
+   */
+  unread?: boolean;
   held?: HeldTx[];
   /**
    * Projects with changes whose plan a merge would not apply, because how the pull request applies changed since
@@ -227,6 +232,10 @@ export function renderComment(c: CommentInput): string {
     lines.push(`The configuration could not be read: ${inlineCode(c.configError, 2_000)}`, "");
     return fit(lines);
   }
+  if (c.unread) {
+    lines.push(`The configuration was not read at ${c.sha.slice(0, 7)} yet, so the projects it changes are not known. Comment \`tofugraph plan\` to read it and plan them.`);
+    return fit(lines);
+  }
   if (!c.projects.length) {
     lines.push(`No project changed at ${c.sha.slice(0, 7)}. Comment \`tofugraph plan -p NAME\` to plan one anyway.`);
     return fit(lines);
@@ -282,6 +291,7 @@ export function statuses(c: CommentInput): Record<"tofugraph/plan" | "tofugraph/
   const plans = c.projects.map((p) => p.plan);
   let plan: CommitStatus;
   if (c.configError) plan = { state: "error", description: "invalid configuration" };
+  else if (c.unread) plan = { state: "pending", description: "configuration not read at this commit yet" };
   else if (!c.projects.length) plan = { state: "success", description: "no project changed" };
   else if (plans.some((r) => !r || r.status === "failed" || r.status === "cancelled")) {
     const n = plans.filter((r) => r?.status === "failed").length;

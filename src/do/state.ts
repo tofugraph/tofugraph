@@ -1085,6 +1085,10 @@ export class StateDO extends DurableObject<Env> {
     if (first.status === "committed") return first;
     const t = this.openTx(id);
     this.sameGeneration(t, "nothing was committed");
+    // A run token commits only the apply it started: the state someone else's apply wrote is theirs to commit.
+    if (c.boundTx !== null && t.apply_started_by && t.apply_started_by !== c.principal) {
+      throw new HttpError(409, `the apply of transaction ${id} was started by someone else; this run may not commit it`);
+    }
     const pendingRaw = await this.readPendingTxState(id);
     // Without state, nothing is written to the state, so a lock does not matter; with state, it is checked first.
     if (pendingRaw && this.currentLock()) throw new LockedError(this.currentLock()!.info);
@@ -1460,6 +1464,9 @@ export class StateDO extends DurableObject<Env> {
       }
       case "put": {
         const text = await this.readBody(req);
+        // Writing state starts the apply for an applier: a run from before the upgrade that may be applying it is asked
+        // about first, so that the write does not take that run's apply.
+        await this.settleLegacy(txId, c);
         await this.serialize(() => this.writeTxState(txId, text, c));
         return new Response(null, { status: 200 });
       }

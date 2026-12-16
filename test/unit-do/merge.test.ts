@@ -148,6 +148,12 @@ describe("the apply status of a pull request that applies on merge", () => {
     refusal = "project app: state app is not allowed.";
     expect((await apply()).status).toBe("pending: 1 must be planned again before merging");
     refusal = null;
+    // The settings recorded with the pull request changed after the plan, as an apply comment reads them, and the
+    // default branch changed back since: a merge checks the plan against both, and would not apply it.
+    t.o.config = () => ({ ...stored, runner: "agent" });
+    expect((await apply()).status).toBe("pending: 1 must be planned again before merging");
+    t.o.config = () => stored;
+    expect((await apply()).status).not.toMatch(/^pending/);
     // What cannot be read waits, and is read again later.
     live = new Error("GitHub is unavailable");
     expect(await apply()).toEqual({ unknown: true, status: "pending: 1 must be planned again before merging" });
