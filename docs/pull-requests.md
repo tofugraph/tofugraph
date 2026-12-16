@@ -230,9 +230,9 @@ Comments on pull requests from forks are ignored.
 - **Merged:** with `apply: on_merge`, the plans made at the merged commit
   are applied, if the person who merged it is a member of one of the
   tenant's `apply_teams` (when it has any) and the apply requirements are
-  met, `mergeable` aside. Otherwise the comment says why nothing was
-  applied, and the plans are discarded, as they are when a pull request is
-  closed.
+  met, `mergeable` aside, and the pull request's other plans are discarded.
+  Otherwise the comment says why nothing was applied, and the plans are
+  discarded, as they are when a pull request is closed.
 
 The pull request has one comment that Tofugraph keeps editing, with a row
 per project and each plan's output, and two commit statuses:
