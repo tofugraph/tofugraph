@@ -348,6 +348,13 @@ export class Orchestrator {
     const installation = (p.installation as { id?: number } | undefined)?.id;
     const repo = p.repository as Repo | undefined;
     if (!installation || !repo) return;
+    // A job that ended cannot report any more, whatever the settings now say about its repository or workflow file:
+    // its runs, which were started while the repository was allowed, end with it.
+    if (e.name === "workflow_run" && p.action === "completed") {
+      this.jobEnded(repo, (p.workflow_run as WorkflowRun).id);
+      await this.workflowRunCompleted(repo, p.workflow_run as WorkflowRun);
+      return;
+    }
     if (!repoAllowed(this.central(), repo.full_name)) return;
     if (e.name === "pull_request") {
       const pr = p.pull_request as PullPayload;
@@ -361,8 +368,6 @@ export class Orchestrator {
       const parsed = parseCommand(comment.body);
       if (!parsed) return;
       await this.comment(installation, repo, issue.number, comment.user.login, parsed);
-    } else if (e.name === "workflow_run" && p.action === "completed") {
-      await this.workflowRunCompleted(repo, p.workflow_run as WorkflowRun);
     }
   }
 
@@ -858,9 +863,12 @@ export class Orchestrator {
     const runs = this.runs(pull);
     const applying = new Set(runs.filter((r) => r.command === "apply" && ACTIVE.includes(r.status)).map((r) => r.tx_id));
     const applied = new Set(runs.filter((r) => r.command === "apply" && r.status === "succeeded").map((r) => r.tx_id));
+    // A held transaction may hold changed resources, for example of an apply from before the server was upgraded,
+    // which the state object may not know was applied: it is never aborted here.
+    const held = new Set(this.heldOf(pull).map((h) => h.tx_id));
     for (const r of runs) {
       if (r.command !== "plan" || (names && !names.has(r.project))) continue;
-      if (r.tx_id && (applying.has(r.tx_id) || applied.has(r.tx_id))) continue;
+      if (r.tx_id && (applying.has(r.tx_id) || applied.has(r.tx_id) || held.has(r.tx_id))) continue;
       // Only unfinished plans and plans with changes can hold an open transaction.
       const holds = ACTIVE.includes(r.status) || (r.status === "succeeded" && !!r.summary && (JSON.parse(r.summary) as PlanSummary).instances > 0);
       if (!holds) continue;
@@ -1005,19 +1013,24 @@ export class Orchestrator {
   /**
    * Settles whether apply run r, which no longer reports, started its
    * apply. If it did not, the state object no longer lets it start one,
-   * and its token is revoked. Returns "started" when the run started the
-   * apply, or ran before runners asked first, so its token keeps working
-   * for a while; "fenced" when it did not; null when the state object
-   * cannot say.
+   * and its token is revoked. A run from before runners asked first is
+   * recorded as having started, since it may be applying. Returns
+   * "started" when the run started the apply, so its token keeps working
+   * for a while; "fenced" when no apply started; "other" when someone else
+   * started one, so the transaction may still hold changed resources;
+   * null when the state object cannot say.
    */
-  private async fenceRun(r: RunRow): Promise<"started" | "fenced" | null> {
-    if (r.protocol === null || !r.tx_id) return "started";
+  private async fenceRun(r: RunRow): Promise<"started" | "fenced" | "other" | null> {
+    if (!r.tx_id) return "started";
     const p = JSON.parse(r.project_json) as Project;
+    let other = false;
     try {
-      const res = await this.stateCall(this.stateRef(p), "POST", `transactions/${encodeURIComponent(r.tx_id)}/fence`, { principal: `run:${r.id}` });
+      const res = await this.stateCall(this.stateRef(p), "POST", `transactions/${encodeURIComponent(r.tx_id)}/fence`, { principal: `run:${r.id}`, legacy: r.protocol === null });
       if (res.status !== 404) {
         if (!res.ok) return null;
-        if (((await res.json()) as { started_by_run: boolean }).started_by_run) return "started";
+        const f = (await res.json()) as { started_by_run: boolean; applied: "state" | "apply" | null };
+        if (f.started_by_run) return "started";
+        other = f.applied !== null;
       }
     } catch (e) {
       console.error("fencing run", r.id, e);
@@ -1025,7 +1038,7 @@ export class Orchestrator {
     }
     this.sql.exec("UPDATE runs SET token_hash = NULL WHERE id = ?", r.id);
     r.token_hash = null;
-    return "fenced";
+    return other ? "other" : "fenced";
   }
 
   /** Takes a transaction off the pull request's list of held transactions. */
@@ -1319,6 +1332,8 @@ export class Orchestrator {
       states: [p.state],
       workspace: p.workspace,
       tx: r.tx_id,
+      // A run that stopped reporting may only finish an apply it started; the state object checks which.
+      ...(r.status === "failed" && r.protocol !== null ? { recoveryOnly: true } : {}),
     };
   }
 
@@ -1434,15 +1449,25 @@ export class Orchestrator {
    * set, so only an Actions run of the same repository and workflow file
    * is taken.
    */
+  /**
+   * Revokes the tokens of the runs claimed by workflow run id of repo, which
+   * ended. An apply that timed out keeps its token in case its job still
+   * runs; once the job ended, it cannot report any more.
+   */
+  private jobEnded(repo: Repo, id: number): void {
+    if (typeof id !== "number") return;
+    this.sql.exec("UPDATE runs SET token_hash = NULL WHERE gh_run_id = ? AND repo = ? AND executor = 'actions' AND status = 'failed'", String(id), repo.full_name);
+  }
+
   private async workflowRunCompleted(repo: Repo, w: WorkflowRun): Promise<void> {
+    // A job that ended, even successfully, without its run reporting will not report: its run fails now. A claimed
+    // run is matched by its workflow run id, whatever the workflow file is called now; an unclaimed one by its title,
+    // and only in the configured workflow file.
     const workflow = `.github/workflows/${this.central().workflow}`;
-    if (w.path !== workflow && !w.path?.startsWith(workflow + "@")) return;
-    // An apply that timed out keeps its token in case its job still runs; once the job ended, it cannot report any more.
-    this.sql.exec("UPDATE runs SET token_hash = NULL WHERE gh_run_id = ? AND repo = ? AND executor = 'actions' AND status = 'failed'", String(w.id), repo.full_name);
-    // A job that ended, even successfully, without its run reporting will not report: its run fails now.
+    const configured = w.path === workflow || !!w.path?.startsWith(workflow + "@");
     const title = w.display_title ?? "";
     const m = /^tofugraph ([^/\s]+)\/([A-Za-z0-9_-]+)$/.exec(title);
-    const byTitle = m && m[1] === this.tenant() ? this.getRun(m[2]!) : null;
+    const byTitle = configured && m && m[1] === this.tenant() ? this.getRun(m[2]!) : null;
     const byId = this.sql.exec<RunRow>("SELECT * FROM runs WHERE gh_run_id = ? AND status = 'running'", String(w.id)).toArray();
     for (const r of [...(byTitle ? [byTitle] : []), ...byId]) {
       if (r.executor !== "actions" || r.repo !== repo.full_name) continue;
@@ -1485,6 +1510,7 @@ export class Orchestrator {
     if (applying && r.tx_id) this.hold(pull, r, r.tx_id, `apply run ${r.id} stopped reporting: ${why}`);
     this.putRun(r);
     this.due(pull);
+    // A run that never started its apply is fenced off; if someone else started one, the transaction stays held.
     if (applying && r.tx_id && !ended && (await this.fenceRun(r)) === "fenced") {
       // The run never started its apply, and now it cannot: nothing changed, and the plan can be applied again.
       r.error = why + this.neverStarted(r, p);
@@ -1633,16 +1659,27 @@ export class Orchestrator {
         const key = `${pull.head_sha}:${context}`;
         const val = `${st.state}:${st.description}`;
         if (sent[key] === val) continue;
+        // Forgotten before it is sent and recorded once GitHub confirms it, each on its own: a status GitHub took
+        // without the answer arriving is then sent again, never taken for the one sent before.
+        delete sent[key];
+        this.saveStatuses(pull, sent);
         await gh.request("POST", `/repos/${pull.repo}/statuses/${pull.head_sha}`, { state: st.state, context, description: st.description.slice(0, 140) });
         sent[key] = val;
+        this.saveStatuses(pull, sent);
       }
       // Keep only the head commit's entries.
       for (const k of Object.keys(sent)) if (!k.startsWith(pull.head_sha + ":")) delete sent[k];
-      pull.statuses = JSON.stringify(sent);
+      this.saveStatuses(pull, sent);
     }
     this.savePull(pull);
     if (failed) throw failed;
     return unknown;
+  }
+
+  /** Records the statuses GitHub confirmed for the pull request. */
+  private saveStatuses(pull: PullRow, sent: Record<string, string>): void {
+    pull.statuses = JSON.stringify(sent);
+    this.sql.exec("UPDATE pulls SET statuses = ? WHERE repo = ? AND number = ?", pull.statuses, pull.repo, pull.number);
   }
 
   /** Creates or updates the pull request's comment. */

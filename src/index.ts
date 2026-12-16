@@ -240,6 +240,7 @@ function stateStub(env: Env, ref: StateRef) {
 function internalHeaders(ref: StateRef, p: Principal): Headers {
   const h = new Headers({ "x-tg-ref": JSON.stringify(ref), "x-tg-actor": actorOf(p), "x-tg-principal": p.id, "x-tg-role": p.role });
   if (p.tx !== undefined) h.set("x-tg-bound-tx", p.tx);
+  if (p.recoveryOnly) h.set("x-tg-recovery-only", "1");
   return h;
 }
 
