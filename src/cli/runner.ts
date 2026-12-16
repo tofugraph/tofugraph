@@ -37,19 +37,25 @@ export interface ClaimedRun {
 const sha256 = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
 
 interface PlanJson {
-  resource_changes?: { change: { actions: string[] } }[];
+  resource_changes?: { change: { actions: string[]; importing?: unknown } }[];
+  output_changes?: Record<string, { actions: string[] }>;
 }
 
-/** Counts a plan's changes the way "tofu plan" summarises them. */
-export function planSummary(showJson: string, instances: number) {
+/**
+ * Counts a plan's changes the way "tofu plan" summarises them. changes is whether the plan changes anything at all,
+ * as the binary's exit code said: a plan can change only outputs, or only import.
+ */
+export function planSummary(showJson: string, instances: number, changes: boolean) {
   const p = JSON.parse(showJson) as PlanJson;
-  const s = { add: 0, change: 0, destroy: 0, instances };
+  const s = { add: 0, change: 0, destroy: 0, import: 0, outputs: 0, instances, changes };
   for (const rc of p.resource_changes ?? []) {
     const a = rc.change.actions;
     if (a.includes("create")) s.add++;
     if (a.includes("delete")) s.destroy++;
     if (a.includes("update")) s.change++;
+    if (rc.change.importing !== undefined && rc.change.importing !== null) s.import++;
   }
+  for (const o of Object.values(p.output_changes ?? {})) if (!(o.actions.length === 1 && o.actions[0] === "no-op")) s.outputs++;
   return s;
 }
 
@@ -135,7 +141,7 @@ export async function executeRun(
       const tx = await r.plan(planPath, varArgs, run.tx_id, tee);
       const instances = tx.intent?.length ?? 0;
       let planSha: string | null = null;
-      if (instances) {
+      if (tx.hasChanges) {
         const plan = readFileSync(planPath);
         planSha = sha256(plan);
         await client.request("PUT", `${txPath}/plan`, plan);
@@ -143,8 +149,8 @@ export async function executeRun(
       // Nothing to apply: end the transaction now. A plan writes no state, so there is nothing to commit.
       else await client.json("POST", `${txPath}/abort`, { reason: "the plan has no changes" });
       // The changes the plan reserved, as the server stored them, so that the server freezes exactly these.
-      const intentSha = instances ? sha256(new TextEncoder().encode(JSON.stringify(tx.intent))) : null;
-      await reported({ ok: true, summary: planSummary(tx.showJson, instances), plan_sha256: planSha, intent_sha256: intentSha });
+      const intentSha = tx.hasChanges ? sha256(new TextEncoder().encode(JSON.stringify(tx.intent ?? []))) : null;
+      await reported({ ok: true, summary: planSummary(tx.showJson, instances, tx.hasChanges), plan_sha256: planSha, intent_sha256: intentSha });
     } else {
       // Apply only the plan that was approved, which the server froze with its digest.
       if (!run.plan_sha256) throw new Error("this run has no approved plan digest; plan the pull request again; nothing was applied");

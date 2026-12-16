@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { parseStateName, stateFromAddress } from "../../src/cli/client";
 import { pendingMigrations } from "../../src/cli/deploy";
-import { plannedChanges } from "../../src/cli/run";
+import { checkPlanArgs, plannedChanges } from "../../src/cli/run";
+import { planSummary } from "../../src/cli/runner";
+import { planCell, planHasChanges } from "../../src/lib/orch/render";
 import { MIGRATIONS } from "../../src/manifest";
 
 describe("state names", () => {
@@ -28,6 +30,42 @@ describe("plannedChanges", () => {
       ],
     };
     expect(plannedChanges(JSON.stringify(plan))).toEqual(["a.new", "a.old", "a.w (deposed 00ab)", "a.y", "a.z"]);
+  });
+
+  it("refuses plan arguments that would hide the plan's changes", () => {
+    for (const a of ["-detailed-exitcode=false", "--detailed-exitcode", "-out=other.tfplan", "-out", "-Detailed-Exitcode=false"]) {
+      expect(() => checkPlanArgs(["-var", "x=1", a]), a).toThrow(/tofugraph sets/);
+    }
+    expect(() => checkPlanArgs(["-var", "out=1", "-var-file=prod.tfvars", "-target=a.b", "-refresh=false", "-outputs"])).not.toThrow();
+  });
+
+  it("lists an instance that is only imported", () => {
+    const plan = { resource_changes: [{ address: "a.i", change: { actions: ["no-op"], importing: { id: "abc" } } }] };
+    expect(plannedChanges(JSON.stringify(plan))).toEqual(["a.i"]);
+  });
+});
+
+describe("planSummary", () => {
+  it("counts imports and outputs, and takes whether anything changes from the plan's exit code", () => {
+    const plan = {
+      resource_changes: [
+        { address: "a.i", change: { actions: ["no-op"], importing: { id: "abc" } } },
+        { address: "a.y", change: { actions: ["update"] } },
+      ],
+      output_changes: { same: { actions: ["no-op"] }, extra: { actions: ["create"] } },
+    };
+    expect(planSummary(JSON.stringify(plan), 2, true)).toEqual({ add: 0, change: 1, destroy: 0, import: 1, outputs: 1, instances: 2, changes: true });
+    const outputsOnly = { output_changes: { extra: { actions: ["create"] } } };
+    const s = planSummary(JSON.stringify(outputsOnly), 0, true);
+    expect(planHasChanges(s)).toBe(true);
+    expect(planCell({ status: "succeeded", summary: s } as never)).toBe("+0 ~0 -0, 1 output changed");
+    expect(planCell({ status: "succeeded", summary: planSummary("{}", 0, false) } as never)).toBe("no changes");
+    // A plan waits for an apply under way, or to be dispatched again.
+    expect(planCell({ status: "waiting" } as never, true)).toBe("waiting for the running apply");
+    expect(planCell({ status: "waiting" } as never, false)).toBe("queued");
+    // A summary from a runner that does not report changes is judged by its instances.
+    expect(planHasChanges({ add: 1, change: 0, destroy: 0, instances: 1 })).toBe(true);
+    expect(planHasChanges({ add: 0, change: 0, destroy: 0, instances: 0 })).toBe(false);
   });
 });
 

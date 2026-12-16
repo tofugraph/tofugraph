@@ -211,6 +211,24 @@ for (const { name, bin } of BINARIES) {
       expect(txs.body.transactions.filter((t) => t.kind === "native").map((t) => t.status).sort()).toEqual(["aborted", "committed", "committed"]);
     });
 
+    it("applies two plans made on an empty state, one after the other", async () => {
+      const state = `${name}-new`;
+      const cli = { TOFUGRAPH_URL: url, TOFUGRAPH_API_KEY: keys.applier!, TF_CMD: tf };
+      // Two branches of a new project, each adding a resource of its own.
+      const one = await workdir(tf, state);
+      const two = await workdir(tf, state);
+      writeFileSync(join(one.dir, "main.tf"), `terraform {\n  backend "http" {}\n}\nresource "terraform_data" "x" { input = "x" }\n`);
+      writeFileSync(join(two.dir, "main.tf"), `terraform {\n  backend "http" {}\n}\nresource "terraform_data" "y" { input = "y" }\n`);
+      const plan = ["plan", "--state", `acme/${state}`, "--out", "p.tfplan"];
+      ok(await run(process.execPath, [CLI, ...plan], one.dir, cli));
+      ok(await run(process.execPath, [CLI, ...plan], two.dir, cli));
+      ok(await run(process.execPath, [CLI, "apply", "p.tfplan"], one.dir, cli));
+      ok(await run(process.execPath, [CLI, "apply", "p.tfplan"], two.dir, cli));
+      const live = await fetch(`${url}/acme/${state}`, { headers: { authorization: `Bearer ${keys.applier!}` } });
+      const body = (await live.json()) as { resources: { name: string }[] };
+      expect(body.resources.map((r) => r.name).sort()).toEqual(["x", "y"]);
+    });
+
     it("plans and applies in one go, and refuses to apply a plan whose resources a newer direct write changed", async () => {
       const state = `${name}-tx2`;
       const cli = { TOFUGRAPH_URL: url, TOFUGRAPH_API_KEY: keys.applier!, TF_CMD: tf };
@@ -232,6 +250,26 @@ for (const { name, bin } of BINARIES) {
       expect(commit.stderr).toContain("the plan can no longer be applied; nothing was changed");
       const live = await fetch(`${url}/acme/${state}`, { headers: { authorization: `Bearer ${keys.applier!}` } });
       expect(await live.text()).toContain("theirs");
+    });
+
+    it("applies plans that only import or only change outputs", async () => {
+      const state = `${name}-tx3`;
+      const cli = { TOFUGRAPH_URL: url, TOFUGRAPH_API_KEY: keys.applier!, TF_CMD: tf };
+      const w = await workdir(tf, state);
+      ok(await run(process.execPath, [CLI, "apply", "--auto-approve", "--state", `acme/${state}`], w.dir, cli));
+      // Only an import: no instance is created, changed or deleted.
+      writeFileSync(join(w.dir, "main.tf"), CONFIG + 'resource "terraform_data" "z" {}\nimport {\n  to = terraform_data.z\n  id = "abc"\n}\n');
+      const imported = ok(await run(process.execPath, [CLI, "apply", "--auto-approve", "--state", `acme/${state}`], w.dir, cli));
+      expect(imported.stderr).toMatch(/reserves 1 planned changes/);
+      expect(imported.stderr).toMatch(/committed transaction \S+ as revision 2/);
+      expect(ok(await run(tf, ["state", "list"], w.dir, w.env)).stdout).toContain("terraform_data.z");
+      // Only a new output.
+      writeFileSync(join(w.dir, "main.tf"), CONFIG + 'resource "terraform_data" "z" {}\noutput "extra" { value = "x" }\n');
+      const output = ok(await run(process.execPath, [CLI, "apply", "--auto-approve", "--state", `acme/${state}`], w.dir, cli));
+      expect(output.stderr).toMatch(/committed transaction \S+ as revision 3/);
+      expect(JSON.parse(ok(await run(tf, ["output", "-json"], w.dir, w.env)).stdout).extra.value).toBe("x");
+      const again = ok(await run(process.execPath, [CLI, "apply", "--auto-approve", "--state", `acme/${state}`], w.dir, cli));
+      expect(again.stderr).toContain("no changes to apply");
     });
   });
 }
@@ -300,6 +338,11 @@ describe("api", () => {
       const w = await fetch(`${url}/acme/search`, { method: "POST", headers: { authorization: `Bearer ${keys.applier}` }, body: JSON.stringify({ ...st, serial }) });
       expect(w.status).toBe(200);
     }
+    // The tenant's keep_days is a floor that a prune cannot go below.
+    const kept = await api<{ deleted: number[] }>("POST", "/api/v1/states/acme/search/default/prune", keys.admin!, { keep_versions: 1 });
+    expect(kept.status).toBe(200);
+    expect(kept.body.deleted).toEqual([]);
+    expect((await api("PUT", "/api/v1/tenants/acme/retention", keys.admin!, { keep_versions: 100 })).status).toBe(200);
     const pruned = await api<{ deleted: number[] }>("POST", "/api/v1/states/acme/search/default/prune", keys.admin!, { keep_versions: 1 });
     expect(pruned.status).toBe(200);
     expect(pruned.body.deleted).toEqual([1, 2]);

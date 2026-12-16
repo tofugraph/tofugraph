@@ -260,6 +260,8 @@ function internalHeaders(ref: StateRef, p: Principal): Headers {
   if (p.tx !== undefined) h.set("x-tg-bound-tx", p.tx);
   if (p.recoveryOnly) h.set("x-tg-recovery-only", "1");
   if (p.legacyRun) h.set("x-tg-legacy-run", "1");
+  // A key limited to some states may not read the tenant's settings, its retention policy among them.
+  if (p.states) h.set("x-tg-scoped", "1");
   return h;
 }
 
@@ -285,11 +287,39 @@ async function stateApi(env: Env, ref: StateRef, p: Principal, method: string, p
 // ---- REST API ---------------------------------------------------------------
 
 async function readJson<T>(req: Request): Promise<T> {
+  let v: unknown;
   try {
-    return (await req.json()) as T;
+    v = await req.json();
   } catch {
     throw new HttpError(400, "invalid JSON body");
   }
+  return finiteJson(v) as T;
+}
+
+/** A JSON body, where an empty body counts as {}. */
+async function readJsonOrEmpty(req: Request): Promise<unknown> {
+  const text = await req.text();
+  if (text.trim() === "") return {};
+  let v: unknown;
+  try {
+    v = JSON.parse(text) as unknown;
+  } catch {
+    throw new HttpError(400, "invalid JSON body");
+  }
+  return finiteJson(v);
+}
+
+/**
+ * Refuses a number too large for a double, such as 1e400, which JSON.parse reads as Infinity: written out again to
+ * pass it on, it would become null and mean something else.
+ */
+function finiteJson(v: unknown): unknown {
+  const walk = (x: unknown): void => {
+    if (typeof x === "number" && !Number.isFinite(x)) throw new HttpError(400, "invalid JSON body: a number is out of range");
+    if (x && typeof x === "object") for (const y of Object.values(x)) walk(y);
+  };
+  walk(v);
+  return v;
 }
 
 async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Response> {
@@ -495,7 +525,8 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
     if (m === "GET") return stateApi(env, ref, p, m, rest, q);
     // Plan files are raw bytes; every other body is JSON.
     if (route.op === "tx.plan.put") return stateApi(env, ref, p, m, rest, q, { raw: req.body });
-    return stateApi(env, ref, p, m, rest, q, { json: await req.json().catch(() => ({})) });
+    // Setting a retention override needs a body: null removes it, so an empty one must not stand for {}.
+    return stateApi(env, ref, p, m, rest, q, { json: route.op === "retention.set" ? await readJson(req) : await readJsonOrEmpty(req) });
   }
 
   return error(404, "not found");
@@ -512,7 +543,7 @@ const MAX_STATES_PER_PAGE = 40;
  * last instance key returned from it.
  */
 async function tenantSearch(env: Env, p: Principal, tenant: string, q: URLSearchParams) {
-  const limit = Math.min(intParam(q.get("limit"), "limit", 100)!, 1000);
+  const limit = Math.max(1, Math.min(intParam(q.get("limit"), "limit", 100)!, 1000));
   const stateGlob = q.get("state");
   const ws = q.get("workspace");
   let states = (await env.TENANT.getByName(tenant).listStates()).filter(
@@ -530,8 +561,11 @@ async function tenantSearch(env: Env, p: Principal, tenant: string, q: URLSearch
   const candidates = states;
   states = states.slice(0, MAX_STATES_PER_PAGE);
   const out: SearchItem[] = [];
+  const name = (s: { state: string; workspace: string }) => `${s.state}/${s.workspace}`;
   let next: string | undefined;
-  for (let i = 0; i < states.length && out.length < limit; i += FANOUT) {
+  // states[0..read) were read to their end.
+  let read = 0;
+  pages: for (let i = 0; i < states.length && out.length < limit; i += FANOUT) {
     const batch = states.slice(i, i + FANOUT);
     const results = await Promise.all(
       batch.map(async (s, j) => {
@@ -550,28 +584,23 @@ async function tenantSearch(env: Env, p: Principal, tenant: string, q: URLSearch
       const s = batch[j]!;
       const r = results[j]!;
       const room = limit - out.length;
-      if (room <= 0) {
-        next ??= `${s.state}/${s.workspace}`;
-        break;
-      }
+      if (room <= 0) break pages;
       if (r.resources.length > room) {
         out.push(...r.resources.slice(0, room));
-        next = `${s.state}/${s.workspace}\n${r.resources[room - 1]!.key}`;
-        break;
+        next = `${name(s)}\n${r.resources[room - 1]!.key}`;
+        break pages;
       }
       out.push(...r.resources);
-      if (r.next && out.length >= limit) {
-        next = `${s.state}/${s.workspace}\n${r.next}`;
-        break;
+      if (r.next) {
+        // The state has more than it returned: continue inside it.
+        next = `${name(s)}\n${r.next}`;
+        break pages;
       }
+      read = i + j + 1;
     }
-    if (next) break;
   }
-  if (!next && states.length < candidates.length) {
-    // The page covered as many states as it may; continue with the next one.
-    const after = candidates[states.length]!;
-    next = `${after.state}/${after.workspace}`;
-  }
+  // Stopped with states left, whether the page is full or covered as many states as it may: continue with the next one.
+  if (!next && read < candidates.length) next = name(candidates[read]!);
   return next ? { resources: out, next } : { resources: out };
 }
 

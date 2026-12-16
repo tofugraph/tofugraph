@@ -91,6 +91,12 @@ export class FakeGitHub {
   private nextComment = 1000;
   private nextRun = 5000;
   requests: string[] = [];
+  /** While set, every API request gets 503, as during a GitHub outage. */
+  outage = false;
+  /** How many of the next workflow dispatches get 503. */
+  failDispatches = 0;
+  /** Dispatches that start their workflow but answer as if they failed, as a request whose answer was lost. */
+  loseDispatches = 0;
 
   async start(): Promise<void> {
     this.server = createServer((req, res) => {
@@ -154,6 +160,7 @@ export class FakeGitHub {
     const path = u.pathname;
     const m = req.method ?? "GET";
     this.requests.push(`${m} ${path}`);
+    if (this.outage) return this.send(res, 503, { message: "Service Unavailable" });
     if (path === "/.well-known/jwks") {
       const jwk = this.oidcKey.publicKey.export({ format: "jwk" });
       return this.send(res, 200, { keys: [{ ...jwk, kid: "k1", alg: "RS256", use: "sig" }] });
@@ -284,10 +291,18 @@ export class FakeGitHub {
       return this.send(res, 200, { id: c.id });
     }
     if ((r = /^\/actions\/workflows\/([^/]+)\/dispatches$/.exec(rest)) && m === "POST") {
+      if (this.failDispatches > 0) {
+        this.failDispatches--;
+        return this.send(res, 503, { message: "Service Unavailable" });
+      }
       const b = JSON.parse(body) as { ref: string; inputs: Record<string, string> };
       const d = { repo: repo.full_name, workflow: r[1]!, ref: b.ref, inputs: b.inputs };
       this.dispatches.push(d);
       setImmediate(() => this.onDispatch(d));
+      if (this.loseDispatches > 0) {
+        this.loseDispatches--;
+        return this.send(res, 502, { message: "Bad Gateway" });
+      }
       return this.send(res, 204);
     }
     return this.send(res, 404, { message: `Not Found: ${m} ${path}` });
@@ -316,13 +331,13 @@ export class FakeGitHub {
   }
 
   /** Sends a webhook to the server, signed like GitHub does: by default for the repository of the payload's pull request. */
-  async webhook(serverUrl: string, event: string, payload: Record<string, unknown>, repository?: FakeRepo): Promise<Response> {
+  async webhook(serverUrl: string, event: string, payload: Record<string, unknown>, repository?: FakeRepo, delivery = randomBytes(8).toString("hex")): Promise<Response> {
     repository ??= (payload.pull_request as { base?: { repo?: FakeRepo } } | undefined)?.base?.repo ?? this.repo;
     const body = JSON.stringify({ ...payload, repository, installation: { id: this.installation } });
     const sig = "sha256=" + createHmac("sha256", this.webhookSecret).update(body).digest("hex");
     return fetch(`${serverUrl}/github/webhook`, {
       method: "POST",
-      headers: { "x-github-event": event, "x-github-delivery": randomBytes(8).toString("hex"), "x-hub-signature-256": sig, "content-type": "application/json" },
+      headers: { "x-github-event": event, "x-github-delivery": delivery, "x-hub-signature-256": sig, "content-type": "application/json" },
       body,
     });
   }

@@ -181,6 +181,11 @@ export class RootDO extends DurableObject<Env> {
     return [...new Set(rows.map((r) => `${r.slug}[bot]`))];
   }
 
+  /** The id of the App, without opening its secrets. */
+  async gitHubAppId(): Promise<number | null> {
+    return this.sql.exec<{ app_id: number }>("SELECT app_id FROM github_app WHERE id = 1").toArray()[0]?.app_id ?? null;
+  }
+
   async gitHubApp(): Promise<GitHubApp | null> {
     const r = this.sql
       .exec<{

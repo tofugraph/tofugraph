@@ -211,6 +211,55 @@ describe("pull request settings", () => {
     await until("#32 released", async () => (await h.api<{ transactions: unknown[] }>("GET", "/api/v1/states/acme/app/default/transactions?status=open", h.adminKey)).body.transactions.length === 0);
   });
 
+  it("starts an apply only if the default branch did not change while its claim was checked", async () => {
+    await opened(35, "p35");
+    const seen = gh.dispatches.length;
+    await say(35, "tofugraph apply");
+    const d = await until("the apply's dispatch", async () => gh.dispatches[seen]);
+    // The default branch adds the checks requirement while the claim reads alice's access.
+    let during: (() => void) | null = () => void gh.configs.set("main", WITH_CHECKS);
+    gh.onRequest = (m, path) => {
+      if (during && m === "GET" && path === "/repos/acme/infra/collaborators/alice/permission") {
+        const f = during;
+        during = null;
+        f();
+      }
+    };
+    try {
+      const { id, res } = await claimAs(d);
+      expect(during).toBeNull();
+      expect(res.status).toBe(403);
+      expect(((await res.json()) as { error: string }).error).toBe("how this pull request applies changed after the apply was approved; comment `tofugraph apply` again.");
+      expect((await h.runsOf(35)).find((r) => r.id === id)).toMatchObject({ status: "failed" });
+    } finally {
+      gh.onRequest = () => undefined;
+      gh.configs.delete("main");
+    }
+    await close(35);
+    // Or when another branch becomes the default meanwhile.
+    await opened(36, "p36");
+    const next = gh.dispatches.length;
+    await say(36, "tofugraph apply");
+    const d36 = await until("the apply's dispatch", async () => gh.dispatches[next]);
+    during = () => void (gh.repo.default_branch = "trunk");
+    gh.onRequest = (m, path) => {
+      if (during && m === "GET" && path === "/repos/acme/infra/collaborators/alice/permission") {
+        const f = during;
+        during = null;
+        f();
+      }
+    };
+    try {
+      const { res } = await claimAs(d36);
+      expect(during).toBeNull();
+      expect(((await res.json()) as { error: string }).error).toBe("the repository's default branch changed while the run was claimed; run the command again.");
+    } finally {
+      gh.onRequest = () => undefined;
+      gh.repo.default_branch = "main";
+    }
+    await close(36);
+  });
+
   it("starts an apply only while the default branch still says how it applies", async () => {
     await opened(6, "p6");
     const seen = gh.dispatches.length;
@@ -502,6 +551,43 @@ describe("what a command and a claim go by", () => {
     gh.configs.delete("main");
   });
 
+  it("checks the person who asked for an apply and the pull request again when its workflow claims it", async () => {
+    await opened(30, "p30");
+    let seen = gh.dispatches.length;
+    await say(30, "tofugraph apply");
+    const d = await until("the apply's dispatch", async () => gh.dispatches[seen]);
+    // alice loses write access before the workflow claims the run.
+    gh.permissions.set("alice", "read");
+    const { id, res } = await claimAs(d);
+    gh.permissions.set("alice", "write");
+    expect(res.status).toBe(403);
+    expect(((await res.json()) as { error: string }).error).toBe("@alice no longer has write access to the repository.");
+    expect((await h.runsOf(30)).find((r) => r.id === id)).toMatchObject({ status: "failed" });
+    // GitHub works out again whether the pull request can be merged when the workflow claims the next apply; the
+    // comment found it could be, so the apply starts.
+    seen = gh.dispatches.length;
+    await say(30, "tofugraph apply");
+    const again = await until("the apply's dispatch", async () => gh.dispatches[seen]);
+    gh.pulls.get(30)!.mergeable = null;
+    const next = await claimAs(again);
+    expect(next.res.status).toBe(201);
+    const claimed = (await next.res.json()) as { token: string; run: { tx_id: string } };
+    expect((await h.api("POST", T(claimed.run.tx_id, "/abort"), h.adminKey, {})).status).toBe(200);
+    await h.api("POST", `/api/v1/tenants/acme/runs/${next.id}/report`, claimed.token, { ok: false, error: "stopped by the test" });
+    await close(30);
+  });
+
+  it("cancels an apply that no workflow claimed yet when the pull request is closed", async () => {
+    await opened(31, "p31");
+    const seen = gh.dispatches.length;
+    await say(31, "tofugraph apply");
+    const d = await until("the apply's dispatch", async () => gh.dispatches[seen]);
+    await close(31);
+    const id = d.inputs.run!.split("/")[1]!;
+    expect((await h.runsOf(31)).find((r) => r.id === id)).toMatchObject({ status: "cancelled" });
+    expect((await claimAs(d)).res.status).toBe(409);
+  });
+
   it("does not claim a run when the tenant's workflow changes while the default branch is read", async () => {
     h.commit("p26", "a2", "b1");
     gh.pulls.set(26, { number: 26, sha: "p26", ref: "pr26", files: ["infra/app/main.tf"], mergeable: true, reviews: [] });
@@ -621,26 +707,88 @@ describe("what a command and a claim go by", () => {
   });
 
   it("keeps projects planned by name listed while the default branch's settings are invalid", async () => {
-    h.commit("p30", "a2", "b1", TWO);
-    gh.pulls.set(30, { number: 30, sha: "p30", ref: "pr30", files: ["infra/app/main.tf"], mergeable: true, reviews: [{ user: "alice", state: "APPROVED", commit: "p30" }] });
+    h.commit("p32", "a2", "b1", TWO);
+    gh.pulls.set(32, { number: 32, sha: "p32", ref: "pr32", files: ["infra/app/main.tf"], mergeable: true, reviews: [{ user: "alice", state: "APPROVED", commit: "p32" }] });
     let seen = gh.dispatches.length;
-    await gh.webhook(h.url, "pull_request", gh.pullEvent("opened", 30));
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("opened", 32));
     await planJob(seen);
     seen = gh.dispatches.length;
-    await say(30, "tofugraph plan -p app2");
+    await say(32, "tofugraph plan -p app2");
     const plan = await planJob(seen, "main", "app2");
     // The default branch's file is broken for a while; an event for the same head arrives meanwhile.
     gh.configs.set("main", "version: 1\nbogus: true\n");
-    await gh.webhook(h.url, "pull_request", gh.pullEvent("synchronize", 30));
-    await until("the error on #30", async () => gh.comment(30).includes("The configuration could not be read"));
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("synchronize", 32));
+    await until("the error on #32", async () => gh.comment(32).includes("The configuration could not be read"));
     gh.configs.delete("main");
     seen = gh.dispatches.length;
-    await say(30, "tofugraph apply -p app2");
+    await say(32, "tofugraph apply -p app2");
     const d = await until("the apply's dispatch", async () => gh.dispatches[seen]);
     expect(d.inputs.run).toMatch(/^acme\//);
-    const tx = (await h.runsOf(30)).find((r) => r.id === plan)!.tx_id!;
+    const tx = (await h.runsOf(32)).find((r) => r.id === plan)!.tx_id!;
     expect((await h.api("POST", T(tx, "/abort", "app2"), h.adminKey, {})).status).toBe(200);
-    await close(30);
+    await close(32);
+  });
+
+  it("does not claim an apply when the pull request changes while its requirements are checked", async () => {
+    await opened(33, "p33");
+    let during: (() => void) | null = null;
+    gh.onRequest = (m, path) => {
+      if (during && m === "GET" && path === "/repos/acme/infra/pulls/33/reviews") {
+        const f = during;
+        during = null;
+        f();
+      }
+    };
+    const pr = gh.pulls.get(33)!;
+    const cases: [() => void, () => void, string][] = [
+      [() => void (pr.sha = "p33b"), () => void (pr.sha = "p33"), "a newer commit was pushed."],
+      [() => void (pr.state = "closed"), () => void (pr.state = "open"), "the pull request was closed without being merged."],
+    ];
+    for (const [change, undo, why] of cases) {
+      const seen = gh.dispatches.length;
+      await say(33, "tofugraph apply");
+      const d = await until("the apply's dispatch", async () => gh.dispatches[seen]);
+      during = change;
+      const { id, res } = await claimAs(d);
+      undo();
+      expect(during).toBeNull();
+      expect(((await res.json()) as { error: string }).error).toBe(why);
+      expect(res.status).toBe(403);
+      expect((await h.runsOf(33)).find((r) => r.id === id)).toMatchObject({ status: "failed" });
+    }
+    gh.onRequest = () => undefined;
+    await close(33);
+  });
+
+  it("does not claim an apply that GitHub finds has conflicts while its requirements are checked", async () => {
+    gh.configs.set("main", TOFUGRAPH_YML.replace("require: [approved]", "require: [approved, mergeable]"));
+    try {
+      await opened(34, "p34");
+      const seen = gh.dispatches.length;
+      await say(34, "tofugraph apply");
+      const d = await until("the apply's dispatch", async () => gh.dispatches[seen]);
+      // GitHub is still working out whether it can be merged when the claim starts, and finds conflicts meanwhile.
+      const pr = gh.pulls.get(34)!;
+      pr.mergeable = null;
+      let during: (() => void) | null = () => void (pr.mergeable = false);
+      gh.onRequest = (m, path) => {
+        if (during && m === "GET" && path === "/repos/acme/infra/pulls/34/reviews") {
+          const f = during;
+          during = null;
+          f();
+        }
+      };
+      const { id, res } = await claimAs(d);
+      gh.onRequest = () => undefined;
+      expect(during).toBeNull();
+      expect(((await res.json()) as { error: string }).error).toBe("The pull request has merge conflicts.");
+      expect(res.status).toBe(403);
+      expect((await h.runsOf(34)).find((r) => r.id === id)).toMatchObject({ status: "failed" });
+    } finally {
+      gh.onRequest = () => undefined;
+      gh.configs.delete("main");
+    }
+    await close(34);
   });
 
   it("plans what a push changed when the push could not be handled after it discarded the plans", async () => {

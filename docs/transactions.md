@@ -17,8 +17,10 @@ running the unmodified `tofu` or `terraform` binary.
    writes are kept in the transaction instead of the state. A password
    with a `#` that is not followed by a transaction id gets 400.
 3. **Reserve.** The CLI reads the plan with `tofu show -json` and sends the
-   addresses of the instances it creates, updates, deletes, replaces or moves
-   (its *intent*). Data source reads are left out. The server refuses the
+   addresses of the instances it creates, updates, deletes, replaces, moves
+   or imports (its *intent*). Data source reads are left out. Whether the
+   plan changes anything at all comes from the plan's exit code, so a plan
+   that only changes root outputs is applied too, with an empty intent. The server refuses the
    intent with 409 if another open transaction has reserved one of these
    addresses, or if a commit since the base changed one of them. Otherwise
    the addresses are reserved for this transaction.
@@ -51,11 +53,8 @@ Conflicts name the other transaction's label, so `tofugraph plan` reports
 
 ## How a commit is merged
 
-If nothing was committed since the base, the transaction's state becomes the
-next revision as written.
-
-Otherwise the server compares the transaction's state with its base and
-merges each changed instance into the latest revision:
+The server compares the transaction's state with its base and merges each
+changed instance into the latest revision:
 
 - An instance in the intent that another commit also changed since the base
   is a conflict. The commit is refused with 409 and a list of the
@@ -63,13 +62,43 @@ merges each changed instance into the latest revision:
   be downloaded with `tofugraph tx state ID`.
 - Other instances in the intent take the transaction's version.
 - Instances changed outside the intent (refresh drift) take the
-  transaction's version, unless another commit changed them, in which case
-  the committed version is kept and a warning is logged on the transaction.
+  transaction's version, unless another commit changed them or another open
+  transaction reserved them. Then the current version is kept, and one
+  warning for each of the two cases, listing the first of those instances,
+  is logged on the transaction.
+- A resource's provider and `for_each` mode belong to all its instances.
+  When taking the transaction's instances would change them for an instance
+  the transaction did not take, the commit is refused with 409 and those
+  instances are listed as conflicts: plan the resource's instances together,
+  or after the other transactions finish.
+- A transaction without an intent counts every instance it changed as
+  planned, so changing one that another open transaction reserved is a
+  conflict too.
 - Root outputs are merged three ways: outputs the transaction changed take
   its version, all others keep the latest.
 
-The merged state gets a serial one higher than both inputs. Commits are
+If nothing was committed since the base and nothing was kept back, the
+transaction's state becomes the next revision as written. Otherwise the
+merged state gets a serial one higher than both inputs. Commits are
 serialised per state, so each one sees the result of the one before.
+
+A transaction that began on an empty state takes the lineage of whatever
+was committed since, so two runs that create the first resources of a state
+can both commit. A transaction that began before the state was deleted
+cannot apply or commit, even once the state is written again; a
+transaction that begins after the delete starts from an empty state.
+Deleting a state releases every reservation, so the transactions that began
+before it hold up none that begin after; the state such a transaction holds
+stays readable with `tofugraph tx state ID`. A server upgraded from a
+version that did not count deletes treats the transactions that were open
+before the last delete it has a record of the same way, and also those
+that began more than 400 days before the upgrade: that version removed a
+delete's record 400 days after the delete, so a delete after such a
+transaction began may have left nothing to tell by. A transaction that a
+version counting deletes placed after the last delete stays. A state that
+is deleted at the upgrade keeps nothing of what it held, tombstones of
+earlier applies included, so a transaction that starts it over conflicts
+with none of them.
 
 ## Interplay with plain runs
 

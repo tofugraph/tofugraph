@@ -16,6 +16,8 @@ export interface Env {
   TOFUGRAPH_TX_TTL_HOURS?: string;
   /** Seconds a queued pull request run waits to be claimed before it fails. Default 900. */
   TOFUGRAPH_CLAIM_TIMEOUT_SECONDS?: string;
+  /** Seconds before a webhook delivery or a workflow dispatch that failed is tried again; doubles with each attempt. Default 60. */
+  TOFUGRAPH_EVENT_RETRY_SECONDS?: string;
   /** Seconds a running pull request run may go without a heartbeat before it fails. Default 600. */
   TOFUGRAPH_HEARTBEAT_TIMEOUT_SECONDS?: string;
   /** GitHub web URL, for GitHub Enterprise Server. Default https://github.com. */

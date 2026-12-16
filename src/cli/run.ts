@@ -50,16 +50,31 @@ export function tfCommand(env = process.env): string {
 
 export const sidecar = (plan: string) => plan + ".tofugraph.json";
 
-/** Returns the instance keys a plan (as "show -json") will change. Reads of data sources are refreshes and are left out. */
+/**
+ * Returns the instance keys a plan (as "show -json") will change, including the ones it imports or moves. Reads of
+ * data sources are refreshes and are left out.
+ */
+/** Plan flags that tofugraph sets itself: it reads the plan's exit code and the file it saved. */
+const OWN_PLAN_FLAGS = ["detailed-exitcode", "out"];
+
+/** Refuses arguments that would change one of OWN_PLAN_FLAGS, so that a plan's changes cannot go unnoticed. */
+export function checkPlanArgs(extra: string[]): void {
+  for (const a of extra) {
+    const m = /^--?([A-Za-z-]+)(=|$)/.exec(a);
+    if (m && OWN_PLAN_FLAGS.includes(m[1]!.toLowerCase())) throw new UsageError(`tofugraph sets -${m[1]} for the plan itself; leave out ${a}`);
+  }
+}
+
 export function plannedChanges(showJson: string): string[] {
   const p = JSON.parse(showJson) as {
-    resource_changes?: { address: string; previous_address?: string; deposed?: string; change: { actions: string[] } }[];
+    resource_changes?: { address: string; previous_address?: string; deposed?: string; change: { actions: string[]; importing?: unknown } }[];
   };
   const seen = new Set<string>();
   for (const rc of p.resource_changes ?? []) {
     const a = rc.change.actions;
     const moved = !!rc.previous_address && rc.previous_address !== rc.address;
-    if (!moved && (a.length === 0 || (a.length === 1 && (a[0] === "no-op" || a[0] === "read")))) continue;
+    const imported = rc.change.importing !== undefined && rc.change.importing !== null;
+    if (!moved && !imported && (a.length === 0 || (a.length === 1 && (a[0] === "no-op" || a[0] === "read")))) continue;
     seen.add(rc.deposed ? `${rc.address} (deposed ${rc.deposed})` : rc.address);
     if (moved) seen.add(rc.previous_address!);
   }
@@ -102,7 +117,12 @@ export class Runner {
    * Runs the binary. With capture, returns its stdout instead of passing it
    * through. With tee, output is passed through and also handed to tee.
    */
-  run(txId: string, args: string[], capture = false, tee?: (s: string) => void): Promise<string> {
+  async run(txId: string, args: string[], capture = false, tee?: (s: string) => void): Promise<string> {
+    return (await this.exec(txId, args, capture, tee)).out;
+  }
+
+  /** Runs the binary like run, and also accepts the exit codes in ok. */
+  private exec(txId: string, args: string[], capture = false, tee?: (s: string) => void, ok: number[] = [0]): Promise<{ code: number; out: string }> {
     return new Promise((resolve, reject) => {
       const piped = capture || !!tee;
       const child = spawn(this.bin, args, { env: this.env(txId), stdio: ["inherit", piped ? "pipe" : "inherit", tee ? "pipe" : "inherit"] });
@@ -120,7 +140,7 @@ export class Runner {
       });
       child.on("error", reject);
       child.on("close", (code) => {
-        if (code === 0) resolve(Buffer.concat(chunks).toString("utf8"));
+        if (code !== null && ok.includes(code)) resolve({ code, out: Buffer.concat(chunks).toString("utf8") });
         else reject(new Error(`${args[0]} exited with status ${code}`));
       });
     });
@@ -132,9 +152,12 @@ export class Runner {
 
   /**
    * Plans into planPath and reserves the planned changes. Opens a
-   * transaction, unless txId names one that is already open.
+   * transaction, unless txId names one that is already open. hasChanges says
+   * whether the plan changes anything, outputs and imports included, as the
+   * binary's exit code tells.
    */
-  async plan(planPath: string, extra: string[], txId?: string, tee?: (s: string) => void): Promise<Tx & { showJson: string }> {
+  async plan(planPath: string, extra: string[], txId?: string, tee?: (s: string) => void): Promise<Tx & { showJson: string; hasChanges: boolean }> {
+    checkPlanArgs(extra);
     if (backendAddress(".").hasPassword) {
       throw new UsageError(
         "the backend configuration sets a password; remove it and pass the API key in TOFUGRAPH_API_KEY or TF_HTTP_PASSWORD, so that tofugraph can route the run to its transaction",
@@ -143,7 +166,9 @@ export class Runner {
     let tx = txId ? await this.client.json<Tx>("GET", this.txPath(txId)) : await this.client.json<Tx>("POST", `${apiStatePath(this.state)}/transactions`);
     let showJson: string;
     try {
-      await this.run(tx.id, ["plan", "-input=false", ...(tee ? ["-no-color"] : []), `-out=${planPath}`, ...extra], false, tee);
+      // With -detailed-exitcode, 0 means no changes and 2 means changes.
+      const planned = await this.exec(tx.id, ["plan", "-input=false", "-detailed-exitcode", ...(tee ? ["-no-color"] : []), `-out=${planPath}`, ...extra], false, tee, [0, 2]);
+      const hasChanges = planned.code === 2;
       showJson = await this.run(tx.id, ["show", "-json", planPath], true);
       const keys = plannedChanges(showJson);
       try {
@@ -155,7 +180,7 @@ export class Runner {
       const pf: PlanFile = { tx_id: tx.id, state: this.state, url: this.client.url };
       writeFileSync(sidecar(planPath), JSON.stringify(pf, null, 2) + "\n", { mode: 0o600 });
       this.log(`\ntofugraph: transaction ${tx.id} reserves ${keys.length} planned changes on ${refString(this.state)}.`);
-      return { ...tx, showJson };
+      return { ...tx, showJson, hasChanges };
     } catch (e) {
       await this.abort(tx.id);
       throw e;
@@ -249,7 +274,7 @@ export class Runner {
     try {
       const planPath = join(dir, "plan.tfplan");
       const tx = await this.plan(planPath, extra);
-      if (!tx.intent?.length) {
+      if (!tx.hasChanges) {
         await this.client.json("POST", this.txPath(tx.id, "/commit")).catch(() => undefined);
         this.log("tofugraph: no changes to apply.");
         return;

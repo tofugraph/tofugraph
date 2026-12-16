@@ -478,7 +478,7 @@ retention
   });
 retention
   .command("set")
-  .description("set a policy: revisions older than --max-days, or older than --keep-days and beyond the newest --keep-versions, are deleted")
+  .description("set a policy: revisions older than --max-days, or older than --keep-days and beyond the newest --keep-versions, are deleted; for a tenant this replaces the policy, for a state the fields not given follow the tenant")
   .addOption(stateOption())
   .addOption(tenantOption())
   .option("--keep-days <n>", "keep every revision younger than this", int("--keep-days"))
@@ -488,7 +488,10 @@ retention
   .action(async (o: { state?: string; tenant?: string; keepDays?: number; keepVersions?: number; maxDays?: number; clear?: boolean }) => {
     const c = connect(o.state, false);
     const path = o.state ? `${apiStatePath(c.state!)}/retention` : `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/retention`;
-    const policy = o.clear ? null : { keep_days: o.keepDays ?? null, keep_versions: o.keepVersions ?? null, max_days: o.maxDays ?? null };
+    // Only the fields given: a state's override leaves the others to its tenant.
+    const fields = { keep_days: o.keepDays, keep_versions: o.keepVersions, max_days: o.maxDays };
+    const policy = o.clear ? null : Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined));
+    if (policy && Object.keys(policy).length === 0) throw new UsageError("give --keep-days, --keep-versions or --max-days, or --clear");
     printJson(await c.client.json("PUT", path, policy));
   });
 

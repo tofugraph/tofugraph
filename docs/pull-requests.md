@@ -154,8 +154,13 @@ projects:
   are the ones its apply was approved under, so a requirement or apply
   team added after the approval stops it. When a runner claims an apply,
   the default branch's file is read again for this, on the branch the
-  claim checked the workflow on; the claim is refused if that branch is no
-  longer the default once the file is read. A change to the
+  claim checked the workflow on, and the person's write access, the apply
+  teams and the requirements are checked again. The claim is refused if
+  that branch is no longer the default once the file is read, or if the
+  pull request got a new head, or was closed or merged, while the
+  requirements were checked. The default branch is read again after the
+  requirements too, and the claim is refused if it changed, or if its file
+  no longer gives the settings the apply was approved under. A change to the
   tenant's settings while a comment or merge is checked refuses it, even
   if the settings were changed back.
 - On merge, the file is also read at the commit the merge made, and on the
@@ -181,6 +186,11 @@ projects:
   late reopen does not discard plans made since the pull request was
   reopened, a late close of a pull request that was reopened and merged
   since is taken for the merge, and each close or merge is handled once.
+  When GitHub cannot say how the pull request is now, a close is taken as
+  its delivery says only if it is about the commit recorded last, and a
+  merged pull request is never taken for closed. A close that a server
+  before this one was still trying again when it was replaced is tried
+  again by this one.
   An apply is refused if the pull request's head moved while it was
   checked, and a comment is dropped if the head moves while the comment
   reads the settings of a new head. A late event for the current head
@@ -216,11 +226,16 @@ apply requirements:
   change request, both counted only from reviewers with write access to the
   repository. An approval of an earlier commit does not count, so a push
   after the approval needs a new one.
-- `mergeable`: no merge conflicts. A comment apply reads the pull request
-  once more just before it starts, and is refused if GitHub found conflicts
-  meanwhile, or is working them out again.
+- `mergeable`: no merge conflicts. It is read from GitHub again just
+  before the apply starts, and the apply is refused if GitHub found
+  conflicts then, or, before a workflow or agent claims the run, is still
+  working them out.
 - `checks`: every other commit status and check run passed. Tofugraph's own
   statuses are left out.
+
+An apply comment applies the head it was first read at. If handling it
+fails and it is tried again after a push, or GitHub sends it again after
+its tries ran out, it is refused: comment again to apply the new head.
 
 Comments on pull requests from forks are ignored.
 
@@ -243,11 +258,10 @@ Comments on pull requests from forks are ignored.
   Otherwise the comment says why nothing was applied, and the plans are
   discarded, as they are when a pull request is closed. A close or merge
   that cannot be handled, for example while GitHub does not answer, is
-  tried again after 1, 2, 4 and up to 30 minutes, 10 times in all, through
-  the installation its latest delivery came through. A merge tried again
-  goes on where it stopped: the applies it already started are kept, and
-  while GitHub does not answer its checks, the plans are kept too, until
-  the last try. Once a merge's checks pass, an earlier error reading
+  tried again, as every webhook delivery is. A merge tried again goes on
+  where it stopped: the applies it already started are kept, and while
+  GitHub does not answer its checks, the plans are kept too, until the last
+  try. Once a merge's checks pass, an earlier error reading
   `.tofugraph.yml` is no longer shown.
 
 The pull request has one comment that Tofugraph keeps editing, with a row
@@ -271,7 +285,11 @@ projects it changes are not known; `tofugraph plan` reads it.
 `tofugraph runs list --repo acme/infra --pr 12` shows a pull request's
 runs. A run fails when:
 
-- its workflow does not start within 15 minutes;
+- its workflow does not start within 15 minutes, or GitHub confirms none
+  of 6 attempts to start it and no workflow claims it within 15 minutes of
+  the last. A workflow that any attempt started may claim the run for 15
+  minutes after the latest attempt, also while the run waits for the pull
+  request's apply, and never after;
 - it is for an agent, and no agent that covers the repository claims it
   within 15 minutes (the Worker variable `TOFUGRAPH_CLAIM_TIMEOUT_SECONDS`
   changes this). While every slot of such an agent is taken by runs in
@@ -281,7 +299,9 @@ runs. A run fails when:
   than 6 hours;
 - its workflow run ends without reporting.
 
-A failed plan's transaction is aborted. If an apply fails before any
+A failed plan's transaction is aborted. An apply that no runner claimed
+yet is cancelled when its project is planned again or the pull request is
+closed, even if its workflow was started. If an apply fails before any
 runner claimed it, its plan is kept: comment `tofugraph apply` to try
 again, or, once the pull request is merged or closed, drop the plan with
 the `tofugraph tx abort` command in the message. Once an apply started,

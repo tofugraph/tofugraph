@@ -29,7 +29,7 @@ import { error, HttpError, intParam, json } from "../lib/http";
 import { refString, type StateRef } from "../lib/names";
 import { allows, isRole, type Role } from "../lib/roles";
 import { backendMethods, backendPermission, stateRoute, validTxId, type BackendOp, type StateOp } from "../lib/access";
-import { effectivePolicy, revisionsToDelete, validatePolicy, type RetentionPolicy } from "../lib/retention";
+import { effectivePolicy, floorError, parsePolicy, revisionsToDelete, type RetentionPolicy } from "../lib/retention";
 import { compileFilter, maskSensitive, type SearchItem } from "../lib/search";
 
 const CHUNK = 1024 * 1024; // revision blobs are stored in 1 MiB chunks
@@ -104,6 +104,8 @@ interface Caller {
   recoveryOnly: boolean;
   /** For the token of an apply run from before runners asked first: it may be applying without having said so. */
   legacyRun: boolean;
+  /** For a key limited to some states, which may not read the tenant's retention policy. */
+  scoped: boolean;
 }
 
 interface TxLog {
@@ -150,6 +152,7 @@ CREATE TABLE IF NOT EXISTS tx_plan (tx_id TEXT NOT NULL, i INTEGER NOT NULL, dat
 CREATE TABLE IF NOT EXISTS audit_outbox (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, target TEXT NOT NULL, time INTEGER NOT NULL,
   actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tx_notify (tx_id TEXT PRIMARY KEY, ref TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS migrations (name TEXT PRIMARY KEY, at INTEGER NOT NULL);
 `;
 
 /** Columns added after the first release, as [table, column, definition]. */
@@ -169,6 +172,12 @@ const ADDED_COLUMNS: [string, string, string][] = [
 
 /** How soon the tenant is asked again about a transaction from before applies were marked, when it could not answer. */
 const LEGACY_RETRY = 10 * 60 * 1000;
+
+/**
+ * How many days the history keeps a finished transaction, a delete's record among them. Servers before this one kept
+ * them as long, counted from when they began.
+ */
+const HISTORY_DAYS = 400;
 
 /** Largest saved plan file a transaction can hold. */
 export const MAX_PLAN_BYTES = 64 * 1024 * 1024;
@@ -232,6 +241,37 @@ export class StateDO extends DurableObject<Env> {
           Date.now() + this.txTtl(),
         );
       }
+      // Deletes made before generations were counted. A transaction that began before the last one belongs to no
+      // generation, so it can never commit and its reservations go, though the state it holds is kept for a
+      // person to read; and the instances left from before that delete no longer count as changes. This runs
+      // once, whether or not an earlier server added the generation column: one that added it counted only the
+      // deletes made after.
+      if (!this.sql.exec("SELECT 1 FROM migrations WHERE name = 'generations'").toArray().length) {
+        const last = this.sql
+          .exec<{ rowid: number; base_revision: number }>("SELECT rowid, base_revision FROM transactions WHERE kind = 'delete' ORDER BY rowid DESC LIMIT 1")
+          .toArray()[0];
+        // A delete whose record was pruned with the history left tombstones one revision past the state it deleted.
+        const tomb = this.sql.exec<{ r: number | null }>("SELECT MAX(last_rev) AS r FROM instances WHERE deleted = 1 AND last_tx = 'delete'").toArray()[0]?.r ?? null;
+        // A transaction that an earlier server gave the generation it counts now began after the last delete it
+        // counted, which came after every delete it did not count: it stays. Of the others, one that began before
+        // the last delete on record is ended, and so is one older than the history keeps a delete's record: a delete
+        // after it began may have left no record and nothing else to tell by, such as a state with outputs only,
+        // or tombstones written over since.
+        this.sql.exec(
+          "UPDATE transactions SET generation = -1 WHERE status = 'open' AND NOT (generation > 0 AND generation = ?) AND (rowid < ? OR created_at < ?)",
+          this.meta()?.generation ?? 0,
+          last?.rowid ?? 0,
+          Date.now() - HISTORY_DAYS * DAY,
+        );
+        const cut = Math.max(last?.base_revision ?? 0, tomb === null ? 0 : tomb - 1);
+        this.sql.exec("DELETE FROM reservations WHERE tx_id IN (SELECT id FROM transactions WHERE generation = -1)");
+        if (last || tomb !== null) this.sql.exec("DELETE FROM instances WHERE deleted = 1 AND (last_tx = 'delete' OR last_rev <= ?)", cut);
+        // A state that is deleted now holds nothing a new transaction can conflict with, whatever the delete left
+        // behind: an older delete may have left no tombstones and no record, such as one of a state with outputs
+        // only, while tombstones of earlier applies stayed.
+        if (this.meta()?.deleted) for (const t of ["instances", "edges", "outputs"]) this.sql.exec(`DELETE FROM ${t}`);
+        this.sql.exec("INSERT INTO migrations (name, at) VALUES ('generations', ?)", Date.now());
+      }
     });
   }
 
@@ -286,6 +326,7 @@ export class StateDO extends DurableObject<Env> {
         boundTx: req.headers.get("x-tg-bound-tx"),
         recoveryOnly: req.headers.get("x-tg-recovery-only") === "1",
         legacyRun: req.headers.get("x-tg-legacy-run") === "1",
+        scoped: req.headers.get("x-tg-scoped") === "1",
       };
       const [, area, ...rest] = url.pathname.split("/");
       if (area === "backend" && rest.length === 1) return await this.backend(req, url, ref, c, rest[0]!);
@@ -400,9 +441,13 @@ export class StateDO extends DurableObject<Env> {
     if (!m || m.deleted) return error(404, "no such state");
     this.ctx.storage.transactionSync(() => {
       const now = Date.now();
-      this.sql.exec("UPDATE instances SET deleted = 1, last_rev = ?, last_tx = ? WHERE deleted = 0", m.revision + 1, "delete");
+      // A transaction that began before the delete cannot commit (see deletedAfter), so the instances need no
+      // tombstones; a transaction that begins after it starts from nothing.
+      this.sql.exec("DELETE FROM instances");
       this.sql.exec("DELETE FROM edges");
       this.sql.exec("DELETE FROM outputs");
+      // Nor can their reservations stand in the way of transactions on the new state.
+      this.sql.exec("DELETE FROM reservations");
       const id = randomId();
       this.sql.exec(
         "INSERT INTO transactions (id, kind, status, base_revision, revision, changes, actor, created_at, committed_at, log) VALUES (?, 'delete', 'committed', ?, NULL, '[]', ?, ?, ?, '[]')",
@@ -587,7 +632,8 @@ export class StateDO extends DurableObject<Env> {
     tx.revision = rev;
     tx.committed_at = now;
     tx.changes = JSON.stringify(changes);
-    tx.base_revision = tx.base_revision || (live ? m!.revision : 0);
+    // A backend write is based on what was there; a native transaction keeps the revision it began on, 0 included.
+    if (tx.kind === "backend") tx.base_revision = live ? m!.revision : 0;
     this.putTx(tx);
 
     this.putMeta({
@@ -738,17 +784,19 @@ export class StateDO extends DurableObject<Env> {
   /** Refuses a transaction that began before the state was last deleted. */
   private sameGeneration(t: TxRow, what: string): void {
     const m = this.meta();
-    if ((m?.generation ?? 0) !== t.generation || (this.head() === 0 && t.base_revision !== 0)) {
-      throw new HttpError(409, `the state was deleted after transaction ${t.id} began; ${what}`, { deleted: true });
+    if ((m?.generation ?? 0) !== t.generation || (this.head() === 0 && t.base_revision !== 0) || this.deletedAfter(t)) {
+      throw new HttpError(409, `the state was deleted after this transaction began; ${what}`, { deleted: true });
     }
   }
 
   /**
    * Refuses a transaction whose state was replaced by one with another
-   * lineage after it began, or written for the first time: the state its
-   * apply would write could not be committed.
+   * lineage after it began: the state its apply would write could not be
+   * committed. A transaction that began on an empty state takes the lineage
+   * of a state written since when it commits, so it may start its apply.
    */
   private sameLineage(t: TxRow): void {
+    if (t.base_revision === 0) return;
     const lineageAt = (n: number) => (n ? (this.sql.exec<{ lineage: string }>("SELECT lineage FROM revisions WHERE number = ?", n).toArray()[0]?.lineage ?? null) : null);
     const base = lineageAt(t.base_revision);
     const head = lineageAt(this.head());
@@ -848,9 +896,37 @@ export class StateDO extends DurableObject<Env> {
     return t;
   }
 
-  /** Maps every address changed by a commit after revision base to the transaction that changed it. */
+  /**
+   * Whether the state was deleted after a transaction began, whether or not it was written again since. Rows
+   * inserted later have a larger rowid while the earlier row exists, which holds for an open transaction.
+   */
+  private deletedAfter(t: TxRow): boolean {
+    return (
+      this.sql
+        .exec("SELECT 1 FROM transactions WHERE kind = 'delete' AND rowid > (SELECT rowid FROM transactions WHERE id = ?) LIMIT 1", t.id)
+        .toArray().length > 0
+    );
+  }
+
+  /** The instances that other open transactions reserved, by address, and the transaction holding each. */
+  private reservedByOthers(id: string): Map<string, string> {
+    const rows = this.sql
+      .exec<{ address: string; tx_id: string }>(
+        "SELECT r.address, r.tx_id FROM reservations r JOIN transactions t ON t.id = r.tx_id WHERE r.tx_id != ? AND t.generation = ?",
+        id, this.meta()?.generation ?? 0,
+      )
+      .toArray();
+    return new Map(rows.map((r) => [r.address, r.tx_id]));
+  }
+
+  /**
+   * Maps every address changed by a commit after revision base to the transaction that changed it. Tombstones that
+   * older versions left on a state delete are skipped: a transaction that began before the delete is refused anyway.
+   */
   private committedSince(base: number): Map<string, string> {
-    const rows = this.sql.exec<{ address: string; last_tx: string }>("SELECT address, last_tx FROM instances WHERE last_rev > ?", base).toArray();
+    const rows = this.sql
+      .exec<{ address: string; last_tx: string }>("SELECT address, last_tx FROM instances WHERE last_rev > ? AND last_tx != 'delete'", base)
+      .toArray();
     return new Map(rows.map((r) => [r.address, r.last_tx]));
   }
 
@@ -871,12 +947,16 @@ export class StateDO extends DurableObject<Env> {
           conflicts.push({ address: a, tx_id: c, reason: "committed" });
           continue;
         }
-        const r = this.sql.exec<{ tx_id: string }>("SELECT tx_id FROM reservations WHERE address = ?", a).toArray()[0];
+        // Reservations of transactions that began before the state was deleted do not count: those cannot commit.
+        const r = this.sql
+          .exec<{ tx_id: string }>("SELECT r.tx_id FROM reservations r JOIN transactions t ON t.id = r.tx_id WHERE r.address = ? AND t.generation = ?", a, t.generation)
+          .toArray()[0];
         if (r && r.tx_id !== id) conflicts.push({ address: a, tx_id: r.tx_id, reason: "open" });
       }
       if (conflicts.length) throw new ConflictError("the plan changes resources that other transactions changed or reserved", this.labelled(conflicts));
       this.sql.exec("DELETE FROM reservations WHERE tx_id = ?", id);
-      for (const a of addrs) this.sql.exec("INSERT INTO reservations (address, tx_id) VALUES (?, ?)", a, id);
+      // What is left on these addresses belongs to transactions from before a delete.
+      for (const a of addrs) this.sql.exec("INSERT INTO reservations (address, tx_id) VALUES (?, ?) ON CONFLICT (address) DO UPDATE SET tx_id = excluded.tx_id", a, id);
       t.intent = JSON.stringify(addrs);
       this.log(t, "info", `plan will change ${addrs.length} instances`);
       this.putTx(t);
@@ -1045,39 +1125,83 @@ export class StateDO extends DurableObject<Env> {
     const m = this.meta();
     const headRev = this.head();
     const head = await this.readRevisionState(headRev);
-    if (head && head.lineage !== pending.lineage) {
+    // A transaction that began on an empty state takes the lineage of a state written since, and merges into it by instance.
+    const adopt = head !== null && head.lineage !== pending.lineage && t.base_revision === 0;
+    if (head && head.lineage !== pending.lineage && !adopt) {
       throw new ConflictError(`lineage ${pending.lineage} does not match the state's lineage ${head.lineage}`);
     }
+    const moved = headRev !== t.base_revision;
+    const base = moved ? await this.readRevisionState(t.base_revision) : head;
+    const committed = moved ? this.committedSince(t.base_revision) : new Map<string, string>();
+    const reserved = this.reservedByOthers(id);
+    const intent = t.intent ? new Set(JSON.parse(t.intent) as string[]) : null;
+    const take: string[] = [];
+    // Unplanned changes that are kept; another transaction must not reserve them before the commit is written.
+    const drift: string[] = [];
+    const conflicts: Conflict[] = [];
+    // Unplanned changes that are not kept, for one warning each: kept for what another commit wrote, or for what
+    // another transaction reserved.
+    const keptCommitted: string[] = [];
+    const keptReserved: string[] = [];
+    for (const ch of diff(base, pending)) {
+      const addr = keyAddress(ch.key);
+      const other = committed.get(addr);
+      const holder = reserved.get(addr);
+      const planned = !intent || intent.has(addr);
+      if (planned && other) conflicts.push({ address: addr, tx_id: other, reason: "committed" });
+      // Only a transaction without an intent can change an instance that another one reserved.
+      else if (planned && holder) conflicts.push({ address: addr, tx_id: holder, reason: "open" });
+      else if (planned) take.push(ch.key);
+      else if (other) keptCommitted.push(`${ch.key} (transaction ${other})`);
+      else if (holder) keptReserved.push(`${ch.key} (transaction ${holder})`);
+      else {
+        take.push(ch.key);
+        drift.push(addr);
+      }
+    }
+    if (conflicts.length) {
+      conflicts.sort((a, b) => (a.address < b.address ? -1 : 1));
+      throw new ConflictError("resources in this transaction were changed by other commits", this.labelled(conflicts));
+    }
+    const left = keptCommitted.length + keptReserved.length;
+    if (keptCommitted.length) {
+      this.log(t, "warn", `${listSome(keptCommitted)} changed outside the plan (refresh drift) and were also changed by other commits; keeping the committed versions`);
+    }
+    if (keptReserved.length) {
+      this.log(t, "warn", `${listSome(keptReserved)} changed outside the plan (refresh drift) but are reserved by open transactions; keeping the current versions for them`);
+    }
     let text = pendingRaw;
-    if (headRev !== t.base_revision) {
-      const base = await this.readRevisionState(t.base_revision);
-      const committed = this.committedSince(t.base_revision);
-      const intent = t.intent ? new Set(JSON.parse(t.intent) as string[]) : null;
-      const take: string[] = [];
-      const conflicts: Conflict[] = [];
-      for (const c of diff(base, pending)) {
-        const addr = keyAddress(c.key);
-        const other = committed.get(addr);
-        const planned = !intent || intent.has(addr);
-        if (planned && other) conflicts.push({ address: addr, tx_id: other, reason: "committed" });
-        else if (planned) take.push(c.key);
-        else if (other) this.log(t, "warn", `${c.key} changed outside the plan (refresh drift) and was also changed by transaction ${other}; keeping the committed version`);
-        else take.push(c.key);
-      }
-      if (conflicts.length) {
-        conflicts.sort((a, b) => (a.address < b.address ? -1 : 1));
-        throw new ConflictError("resources in this transaction were changed by other commits", this.labelled(conflicts));
-      }
+    if (moved || left) {
       const merged = applyInstances(head, pending, take);
       merged.version = SUPPORTED_VERSION;
-      merged.lineage = pending.lineage;
+      merged.lineage = head?.lineage ?? pending.lineage;
       merged.terraform_version = pending.terraform_version;
       merged.outputs = mergeOutputs(base, pending, head);
       for (const k of Object.keys(merged)) if (!["version", "terraform_version", "serial", "lineage", "outputs", "resources"].includes(k)) delete merged[k];
       for (const [k, v] of Object.entries(pending)) if (!(k in merged)) merged[k] = v;
       merged.serial = Math.max(pending.serial, head?.serial ?? 0) + 1;
+      // A resource's provider and for_each mode are shared by its instances, so taking one instance may change
+      // others: refuse when that would change one this transaction did not take.
+      const after = instances(merged);
+      const mine = new Set(take);
+      const shared: Conflict[] = [];
+      for (const [k, e] of instances(head)) {
+        const next = after.get(k);
+        if (mine.has(k) || !next || entryFingerprint(next) === entryFingerprint(e)) continue;
+        const addr = keyAddress(k);
+        const other = committed.get(addr);
+        shared.push({ address: addr, tx_id: other ?? reserved.get(addr) ?? "", reason: other || !reserved.has(addr) ? "committed" : "open" });
+      }
+      if (shared.length) {
+        shared.sort((a, b) => (a.address < b.address ? -1 : 1));
+        throw new ConflictError(
+          "this transaction changes the provider or for_each mode of resources whose other instances it does not hold; plan them together, or after the other transactions finish",
+          this.labelled(shared),
+        );
+      }
       text = encodeState(merged);
-      this.log(t, "info", `merged with ${new Set(committed.values()).size} transactions committed since revision ${t.base_revision}`);
+      if (adopt) this.log(t, "info", `the state was created after this transaction began; took its lineage ${head!.lineage}`);
+      if (moved) this.log(t, "info", `merged with ${new Set(committed.values()).size} transactions committed since revision ${t.base_revision}`);
     }
     const prepared = await this.prepare(text);
     const graph = await this.prepareGraph(prepared.state);
@@ -1090,6 +1214,8 @@ export class StateDO extends DurableObject<Env> {
       const l = this.currentLock();
       if (l) throw new LockedError(l.info);
       if (this.openTx(id).intent !== t.intent) throw new HttpError(503, "the transaction changed during the commit; try again");
+      const now = this.reservedByOthers(id);
+      if (drift.some((a) => now.has(a))) throw new HttpError(503, "another transaction reserved an instance this one changed outside its plan; try again");
       this.writeRevision(ref, prepared, graph, t);
       this.sql.exec("DELETE FROM tx_state WHERE tx_id = ?", id);
       this.sql.exec("DELETE FROM reservations WHERE tx_id = ?", id);
@@ -1389,12 +1515,12 @@ export class StateDO extends DurableObject<Env> {
       case "retention.get":
         return json({ policy: this.meta()?.retention ?? null });
       case "retention.set": {
-        const p = (await req.json()) as RetentionPolicy | null;
-        return json(await this.serialize(async () => this.setRetention(p, c, ref)));
+        const body = await jsonBody(req);
+        return json(await this.serialize(async () => this.setRetention(body, c, ref)));
       }
       case "prune": {
-        const policy = (await req.json()) as RetentionPolicy;
-        return json(await this.serialize(() => this.prune(policy, { ref, c })));
+        const body = await jsonBody(req, {});
+        return json(await this.serialize(() => this.pruneNow(body, { ref, c })));
       }
       case "tx.list":
         return json(this.listTransactions(q));
@@ -1605,11 +1731,22 @@ export class StateDO extends DurableObject<Env> {
     return { transactions: rows.map(txView) };
   }
 
-  private async setRetention(p: RetentionPolicy | null, c: Caller, ref: StateRef) {
-    if (p) {
-      const msg = validatePolicy(p);
+  /**
+   * Sets or, with null, removes the state's override of the tenant policy. Fields left out or null follow the
+   * tenant, and the override may not lower the tenant's keep_days.
+   */
+  private async setRetention(body: unknown, c: Caller, ref: StateRef): Promise<{ policy: RetentionPolicy | null }> {
+    if (!this.meta()) throw new HttpError(404, "no such state");
+    let p: RetentionPolicy | null = null;
+    if (body !== null) {
+      const r = parsePolicy(body);
+      if ("error" in r) throw new HttpError(400, r.error);
+      p = r.policy;
+      const tenant = await this.tenantPolicy();
+      const msg = floorError(tenant, p, !c.scoped);
       if (msg) throw new HttpError(400, msg);
     }
+    // Read again: the tenant call above may have let another request in.
     const m = this.meta();
     if (!m) throw new HttpError(404, "no such state");
     this.ctx.storage.transactionSync(() => {
@@ -1617,6 +1754,39 @@ export class StateDO extends DurableObject<Env> {
       this.outbox(ref, c, "state.retention", JSON.stringify(p));
     });
     return { policy: p };
+  }
+
+  private async tenantPolicy(): Promise<RetentionPolicy> {
+    const m = this.meta();
+    return m ? await this.env.TENANT.getByName(m.tenant).retention() : {};
+  }
+
+  /**
+   * The policy this state's revisions are pruned by: the tenant's, with the state's override and then extra over
+   * it. The daily prune and a prune someone asks for both use it.
+   */
+  private statePolicy(tenant: RetentionPolicy, extra: RetentionPolicy = {}): RetentionPolicy {
+    return effectivePolicy(tenant, { ...(this.meta()?.retention ?? {}), ...extra });
+  }
+
+  /**
+   * Prunes now. The fields given replace those of the state's policy for this run only; the tenant's keep_days
+   * stays a floor, and a max_days given may not be less than the keep_days that applies.
+   */
+  private async pruneNow(body: unknown, by: { ref: StateRef; c: Caller }): Promise<{ policy?: RetentionPolicy; deleted: number[] }> {
+    const r = parsePolicy(body ?? {});
+    if ("error" in r) throw new HttpError(400, r.error);
+    const tenant = await this.tenantPolicy();
+    // A key limited to some states is not told the tenant's policy, neither in a refusal nor in the policy that applied.
+    const show = !by.c.scoped;
+    const msg = floorError(tenant, r.policy, show);
+    if (msg) throw new HttpError(400, msg);
+    const policy = this.statePolicy(tenant, r.policy);
+    if (r.policy.max_days != null && policy.max_days !== r.policy.max_days) {
+      throw new HttpError(400, show ? `max_days must not be less than keep_days (${policy.keep_days})` : "max_days must not be less than the keep_days that applies");
+    }
+    const done = await this.prune(policy, by);
+    return show ? { policy, ...done } : done;
   }
 
   // ---- audit outbox ----------------------------------------------------
@@ -1705,8 +1875,9 @@ export class StateDO extends DurableObject<Env> {
     let pruned = false;
     if (m) {
       try {
-        const tenantPolicy = await this.env.TENANT.getByName(m.tenant).retention();
-        await this.serialize(() => this.prune(effectivePolicy(tenantPolicy, m.retention)));
+        // Both policies are read in the same turn of the queue, so that a change that moves protection from the
+        // state's override to the tenant's floor is seen whole or not at all.
+        await this.serialize(async () => this.prune(this.statePolicy(await this.tenantPolicy())));
         pruned = true;
       } catch (e) {
         console.error("retention", e);
@@ -1761,7 +1932,7 @@ export class StateDO extends DurableObject<Env> {
       this.sql.exec(
         `DELETE FROM transactions WHERE status != 'open' AND COALESCE(committed_at, aborted_at, created_at) < ?
            AND NOT EXISTS (SELECT 1 FROM tx_state WHERE tx_state.tx_id = transactions.id)`,
-        now - 400 * DAY,
+        now - HISTORY_DAYS * DAY,
       );
       // Rows of transactions that are gone.
       this.sql.exec("DELETE FROM tx_state WHERE tx_id NOT IN (SELECT id FROM transactions)");
@@ -1771,6 +1942,30 @@ export class StateDO extends DurableObject<Env> {
 }
 
 // ---- helpers -------------------------------------------------------------
+
+/** The first of items, up to about 4 KB of them, and how many more there are. */
+function listSome(items: string[]): string {
+  const shown: string[] = [];
+  let size = 0;
+  for (const i of items) {
+    if (shown.length && size + i.length > 4096) break;
+    shown.push(i.length > 512 ? i.slice(0, 509) + "..." : i);
+    size += i.length + 2;
+  }
+  const more = items.length - shown.length;
+  return `${items.length} ${items.length === 1 ? "instance" : "instances"}: ${shown.join(", ")}${more ? `, and ${more} more` : ""}`;
+}
+
+/** A request's JSON body, or empty if there is none; 400 if it is not JSON. */
+async function jsonBody(req: Request, empty?: unknown): Promise<unknown> {
+  const text = await req.text();
+  if (empty !== undefined && text.trim() === "") return empty;
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new HttpError(400, "the body must be JSON");
+  }
+}
 
 interface InstanceRow {
   key: string;
