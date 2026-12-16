@@ -860,15 +860,27 @@ export class Orchestrator {
    * those projects.
    */
   private async discardPlans(pull: PullRow, names: Set<string> | null, why: string): Promise<void> {
+    // Holds that are settled by now are dropped first, so their plans are discarded below.
+    await this.refreshHeld(pull);
     const runs = this.runs(pull);
     const applying = new Set(runs.filter((r) => r.command === "apply" && ACTIVE.includes(r.status)).map((r) => r.tx_id));
     const applied = new Set(runs.filter((r) => r.command === "apply" && r.status === "succeeded").map((r) => r.tx_id));
     // A held transaction may hold changed resources, for example of an apply from before the server was upgraded,
-    // which the state object may not know was applied: it is never aborted here.
-    const held = new Set(this.heldOf(pull).map((h) => h.tx_id));
+    // which the state object may not know was applied: it is not aborted here. Its plan is discarded once the hold
+    // is dropped with nothing applied.
+    const held = this.heldOf(pull);
+    let marked = false;
     for (const r of runs) {
       if (r.command !== "plan" || (names && !names.has(r.project))) continue;
-      if (r.tx_id && (applying.has(r.tx_id) || applied.has(r.tx_id) || held.has(r.tx_id))) continue;
+      if (r.tx_id && (applying.has(r.tx_id) || applied.has(r.tx_id))) continue;
+      const h = r.tx_id ? held.find((x) => x.tx_id === r.tx_id) : undefined;
+      if (h) {
+        if (!h.discard) {
+          h.discard = why;
+          marked = true;
+        }
+        continue;
+      }
       // Only unfinished plans and plans with changes can hold an open transaction.
       const holds = ACTIVE.includes(r.status) || (r.status === "succeeded" && !!r.summary && (JSON.parse(r.summary) as PlanSummary).instances > 0);
       if (!holds) continue;
@@ -879,6 +891,10 @@ export class Orchestrator {
       r.deadline = null;
       this.putRun(r);
       if (r.tx_id) await this.abortTx(pull, r, r.tx_id, why);
+    }
+    if (marked) {
+      pull.held = JSON.stringify(held);
+      this.savePull(pull);
     }
     for (const r of runs) {
       // Applies that wait for a plan run that is now gone are cancelled too.
@@ -924,7 +940,7 @@ export class Orchestrator {
     const held = JSON.parse(pull.held) as HeldTx[];
     const entry: HeldTx = { tx_id: txId, project: p.name, tenant: this.tenant(), state: p.state, workspace: p.workspace, why };
     const i = held.findIndex((h) => h.tx_id === txId && h.state === p.state && h.workspace === p.workspace);
-    if (i >= 0) held[i] = entry;
+    if (i >= 0) held[i] = held[i]!.discard ? { ...entry, discard: held[i]!.discard } : entry;
     else held.push(entry);
     pull.held = JSON.stringify(held);
     this.savePull(pull);
@@ -987,6 +1003,11 @@ export class Orchestrator {
         if (f !== "fenced") settled = false;
       }
       if (!settled) keep.push(h);
+      // Nothing was applied: a plan that was discarded while it was held is dropped now, which frees what it reserved.
+      else if (h.discard && !(await this.abortHeld(pull, h))) {
+        unknown = true;
+        keep.push(h);
+      }
     }
     if (keep.length !== held.length) {
       pull.held = JSON.stringify(keep);
@@ -996,15 +1017,17 @@ export class Orchestrator {
   }
 
   /**
-   * Apply runs of transaction txId whose token still works though they no
-   * longer report: those that stopped reporting recently, and those that
-   * were running when the server started fencing applies.
+   * Apply runs of transaction txId that may still start its apply, or
+   * whose start the state object must still record: those that stopped
+   * reporting recently with a token that still works, and every one from
+   * before runners asked first, whatever became of it or its token, until
+   * the state object records it as applying.
    */
   private lateRuns(txId: string): RunRow[] {
     return this.sql
       .exec<RunRow>(
-        `SELECT * FROM runs WHERE tx_id = ? AND command = 'apply' AND token_hash IS NOT NULL AND started_at IS NOT NULL
-           AND ((status = 'failed' AND finished_at > ?) OR (status = 'running' AND protocol IS NULL))`,
+        `SELECT * FROM runs WHERE tx_id = ? AND command = 'apply' AND started_at IS NOT NULL
+           AND (protocol IS NULL OR (token_hash IS NOT NULL AND status = 'failed' AND finished_at > ?))`,
         txId, Date.now() - LATE_APPLY,
       )
       .toArray();
@@ -1039,6 +1062,33 @@ export class Orchestrator {
     this.sql.exec("UPDATE runs SET token_hash = NULL WHERE id = ?", r.id);
     r.token_hash = null;
     return other ? "other" : "fenced";
+  }
+
+  /**
+   * Aborts held transaction h, whose plan was discarded while it was held
+   * and which holds nothing applied, and cancels its plan run. Returns
+   * whether the transaction is no longer open; if not, it is tried again.
+   */
+  private async abortHeld(pull: PullRow, h: HeldTx): Promise<boolean> {
+    try {
+      const res = await this.stateCall({ tenant: this.tenant(), state: h.state, workspace: h.workspace }, "POST", `transactions/${encodeURIComponent(h.tx_id)}/abort`, { reason: h.discard });
+      if (!res.ok && res.status !== 404) {
+        console.error("aborting transaction", h.tx_id, res.status, await res.text().catch(() => ""));
+        return false;
+      }
+    } catch (e) {
+      console.error("aborting transaction", h.tx_id, e);
+      return false;
+    }
+    for (const r of this.runs(pull)) {
+      if (r.command !== "plan" || r.tx_id !== h.tx_id || r.status !== "succeeded") continue;
+      r.status = "cancelled";
+      r.error = h.discard ?? null;
+      r.finished_at = Date.now();
+      r.token_hash = null;
+      this.putRun(r);
+    }
+    return true;
   }
 
   /** Takes a transaction off the pull request's list of held transactions. */
@@ -1332,8 +1382,9 @@ export class Orchestrator {
       states: [p.state],
       workspace: p.workspace,
       tx: r.tx_id,
-      // A run that stopped reporting may only finish an apply it started; the state object checks which.
-      ...(r.status === "failed" && r.protocol !== null ? { recoveryOnly: true } : {}),
+      // A run that stopped reporting may only finish an apply it started; the state object checks which. One from before
+      // runners asked first never said whether it started, so the state object takes it as applying its own transaction.
+      ...(r.status === "failed" ? { recoveryOnly: true, ...(r.protocol === null ? { legacyRun: true } : {}) } : {}),
     };
   }
 

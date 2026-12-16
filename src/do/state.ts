@@ -97,6 +97,8 @@ interface Caller {
   boundTx: string | null;
   /** For the token of an apply run that stopped reporting: it may only use a transaction whose apply it started. */
   recoveryOnly: boolean;
+  /** For the token of an apply run from before runners asked first: it may be applying without having said so. */
+  legacyRun: boolean;
 }
 
 interface TxLog {
@@ -245,6 +247,7 @@ export class StateDO extends DurableObject<Env> {
         role,
         boundTx: req.headers.get("x-tg-bound-tx"),
         recoveryOnly: req.headers.get("x-tg-recovery-only") === "1",
+        legacyRun: req.headers.get("x-tg-legacy-run") === "1",
       };
       const [, area, ...rest] = url.pathname.split("/");
       if (area === "backend" && rest.length === 1) return await this.backend(req, url, ref, c, rest[0]!);
@@ -642,7 +645,9 @@ export class StateDO extends DurableObject<Env> {
     if (c.boundTx !== null && c.boundTx !== t.id) throw new HttpError(403, "a run token can only use its own transaction");
     // A run that stopped reporting may finish the apply it started, and nothing else: whether it started one is settled here, not by the orchestrator.
     if (c.recoveryOnly && t.apply_started_by !== c.principal) {
-      throw new HttpError(409, `the run stopped reporting before it started the apply of transaction ${t.id}, so it may no longer use it; nothing was applied`);
+      // A run from before runners asked first never said whether it started; it may be applying its own transaction, unless someone else started an apply in it.
+      if (c.legacyRun && c.boundTx === t.id && t.status === "open" && t.apply_started_by === null) this.adoptLegacy(t, c.principal);
+      else throw new HttpError(409, `the run stopped reporting before it started the apply of transaction ${t.id}, so it may no longer use it; nothing was applied`);
     }
     if (allows(c.role, "apply")) return;
     if (t.owner === null || t.owner !== c.principal) {
@@ -713,14 +718,7 @@ export class StateDO extends DurableObject<Env> {
     let out!: { status: string; applied: "state" | "apply" | null; started_by_run: boolean };
     this.ctx.storage.transactionSync(() => {
       const t = this.getTx(id);
-      if (legacy && t.status === "open" && t.apply_started_at === null) {
-        t.apply_started_at = Date.now();
-        t.apply_started_by = principal;
-        t.frozen = 1;
-        t.attention = "an apply run from before the server was upgraded may have changed resources; commit it or discard it once it ended";
-        this.log(t, "warn", `${principal} was applying when the server was upgraded and may be changing resources; the transaction is kept until someone commits or discards it`);
-        this.putTx(t);
-      }
+      if (legacy && t.status === "open" && t.apply_started_by === null) this.adoptLegacy(t, principal);
       const startedByRun = t.apply_started_by === principal;
       if (t.status === "open" && t.apply_started_at === null) {
         const fenced = JSON.parse(t.fenced ?? "[]") as string[];
@@ -734,6 +732,21 @@ export class StateDO extends DurableObject<Env> {
       out = { status: t.status, applied: t.status === "open" ? this.appliedPart(t) : null, started_by_run: startedByRun };
     });
     return out;
+  }
+
+  /**
+   * Records apply run principal, from before runners asked first, as the one
+   * applying open transaction t, which it may be: also when the upgrade
+   * found state in t but could not tell who wrote it. The transaction is
+   * kept until someone commits or discards it.
+   */
+  private adoptLegacy(t: TxRow, principal: string): void {
+    t.apply_started_at ??= Date.now();
+    t.apply_started_by = principal;
+    t.frozen = 1;
+    t.attention ??= "an apply run from before the server was upgraded may have changed resources; commit it or discard it once it ended";
+    this.log(t, "warn", `${principal} was applying when the server was upgraded and may be changing resources; the transaction is kept until someone commits or discards it`);
+    this.putTx(t);
   }
 
   /** Moves the expiry of an open transaction out by the time-to-live, unless it has none. */
