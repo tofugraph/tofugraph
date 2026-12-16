@@ -64,8 +64,9 @@ than the server takes; the transaction stays open with its state.
 the directory, since it may be the only copy of a state an earlier apply
 wrote: move it somewhere safe first. It applies a saved plan only at the
 state the plan was made for: the backend addresses in the plan must be that
-state's, and the apply is pointed at them whatever `TF_HTTP_ADDRESS` and
-the other backend variables say.
+state's (for the default workspace, either `/TENANT/STATE` or
+`/TENANT/STATE/default`), and the apply is pointed at them whatever
+`TF_HTTP_ADDRESS` and the other backend variables say.
 
 A runner that applied and committed but could not report the result to the
 server exits with code 4. The agent then reports nothing either, since a

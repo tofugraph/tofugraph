@@ -123,6 +123,13 @@ describe("plan file backends", () => {
     expect(() => checkPlanBackend(plan(version), WANT)).toThrow(/names no backend/);
   });
 
+  it("accepts the short address of the default workspace only when the caller lists it", () => {
+    const SHORT = "https://tg.example.com/acme/net";
+    const short = plan(concat([version, field(13, backend("http", config({ address: SHORT, lock_address: SHORT + "/lock", unlock_address: SHORT + "/lock" })))]));
+    expect(() => checkPlanBackend(short, [WANT, { address: SHORT, lock_address: SHORT + "/lock", unlock_address: SHORT + "/lock" }])).not.toThrow();
+    expect(() => checkPlanBackend(short, WANT)).toThrow(/its address is https:\/\/tg\.example\.com\/acme\/net, not https:\/\/tg\.example\.com\/acme\/net\/default/);
+  });
+
   it("refuses plans it could read differently from tofu", () => {
     // A backend named twice would be merged by the protocol buffer reader.
     const twice = plan(concat([version, field(13, backend()), field(13, backend("http", config({ address: "https://evil.example.com/x" })))]));

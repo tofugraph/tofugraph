@@ -380,6 +380,34 @@ describe.skipIf(!BIN)("pull request runs", () => {
     }
   });
 
+  it("applies a saved plan whose backend block uses the documented address without the workspace", { timeout: 90_000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tofugraph-short-"));
+    const cwd = process.cwd();
+    const env = { ...process.env };
+    try {
+      process.env.CHECKPOINT_DISABLE = "1";
+      delete process.env.TF_HTTP_ADDRESS;
+      delete process.env.TF_HTTP_LOCK_ADDRESS;
+      delete process.env.TF_HTTP_UNLOCK_ADDRESS;
+      const short = `${url}/acme/short`;
+      writeFileSync(
+        join(dir, "main.tf"),
+        `terraform {\n  backend "http" {\n    address = "${short}"\n    lock_address = "${short}/lock"\n    unlock_address = "${short}/lock"\n  }\n}\nresource "terraform_data" "a" {\n  input = "x"\n}\n`,
+      );
+      process.chdir(dir);
+      const runner = new Runner({ client: new Client(url, ROOT_KEY), state: { tenant: "acme", state: "short", workspace: "default" } }, BIN!, () => undefined);
+      const tx = (await call("POST", "/api/v1/states/acme/short/default/transactions", ROOT_KEY, {})).json.id as string;
+      await runner.init(tx, () => undefined);
+      await runner.plan(join(dir, "p.tfplan"), [], tx, () => undefined);
+      await runner.apply(join(dir, "p.tfplan"), tx, [], () => undefined);
+      expect((await call("GET", `/api/v1/states/acme/short/default/transactions/${tx}`)).json.status).toBe("committed");
+    } finally {
+      process.chdir(cwd);
+      process.env = env;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("applies a saved plan on a laptop only at its own state, whatever the environment says", { timeout: 120_000 }, async () => {
     const root = mkdtempSync(join(tmpdir(), "tofugraph-local-"));
     try {

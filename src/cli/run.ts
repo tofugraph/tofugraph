@@ -12,7 +12,7 @@ import { accessSync, constants, lstatSync, mkdtempSync, readFileSync, rmSync, un
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
-import { type StateRef, refString } from "../lib/names";
+import { DEFAULT_WORKSPACE, type StateRef, refString } from "../lib/names";
 import { ApiError, type Client, type Connection, UsageError, apiStatePath, backendAddress, backendConfig, statePath } from "./client";
 import { checkPlanBackend } from "./planfile";
 
@@ -108,6 +108,19 @@ export class Runner {
   addresses(): { address: string; lock_address: string; unlock_address: string } {
     const address = this.client.url + statePath(this.state);
     return { address, lock_address: address + "/lock", unlock_address: address + "/lock" };
+  }
+
+  /**
+   * Every spelling of the state's backend addresses on this server: the server takes /TENANT/STATE for the default
+   * workspace as well as /TENANT/STATE/default, and the documented backend block uses the short one.
+   */
+  acceptedAddresses(): { address: string; lock_address: string; unlock_address: string }[] {
+    const all = [this.addresses()];
+    if (this.state.workspace === DEFAULT_WORKSPACE) {
+      const address = `${this.client.url}/${encodeURIComponent(this.state.tenant)}/${encodeURIComponent(this.state.state)}`;
+      all.push({ address, lock_address: address + "/lock", unlock_address: address + "/lock" });
+    }
+    return all;
   }
 
   /**
@@ -220,7 +233,7 @@ export class Runner {
     // key goes to them. Whoever made the plan, it must name this state, and an address it leaves out comes from the
     // environment, which apply sets to this state's addresses whatever it held before.
     try {
-      checkPlanBackend(readFileSync(planPath), this.addresses(), this.addresses());
+      checkPlanBackend(readFileSync(planPath), this.acceptedAddresses(), this.addresses());
     } catch (e) {
       throw new Error(`${(e as Error).message}; nothing was applied`);
     }

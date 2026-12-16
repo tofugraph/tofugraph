@@ -291,11 +291,13 @@ type Addresses = { address: string; lock_address: string; unlock_address: string
 
 /**
  * Checks that a saved plan's backend is the http backend at exactly the given addresses, with no password, headers
- * or switched-off certificate checks of its own. An address the plan leaves out is read from the environment when
- * the plan is applied: fromEnv gives the addresses the environment will hold then. Throws an error that says what
- * differs.
+ * or switched-off certificate checks of its own. want may list several spellings of the same state's addresses,
+ * such as with and without the default workspace; each address must be one of them. An address the plan leaves out
+ * is read from the environment when the plan is applied: fromEnv gives the addresses the environment will hold then.
+ * Throws an error that says what differs.
  */
-export function checkPlanBackend(planFile: Uint8Array, want: Addresses, fromEnv?: Addresses): void {
+export function checkPlanBackend(planFile: Uint8Array, want: Addresses | Addresses[], fromEnv?: Addresses): void {
+  const wants = Array.isArray(want) ? want : [want];
   const be = planBackend(planFile);
   const problems: string[] = [];
   if (be.type !== "http") problems.push(`it uses the ${be.type || "unnamed"} backend`);
@@ -303,7 +305,7 @@ export function checkPlanBackend(planFile: Uint8Array, want: Addresses, fromEnv?
     for (const k of ["address", "lock_address", "unlock_address"] as const) {
       const set = be.config[k];
       const got = set === null || set === undefined ? fromEnv?.[k] : set;
-      if (got !== want[k]) problems.push(`its ${k} is ${typeof got === "string" ? got : "not set"}, not ${want[k]}`);
+      if (!wants.some((w) => w[k] === got)) problems.push(`its ${k} is ${typeof got === "string" ? got : "not set"}, not ${wants.map((w) => w[k]).join(" or ")}`);
     }
     if (be.config.password !== null && be.config.password !== undefined) problems.push("it sets a password");
     const headers = be.config.headers;
