@@ -90,11 +90,22 @@ export function migrateOrchestration(sql: SqlStorage): Set<string> {
   // A delivery tried before the server recorded whether an attempt moved the pull request may have moved it: it plans
   // afresh when it is tried again, as it did before.
   if (added.has("events.moved")) sql.exec("UPDATE events SET moved = 1 WHERE attempts > 0");
+  // A run that waits, bound to its App and installation, by a server from before attempts were counted, may have
+  // started its workflow: it was bound before the request was sent. That counts as an attempt, so its workflow may
+  // claim it.
+  if (added.has("runs.dispatch_tries")) {
+    sql.exec("UPDATE runs SET dispatch_tries = 1 WHERE executor = 'actions' AND status = 'waiting' AND installation IS NOT NULL");
+  }
   // A pull request recorded as merged or closed had its close handled, as the server before this one took it, unless
   // that server was still trying it again.
   if (added.has("pulls.close_handled")) {
     const pending = sql.exec<{ name: string }>("PRAGMA table_info(pulls)").toArray().some((c) => c.name === "close_at");
-    sql.exec(`UPDATE pulls SET close_handled = state WHERE state IN ('merged', 'closed')${pending ? " AND close_at IS NULL" : ""}`);
+    // Nor is one whose close is still queued as a delivery to try again.
+    sql.exec(
+      `UPDATE pulls SET close_handled = state WHERE state IN ('merged', 'closed')${pending ? " AND close_at IS NULL" : ""}
+         AND NOT EXISTS (SELECT 1 FROM events e WHERE e.key = pulls.repo || '#' || pulls.number AND e.name = 'pull_request'
+           AND json_extract(e.payload, '$.action') = 'closed')`,
+    );
   }
   // How long a workflow may claim its run was told by deadline alone. A run whose workflow was confirmed, or whose last
   // attempt was sent, keeps that time. One that waits to be tried again, or for its pull request's applies, may have
@@ -108,10 +119,21 @@ export function migrateOrchestration(sql: SqlStorage): Set<string> {
   }
   // A build that kept the head an apply comment was first read at on its delivery's queued event: the heads of the
   // deliveries still queued are kept as every head is now, so that an attempt after the upgrade applies no other.
+  // That head is the first one the comment was read at: a build after it that kept heads apart, and did not read it,
+  // recorded the head of a later attempt, which no one approved.
   if (sql.exec<{ name: string }>("PRAGMA table_info(events)").toArray().some((c) => c.name === "head")) {
-    sql.exec("INSERT OR IGNORE INTO comment_heads (delivery, head, at) SELECT delivery, head, received_at FROM events WHERE head IS NOT NULL");
+    sql.exec(
+      `INSERT INTO comment_heads (delivery, head, at) SELECT delivery, head, received_at FROM events WHERE head IS NOT NULL
+         ON CONFLICT (delivery) DO UPDATE SET head = excluded.head`,
+    );
     sql.exec("UPDATE events SET head = NULL WHERE head IS NOT NULL");
   }
+  // A close queued by a build that adopted the closes its predecessor was trying again, before such closes were marked:
+  // it is taken only as GitHub says the pull request is now, as closes adopted since are (see closed).
+  sql.exec(
+    `UPDATE events SET payload = json_set(payload, '$.pull_request.adopted', json('true'))
+       WHERE delivery LIKE 'close-%' AND name = 'pull_request' AND json_extract(payload, '$.pull_request.adopted') IS NULL`,
+  );
   // The state a run is on, so that runs can be listed by state without reading each run.
   sql.exec("UPDATE runs SET state = json_extract(project_json, '$.state') WHERE state IS NULL");
   sql.exec("CREATE INDEX IF NOT EXISTS runs_by_state ON runs (state, created_at)");
