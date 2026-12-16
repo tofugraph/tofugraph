@@ -148,6 +148,23 @@ describe("state integrity", () => {
     for (const t of [t1, t2]) expect((await call("GET", S("empty", `/transactions/${t}`))).json.base_revision).toBe(0);
   });
 
+  it("starts and commits the apply of the second of two plans made on an empty state", async () => {
+    const t1 = await begin("empty-apply", ["a"]);
+    const t2 = await begin("empty-apply", ["b"]);
+    expect((await call("POST", S("empty-apply", `/transactions/${t1}/applying`), {})).status).toBe(200);
+    await write("empty-apply", t1, stateFile(1, { a: "a1" }, "first"));
+    expect((await commit("empty-apply", t1)).status).toBe(200);
+    // The second plan's apply makes up a lineage of its own, as tofu does for a new state, and takes the first one's.
+    const applying = await call("POST", S("empty-apply", `/transactions/${t2}/applying`), {});
+    expect(applying.status, applying.text).toBe(200);
+    await write("empty-apply", t2, stateFile(1, { b: "b1" }, "second"));
+    const c2 = await commit("empty-apply", t2);
+    expect(c2.status, c2.text).toBe(200);
+    const state = (await call("GET", "/acme/empty-apply")).json;
+    expect(values(state)).toEqual({ a: "a1", b: "b1" });
+    expect(state.lineage).toBe("first");
+  });
+
   it("refuses a commit that changes the provider of instances another transaction holds", async () => {
     const P = 'provider["terraform.io/builtin/terraform"]';
     const file = (serial: number, provider: string, xs: string[]) => ({

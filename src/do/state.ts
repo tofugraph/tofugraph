@@ -737,10 +737,12 @@ export class StateDO extends DurableObject<Env> {
 
   /**
    * Refuses a transaction whose state was replaced by one with another
-   * lineage after it began, or written for the first time: the state its
-   * apply would write could not be committed.
+   * lineage after it began: the state its apply would write could not be
+   * committed. A transaction that began on an empty state takes the lineage
+   * of a state written since when it commits, so it may start its apply.
    */
   private sameLineage(t: TxRow): void {
+    if (t.base_revision === 0) return;
     const lineageAt = (n: number) => (n ? (this.sql.exec<{ lineage: string }>("SELECT lineage FROM revisions WHERE number = ?", n).toArray()[0]?.lineage ?? null) : null);
     const base = lineageAt(t.base_revision);
     const head = lineageAt(this.head());
