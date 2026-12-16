@@ -158,7 +158,9 @@ projects:
   teams and the requirements are checked again. The claim is refused if
   that branch is no longer the default once the file is read, or if the
   pull request got a new head, or was closed or merged, while the
-  requirements were checked. A change to the
+  requirements were checked. The default branch is read again after the
+  requirements too, and the claim is refused if it changed, or if its file
+  no longer gives the settings the apply was approved under. A change to the
   tenant's settings while a comment or merge is checked refuses it, even
   if the settings were changed back.
 - On merge, the file is also read at the commit the merge made, and on the
@@ -224,6 +226,10 @@ apply requirements:
 - `checks`: every other commit status and check run passed. Tofugraph's own
   statuses are left out.
 
+An apply comment applies the head it was first read at. If handling it
+fails and it is tried again after a push, it is refused: comment again to
+apply the new head.
+
 Comments on pull requests from forks are ignored.
 
 ## What happens
@@ -261,7 +267,9 @@ runs. A run fails when:
 
 - its workflow does not start within 15 minutes, or GitHub confirms none
   of 6 attempts to start it and no workflow claims it within 15 minutes of
-  the last;
+  the last. A workflow that any attempt started may claim the run for 15
+  minutes after the latest attempt, also while the run waits for the pull
+  request's apply, and never after;
 - it is for an agent, and no agent that covers the repository claims it
   within 15 minutes (the Worker variable `TOFUGRAPH_CLAIM_TIMEOUT_SECONDS`
   changes this). While every slot of such an agent is taken by runs in

@@ -102,6 +102,8 @@ dispatch that was cut short is picked up by the alarm, and a delivery that
 is handled again after it queued its runs, whether tried again or sent
 again, only shows them. The plans that a comment's new head gets are not
 the comment's own: a comment tried again after them still runs its command.
+An apply comment records the head it was first read at, and when it is
+tried again after a push it is refused rather than applying the new head.
 A plan that waits for a pull request's apply is started when that apply
 ends only if it was never sent; one whose dispatch is to be tried again,
 or whose last attempt's workflow may still claim it, is left to the alarm,
@@ -110,8 +112,11 @@ attempts are all sent is never sent again; once its last workflow had its
 time to claim it, it fails, even when GitHub cannot be asked then. A request
 whose answer was lost may have started the workflow anyway: that workflow
 can still claim the run, and of two workflows started for one run the first
-to claim it runs it. After the last attempt, a workflow it started has the
-full claim time. A workflow that ends
+to claim it runs it. A workflow may claim its run for the claim time after
+the latest attempt, also while the run waits to be tried again or for the
+pull request's applies; this is kept apart from when the run is tried
+again, and a claim after it is refused even before the alarm ends the run.
+After the last attempt, a workflow it started has the full claim time. A workflow that ends
 without claiming its run ends the run only when it was the only one started
 for it; otherwise the claim deadline does. A run is bound to the App and
 installation of its first attempt: if they change before it is sent again,

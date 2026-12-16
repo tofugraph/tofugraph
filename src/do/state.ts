@@ -261,6 +261,10 @@ export class StateDO extends DurableObject<Env> {
         const cut = Math.max(last?.base_revision ?? 0, tomb === null ? 0 : tomb - 1);
         this.sql.exec("DELETE FROM reservations WHERE tx_id IN (SELECT id FROM transactions WHERE generation = -1)");
         if (last || tomb !== null) this.sql.exec("DELETE FROM instances WHERE deleted = 1 AND (last_tx = 'delete' OR last_rev <= ?)", cut);
+        // A state that is deleted now holds nothing a new transaction can conflict with, whatever the delete left
+        // behind: an older delete may have left no tombstones and no record, such as one of a state with outputs
+        // only, while tombstones of earlier applies stayed.
+        if (this.meta()?.deleted) for (const t of ["instances", "edges", "outputs"]) this.sql.exec(`DELETE FROM ${t}`);
         this.sql.exec("INSERT INTO migrations (name, at) VALUES ('generations', ?)", Date.now());
       }
     });

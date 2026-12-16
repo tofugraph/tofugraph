@@ -196,6 +196,41 @@ describe("an upgrade", () => {
     expect(commit.json.deleted).toBe(true);
   });
 
+  it("forgets what a state deleted before generations held, also when the delete left no record and no tombstones", async () => {
+    await mf?.dispose();
+    const dir = mkdtempSync(join(tmpdir(), "tofugraph-upgrade-"));
+    ({ mf, url } = await startServer({}, 0, dir));
+    expect((await call("POST", "/api/v1/tenants", ROOT_KEY, { name: "acme" })).status).toBe(201);
+    const applier = (await call("POST", "/api/v1/tenants/acme/keys", ROOT_KEY, { name: "applier", role: "applier" })).json.secret as string;
+    expect((await call("POST", "/acme/g", applier, stateFile(1, "a1"))).status).toBe(200);
+    expect((await call("POST", "/acme/g", applier, stateFile(2, "a2"))).status).toBe(200);
+    const S = "/api/v1/states/acme/g/default";
+    const old = (await call("POST", `${S}/transactions`, applier, {})).json.id as string;
+    expect((await call("PUT", `${S}/transactions/${old}/intent`, applier, { addresses: ["terraform_data.a"] })).status).toBe(200);
+    await mf!.dispose();
+    mf = null;
+
+    // An apply removed terraform_data.a, leaving the state with outputs only, and a server from before generations
+    // then deleted the state: that delete left no tombstone, and the history cleanup has since removed its record.
+    // The older transaction kept the tombstone the apply left.
+    onStateFile(old, (db) => {
+      db.exec("UPDATE instances SET deleted = 1, last_rev = 3, last_tx = 'applied' WHERE deleted = 0");
+      db.exec("DELETE FROM edges; DELETE FROM outputs");
+      db.exec(`UPDATE meta SET data = json_remove(json_set(data, '$.deleted', json('true'), '$.revision', 4, '$.resources', 0, '$.instances', 0), '$.generation')`);
+      db.prepare("UPDATE transactions SET created_at = ? WHERE id = ?").run(Date.now() - 401 * DAY, old);
+      db.exec("ALTER TABLE transactions DROP COLUMN generation");
+      db.exec("DROP TABLE migrations");
+    }, dir);
+
+    ({ mf, url } = await startServer({}, 0, dir));
+    // A transaction that starts the deleted state over is not held up by what the state held before.
+    const fresh = (await call("POST", `${S}/transactions`, applier, {})).json.id as string;
+    const intent = await call("PUT", `${S}/transactions/${fresh}/intent`, applier, { addresses: ["terraform_data.a"] });
+    expect(intent.status, intent.text).toBe(200);
+    const commit = await call("POST", `${S}/transactions/${old}/commit`, applier, {});
+    expect(commit.status, commit.text).toBe(409);
+  });
+
   it("ends transactions older than a delete's record is kept, when nothing else tells whether the state was deleted since", async () => {
     await mf?.dispose();
     const dir = mkdtempSync(join(tmpdir(), "tofugraph-upgrade-"));

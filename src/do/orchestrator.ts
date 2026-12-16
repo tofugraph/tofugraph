@@ -72,6 +72,8 @@ const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["runs", "installation", "TEXT"],
   ["runs", "delivery", "TEXT"],
   ["events", "moved", "INTEGER NOT NULL DEFAULT 0"],
+  ["events", "head", "TEXT"],
+  ["runs", "claim_by", "INTEGER"],
 ];
 
 /** Adds the columns that are missing. Returns them, as "table.column". */
@@ -87,6 +89,16 @@ export function migrateOrchestration(sql: SqlStorage): Set<string> {
   // A delivery tried before the server recorded whether an attempt moved the pull request may have moved it: it plans
   // afresh when it is tried again, as it did before.
   if (added.has("events.moved")) sql.exec("UPDATE events SET moved = 1 WHERE attempts > 0");
+  // How long a workflow may claim its run was told by deadline alone. A run whose workflow was confirmed, or whose last
+  // attempt was sent, keeps that time. One that waits to be tried again, or for its pull request's applies, may have
+  // started a workflow at any of its attempts: that workflow has a whole claim time from now.
+  if (added.has("runs.claim_by")) {
+    sql.exec(
+      `UPDATE runs SET claim_by = CASE WHEN status = 'dispatched' OR dispatch_tries >= ? THEN COALESCE(deadline, ?) ELSE ? END
+         WHERE executor = 'actions' AND status IN ('waiting', 'dispatched')`,
+      DISPATCH_TRIES, Date.now() + CLAIM_TIMEOUT, Date.now() + CLAIM_TIMEOUT,
+    );
+  }
   // The state a run is on, so that runs can be listed by state without reading each run.
   sql.exec("UPDATE runs SET state = json_extract(project_json, '$.state') WHERE state IS NULL");
   sql.exec("CREATE INDEX IF NOT EXISTS runs_by_state ON runs (state, created_at)");
@@ -234,6 +246,12 @@ export interface RunRow {
    * failed. While the run is waiting, deadline is when it is tried again.
    */
   dispatch_tries: number;
+  /**
+   * For a run handed to GitHub Actions, until when a workflow that an attempt started may claim it: the claim time
+   * after the latest attempt was sent. Unlike deadline, it does not change while the run waits to be tried again or
+   * for the pull request's applies, and it holds without the alarm.
+   */
+  claim_by: number | null;
   /** How often checking again whether an apply may still start could not ask GitHub. */
   gate_tries: number;
   /** The webhook delivery whose handling queued the run; null for runs queued otherwise, or before it was recorded. */
@@ -1149,6 +1167,11 @@ export class Orchestrator {
     const gh = await this.gh(installation);
     const pr = await gh.json<PullPayload & { mergeable: boolean | null }>("GET", `/repos/${repo.full_name}/pulls/${number}`);
     if (pr.state !== "open") return;
+    // An apply comment approves the head it was first read at: an attempt tried again after a push does not apply
+    // the new head, which no one approved by this comment.
+    if (!("error" in parsed) && parsed.command.name === "apply" && this.delivery) {
+      this.sql.exec("UPDATE events SET head = COALESCE(head, ?) WHERE delivery = ?", pr.head.sha, this.delivery);
+    }
     const known = this.pull(repo.full_name, number);
     const fresh = !known || known.head_sha !== pr.head.sha;
     // Open now, but recorded as closed: it was reopened and the reopen was not handled yet. It is handled here,
@@ -1251,6 +1274,8 @@ export class Orchestrator {
       return;
     }
     // apply
+    const approved = this.delivery ? (this.sql.exec<{ head: string | null }>("SELECT head FROM events WHERE delivery = ?", this.delivery).toArray()[0]?.head ?? null) : null;
+    if (approved !== null && approved !== pull.head_sha) return refuse(`a commit was pushed after this comment was first read at ${approved.slice(0, 7)}; comment again to apply ${pull.head_sha.slice(0, 7)}.`);
     if (cfg.apply === "on_merge") return refuse("this repository applies when the pull request is merged.");
     const refusal = this.applyRefusal(pull, cfg, selected.projects);
     if (refusal) return refuse(refusal);
@@ -1400,16 +1425,16 @@ export class Orchestrator {
     this.sql.exec("INSERT OR IGNORE INTO run_states (state) VALUES (?)", r.state ?? (JSON.parse(r.project_json) as Project).state);
     this.sql.exec(
       `INSERT INTO runs (id, repo, number, project, project_json, command, executor, status, sha, tx_id, token_hash, deadline, gh_run_id, agent, idle_at, log_url,
-         summary, output, error, actor, created_at, started_at, finished_at, plan_sha256, state, dispatch_tries, protocol, policy, gate_tries, installation, delivery)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         summary, output, error, actor, created_at, started_at, finished_at, plan_sha256, state, dispatch_tries, protocol, policy, gate_tries, installation, delivery, claim_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET status = excluded.status, tx_id = excluded.tx_id, token_hash = excluded.token_hash, deadline = excluded.deadline,
          gh_run_id = excluded.gh_run_id, agent = excluded.agent, idle_at = excluded.idle_at, log_url = excluded.log_url, summary = excluded.summary, output = excluded.output, error = excluded.error,
          started_at = excluded.started_at, finished_at = excluded.finished_at, plan_sha256 = excluded.plan_sha256, dispatch_tries = excluded.dispatch_tries, protocol = excluded.protocol,
-         gate_tries = excluded.gate_tries, installation = excluded.installation`,
+         gate_tries = excluded.gate_tries, installation = excluded.installation, claim_by = excluded.claim_by`,
       r.id, r.repo, r.number, r.project, r.project_json, r.command, r.executor, r.status, r.sha, r.tx_id, r.token_hash, r.deadline, r.gh_run_id,
       r.agent, r.idle_at ?? null, r.log_url, r.summary, r.output, r.error, r.actor, r.created_at, r.started_at, r.finished_at, r.plan_sha256 ?? null,
       r.state ?? (JSON.parse(r.project_json) as Project).state, r.dispatch_tries ?? 0, r.protocol ?? null, r.policy ?? null, r.gate_tries ?? 0, r.installation ?? null,
-      r.delivery ?? null,
+      r.delivery ?? null, r.claim_by ?? null,
     );
     // Plans wait for the pull request's applies without a deadline. Once the last apply ends, however it ends, they
     // are due at once, in the same step: should this object stop before it dispatches them, the alarm does.
@@ -1477,6 +1502,7 @@ export class Orchestrator {
       policy,
       installation: null,
       delivery: this.commentRefresh ? null : this.delivery,
+      claim_by: null,
     };
   }
 
@@ -1568,8 +1594,9 @@ export class Orchestrator {
     const tries = (r.dispatch_tries ?? 0) + 1;
     r.status = "waiting";
     r.dispatch_tries = tries;
-    // After the last attempt, a workflow that it started has the whole claim time.
-    r.deadline = Date.now() + (tries === DISPATCH_TRIES ? this.claimTimeout() : this.retryDelay(tries));
+    // A workflow that this attempt starts has the whole claim time; after the last attempt, the run waits for no more.
+    r.claim_by = Date.now() + this.claimTimeout();
+    r.deadline = tries === DISPATCH_TRIES ? r.claim_by : Date.now() + this.retryDelay(tries);
     this.putRun(r);
     this.armAlarm();
     let branch = pull.default_branch ?? "the default branch";
@@ -1597,6 +1624,7 @@ export class Orchestrator {
     }
     r.status = "dispatched";
     r.deadline = Date.now() + this.claimTimeout();
+    r.claim_by = r.deadline;
     this.putRun(r);
   }
 
@@ -1653,7 +1681,7 @@ export class Orchestrator {
    * A comment applies an open pull request and a merge a merged one, and the apply mode, pinned with those
    * settings, says which one this was. Throws when GitHub cannot be asked.
    */
-  private async applyGate(pull: PullRow, r: RunRow, claiming = false): Promise<string | null> {
+  private async applyGate(pull: PullRow, r: RunRow, claiming = false, branch: string | null = null): Promise<string | null> {
     if (pull.state !== "open" && pull.state !== "merged") return "the pull request was closed without being merged.";
     if (pull.head_sha !== r.sha) return "a newer commit was pushed.";
     const cfg = this.config(pull);
@@ -1694,8 +1722,19 @@ export class Orchestrator {
     if (pull.state === "open" && live.state !== "open") return "the pull request was closed without being merged.";
     // A pull request taken as mergeable while GitHub was still working it out is not, once GitHub says it has conflicts.
     if (pull.state === "open" && require.includes("mergeable") && live.mergeable === false) return "The pull request has merge conflicts.";
+    // So can the default branch: the run applies only under its settings as they are now, read last, and a claim
+    // only from the workflow of the branch it checked, if that is still the default once they are read.
+    let now: StoredConfig;
+    try {
+      const policy = await this.defaultBranchPolicy(gh, pull, branch);
+      if (branch !== null && (await this.defaultBranch(pull)) !== branch) return "the repository's default branch changed while the run was claimed; run the command again.";
+      now = { ...cfg, runner: policy.runner, apply: policy.apply, require: [...new Set([...policy.require, ...cfg.require])], base_require: policy.require };
+    } catch (e) {
+      if (!(e instanceof ConfigError)) throw e;
+      return `${e.message}.`;
+    }
     // The tenant's settings can change while GitHub is asked, even and back; what was checked must be what applies.
-    return this.settingsGeneration !== generation || (await this.policyDigest(cfg)) !== r.policy ? changed : null;
+    return this.settingsGeneration !== generation || (await this.policyDigest(now)) !== r.policy ? changed : null;
   }
 
   /**
@@ -2148,14 +2187,24 @@ export class Orchestrator {
     return Number.isFinite(s) && s > 0 ? s * 1000 : CLAIM_TIMEOUT;
   }
 
+  /** The claim time, in words. */
+  private claimWait(): string {
+    const t = this.claimTimeout();
+    return t >= MIN ? `${Math.round(t / MIN)} minutes` : `${Math.round(t / 1000)} seconds`;
+  }
+
   private claimable(id: string, executor: string): RunRow {
     const r = this.getRun(id);
     if (!r) throw new HttpError(404, "no such run");
     if (r.executor !== executor) throw new HttpError(409, `run ${id} is for ${r.executor === "agent" ? "a self-hosted agent" : "GitHub Actions"}`);
-    // A run that waits to start its workflow again after a failed request may have started one anyway: that
-    // workflow may claim it, and the first claim wins.
-    const sent = r.status === "waiting" && executor === "actions" && r.deadline !== null && (r.dispatch_tries ?? 0) > 0;
+    // A run that waits to start its workflow again after a failed request, or that waits for the pull request's
+    // applies after one, may have started one anyway: that workflow may claim it, and the first claim wins.
+    const sent = r.status === "waiting" && executor === "actions" && (r.dispatch_tries ?? 0) > 0;
     if (r.status !== "dispatched" && !sent) throw new HttpError(409, `run ${id} is ${r.status}`);
+    // Once the claim time after the latest attempt is up, no workflow claims the run, even before the alarm ends it.
+    if (executor === "actions" && r.claim_by !== null && r.claim_by <= Date.now()) {
+      throw new HttpError(409, `run ${id} was not claimed in time: a workflow has ${this.claimWait()} to claim its run`);
+    }
     return r;
   }
 
@@ -2226,7 +2275,7 @@ export class Orchestrator {
       // claims the run later, after any of them may have changed.
       if (!refusal && r.command === "apply") {
         try {
-          refusal = await this.applyGate(pull, r, true);
+          refusal = await this.applyGate(pull, r, true, branch);
         } catch (e) {
           refusal = `checking whether it may still apply failed: ${(e as Error).message}.`;
         }
@@ -2679,8 +2728,7 @@ export class Orchestrator {
           this.putRun(r);
           continue;
         }
-        const t = this.claimTimeout();
-        const wait = t >= MIN ? `${Math.round(t / MIN)} minutes` : `${Math.round(t / 1000)} seconds`;
+        const wait = this.claimWait();
         const why =
           r.status === "dispatched"
             ? r.executor === "agent"

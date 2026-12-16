@@ -211,6 +211,55 @@ describe("pull request settings", () => {
     await until("#32 released", async () => (await h.api<{ transactions: unknown[] }>("GET", "/api/v1/states/acme/app/default/transactions?status=open", h.adminKey)).body.transactions.length === 0);
   });
 
+  it("starts an apply only if the default branch did not change while its claim was checked", async () => {
+    await opened(35, "p35");
+    const seen = gh.dispatches.length;
+    await say(35, "tofugraph apply");
+    const d = await until("the apply's dispatch", async () => gh.dispatches[seen]);
+    // The default branch adds the checks requirement while the claim reads alice's access.
+    let during: (() => void) | null = () => void gh.configs.set("main", WITH_CHECKS);
+    gh.onRequest = (m, path) => {
+      if (during && m === "GET" && path === "/repos/acme/infra/collaborators/alice/permission") {
+        const f = during;
+        during = null;
+        f();
+      }
+    };
+    try {
+      const { id, res } = await claimAs(d);
+      expect(during).toBeNull();
+      expect(res.status).toBe(403);
+      expect(((await res.json()) as { error: string }).error).toBe("how this pull request applies changed after the apply was approved; comment `tofugraph apply` again.");
+      expect((await h.runsOf(35)).find((r) => r.id === id)).toMatchObject({ status: "failed" });
+    } finally {
+      gh.onRequest = () => undefined;
+      gh.configs.delete("main");
+    }
+    await close(35);
+    // Or when another branch becomes the default meanwhile.
+    await opened(36, "p36");
+    const next = gh.dispatches.length;
+    await say(36, "tofugraph apply");
+    const d36 = await until("the apply's dispatch", async () => gh.dispatches[next]);
+    during = () => void (gh.repo.default_branch = "trunk");
+    gh.onRequest = (m, path) => {
+      if (during && m === "GET" && path === "/repos/acme/infra/collaborators/alice/permission") {
+        const f = during;
+        during = null;
+        f();
+      }
+    };
+    try {
+      const { res } = await claimAs(d36);
+      expect(during).toBeNull();
+      expect(((await res.json()) as { error: string }).error).toBe("the repository's default branch changed while the run was claimed; run the command again.");
+    } finally {
+      gh.onRequest = () => undefined;
+      gh.repo.default_branch = "main";
+    }
+    await close(36);
+  });
+
   it("starts an apply only while the default branch still says how it applies", async () => {
     await opened(6, "p6");
     const seen = gh.dispatches.length;

@@ -95,7 +95,10 @@ before the last delete it has a record of the same way, and also those
 that began more than 400 days before the upgrade: that version removed a
 delete's record 400 days after the delete, so a delete after such a
 transaction began may have left nothing to tell by. A transaction that a
-version counting deletes placed after the last delete stays.
+version counting deletes placed after the last delete stays. A state that
+is deleted at the upgrade keeps nothing of what it held, tombstones of
+earlier applies included, so a transaction that starts it over conflicts
+with none of them.
 
 ## Interplay with plain runs
 
