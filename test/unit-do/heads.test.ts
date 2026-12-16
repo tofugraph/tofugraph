@@ -55,11 +55,27 @@ describe("a push whose handling stopped after its head was recorded", () => {
   });
 
   it("plans what the head changes when someone comments, under settings that do not name the head", async () => {
-    const { t, planned } = handledInPart(13, settings());
+    const { t, aborted, planned } = handledInPart(13, settings());
     t.o.permission = async () => "write";
     t.o.runRefusal = () => null;
     await t.o.comment(1, repo, 13, "alice", parseCommand("tofugraph plan"));
     expect(planned).toEqual([["db"]]);
+    // The plan of app, which the head no longer lists, is discarded with what it reserved.
+    expect(aborted).toEqual(["T13"]);
+    expect(JSON.parse(pullRow(t, 13).projects)).toEqual(["db"]);
+  });
+
+  it("discards the earlier head's plans when someone comments before its event comes again", async () => {
+    const { t, aborted, planned } = handledInPart(15, settings("s1"));
+    t.o.permission = async () => "write";
+    t.o.runRefusal = () => null;
+    // An apply of app that runs is kept, with its plan.
+    addRun(t, { id: "a15", number: 15, project: "app", command: "apply", status: "running", tx: "T15" });
+    addRun(t, { id: "q15", number: 15, project: "db", command: "plan", status: "succeeded", tx: "U15", changes: 1 });
+    await t.o.comment(1, repo, 15, "alice", parseCommand("tofugraph plan"));
+    expect(aborted).toEqual(["U15"]);
+    expect(planned).toEqual([["db"]]);
+    expect((t.db.prepare("SELECT status FROM runs WHERE id = 'p15'").get() as { status: string }).status).toBe("succeeded");
   });
 });
 

@@ -251,6 +251,7 @@ describe("a merge whose applies were recorded", () => {
 describe("closes recorded by the server before the one that records them as handled", () => {
   it("are handled, except one that server was still trying again", async () => {
     const { t } = withAborts();
+    t.db.exec("DROP TABLE repairs");
     t.db.exec("ALTER TABLE pulls DROP COLUMN close_handled");
     t.db.exec("ALTER TABLE pulls ADD COLUMN close_at INTEGER");
     addPull(t, 15, "s1");
@@ -267,5 +268,102 @@ describe("closes recorded by the server before the one that records them as hand
     expect(pullRow(t, 15)).toMatchObject({ close_handled: "merged" });
     expect(pullRow(t, 16)).toMatchObject({ close_handled: null });
     expect(pullRow(t, 17)).toMatchObject({ close_handled: null });
+  });
+});
+
+/** The audit table of the tenant object, which the orchestrator shares. */
+const AUDIT = `CREATE TABLE audit (seq INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER NOT NULL, actor TEXT NOT NULL,
+  action TEXT NOT NULL, target TEXT NOT NULL, detail TEXT NOT NULL)`;
+
+/** Pull request number, merged at s1 in a repository that applies on merge, with a plan of app in tx. */
+async function mergedOnMerge(t: OrchDb, number: number, tx: string) {
+  const app = { name: "app", dir: "infra/app", state: "app", workspace: "default" };
+  const stored = { apply: "on_merge", runner: "actions", require: [], base_require: [], policy: 1, projects: [app], sha: "s1" };
+  addPull(t, number, "s1");
+  t.db.prepare(`UPDATE pulls SET state = 'merged', projects = '["app"]', config = ? WHERE number = ?`).run(JSON.stringify(stored), number);
+  addRun(t, { id: `p${number}`, number, project: "app", command: "plan", status: "succeeded", tx, changes: 1, at: 1000 });
+  t.db.prepare("UPDATE runs SET plan_sha256 = 'f00d', policy = ? WHERE id = ?").run(await t.o.policyDigest(stored), `p${number}`);
+  return { ...closeEvent(number, "s1", true), merged_by: { login: "dave" }, merge_commit_sha: `m${number}` };
+}
+
+/** Queues the close of pull request number, as a build that adopted closes did. */
+function queueClose(t: OrchDb, number: number) {
+  const payload = { action: "closed", installation: { id: 1 }, repository: REPO, pull_request: { ...closeEvent(number, "s1", true), adopted: true } };
+  t.db
+    .prepare("INSERT INTO events (delivery, key, name, payload, attempts, next_at, received_at, error) VALUES (?, ?, 'pull_request', ?, 1, ?, ?, NULL)")
+    .run(`close-acme/infra#${number}-1`, `acme/infra#${number}`, JSON.stringify(payload), Date.now() + 60_000, 1);
+}
+
+describe("a close that a server before this one left to be tried again", () => {
+  it("is handled when it is, also if a build marked it handled before it was done", async () => {
+    const { t, aborted } = withAborts();
+    t.db.exec("DROP TABLE repairs");
+    t.db.exec(AUDIT);
+    // A build marked every merged pull request handled, also 18, whose merge its predecessor was still trying again;
+    // that merge had decided to apply, and stopped before it recorded the apply.
+    const merged = await mergedOnMerge(t, 18, "T18");
+    t.db.prepare("UPDATE pulls SET close_handled = 'merged' WHERE number = 18").run();
+    t.db.prepare("INSERT INTO audit (time, actor, action, target, detail) VALUES (2000, 'github:dave', 'pull.apply', 'acme/infra#18', 'on merge: app')").run();
+    queueClose(t, 18);
+    // 19 was closed, and its close is to be tried again too; 20's close is done.
+    for (const n of [19, 20]) {
+      addPull(t, n, "s1");
+      t.db.prepare("UPDATE pulls SET state = 'closed', close_handled = 'closed' WHERE number = ?").run(n);
+    }
+    queueClose(t, 19);
+    migrateOrchestration(sqlStorage(t.db));
+    expect(pullRow(t, 18)).toMatchObject({ close_handled: null });
+    expect(pullRow(t, 19)).toMatchObject({ close_handled: null });
+    expect(pullRow(t, 20)).toMatchObject({ close_handled: "closed" });
+    // Tried again, the merge applies.
+    t.o.gh = async () => github(merged);
+    t.o.mergedPolicy = async () => ({ require: [], live: { runner: "actions", apply: "on_merge", require: [] } });
+    t.o.requirements = async () => [];
+    t.o.applyRefusal = () => null;
+    t.o.publish = async () => undefined;
+    t.o.dispatch = async () => undefined;
+    await t.o.closed(1, REPO, merged, true, false);
+    expect(t.db.prepare("SELECT project, status, tx_id FROM runs WHERE command = 'apply'").all()).toEqual([{ project: "app", status: "waiting", tx_id: "T18" }]);
+    expect(pullRow(t, 18)).toMatchObject({ close_handled: "merged" });
+    expect(aborted).toEqual([]);
+    // Once: a close this build marks handled stays so.
+    queueClose(t, 20);
+    migrateOrchestration(sqlStorage(t.db));
+    expect(pullRow(t, 20)).toMatchObject({ close_handled: "closed" });
+  });
+
+  it("is not handled again once the merge recorded its applies, so the plan of one that failed before it started stays", async () => {
+    const { t, aborted } = withAborts();
+    t.db.exec("DROP TABLE repairs");
+    t.db.exec(AUDIT);
+    t.db.exec("ALTER TABLE pulls DROP COLUMN close_handled");
+    t.db.exec("ALTER TABLE pulls ADD COLUMN close_at INTEGER");
+    t.db.exec("ALTER TABLE pulls ADD COLUMN close_tries INTEGER NOT NULL DEFAULT 0");
+    // The server was still trying the merge of 21 again, after it recorded the apply, which failed before it started.
+    const merged = await mergedOnMerge(t, 21, "T21");
+    t.db.prepare("INSERT INTO audit (time, actor, action, target, detail) VALUES (2000, 'github:dave', 'pull.apply', 'acme/infra#21', 'on merge: app')").run();
+    addRun(t, { id: "a21", number: 21, project: "app", command: "apply", status: "failed", tx: "T21", at: 2000 });
+    t.db.prepare("UPDATE runs SET actor = 'dave', started_at = NULL WHERE id = 'a21'").run();
+    // 22's merge stopped before it recorded its apply; the apply of 22 that failed was approved by a comment before.
+    await mergedOnMerge(t, 22, "T22");
+    t.db.prepare("INSERT INTO audit (time, actor, action, target, detail) VALUES (2000, 'github:dave', 'pull.apply', 'acme/infra#22', 'on merge: app')").run();
+    addRun(t, { id: "a22", number: 22, project: "app", command: "apply", status: "failed", tx: "T22", at: 1500 });
+    t.db.prepare("UPDATE runs SET actor = 'dave', started_at = NULL WHERE id = 'a22'").run();
+    // 23's merge stopped too; the apply of 23 recorded after it was approved by a comment from someone else.
+    await mergedOnMerge(t, 23, "T23");
+    t.db.prepare("INSERT INTO audit (time, actor, action, target, detail) VALUES (2000, 'github:dave', 'pull.apply', 'acme/infra#23', 'on merge: app')").run();
+    addRun(t, { id: "a23", number: 23, project: "app", command: "apply", status: "failed", tx: "T23", at: 2500 });
+    t.db.prepare("UPDATE runs SET started_at = NULL WHERE id = 'a23'").run();
+    t.db.prepare("UPDATE pulls SET close_at = ?, close_tries = 1 WHERE number IN (21, 22, 23)").run(Date.now() + 60_000);
+    migrateOrchestration(sqlStorage(t.db));
+    expect(pullRow(t, 21)).toMatchObject({ close_handled: "merged" });
+    expect(pullRow(t, 22)).toMatchObject({ close_handled: null });
+    expect(pullRow(t, 23)).toMatchObject({ close_handled: null });
+    t.o.adoptPendingCloses();
+    t.o.gh = async () => github(merged);
+    t.o.publish = async () => undefined;
+    await t.o.closed(1, REPO, { ...merged, adopted: true }, true, false);
+    expect(aborted).toEqual([]);
+    expect(t.o.getRun("p21")).toMatchObject({ status: "succeeded" });
   });
 });
