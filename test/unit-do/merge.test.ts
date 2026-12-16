@@ -110,6 +110,50 @@ describe("a discarded plan", () => {
   });
 });
 
+describe("a run handed over to a workflow", () => {
+  /** Pull request 10 with an apply waiting to be handed over, and GitHub recording the workflows started. */
+  function actions() {
+    const t = orchDb((_, path) => json({ error: `unexpected ${path}` }, 500));
+    addPull(t, 10, "s1");
+    addRun(t, { id: "a10", number: 10, project: "app", command: "apply", status: "waiting", tx: "T10" });
+    t.db.prepare("UPDATE runs SET started_at = NULL, finished_at = NULL WHERE id = 'a10'").run();
+    t.o.runRefusal = () => null;
+    t.o.publish = async () => undefined;
+    t.o.defaultBranch = async () => "main";
+    const started: { installation: string | null; status: string }[] = [];
+    t.o.gh = async () => ({
+      request: async () => {
+        // What is saved when the workflow is started, should the object stop before GitHub answers.
+        const row = t.o.getRun("a10");
+        started.push({ installation: row.installation, status: row.status });
+      },
+    });
+    return { t, started };
+  }
+
+  /** The App the root object names. */
+  const app = (t: OrchDb, id: number) => void (t.o.env.ROOT = { getByName: () => ({ gitHubAppId: async () => id }) });
+
+  it("is bound to its App and installation before the workflow is started", async () => {
+    const { t, started } = actions();
+    app(t, 7);
+    await t.o.dispatch(pullRow(t, 10), t.o.getRun("a10"));
+    expect(started).toEqual([{ installation: "7/1", status: "waiting" }]);
+    expect(t.o.getRun("a10")).toMatchObject({ status: "dispatched", installation: "7/1" });
+  });
+
+  it("is not handed over again under another App or installation than the one it was bound to", async () => {
+    const { t, started } = actions();
+    // The first attempt was bound and sent, and the object stopped before it heard back; the App was replaced since.
+    t.db.prepare("UPDATE runs SET installation = '7/1', dispatch_tries = 1 WHERE id = 'a10'").run();
+    app(t, 8);
+    await t.o.dispatch(pullRow(t, 10), t.o.getRun("a10"));
+    expect(started).toEqual([]);
+    expect(t.o.getRun("a10")).toMatchObject({ status: "failed", installation: "7/1" });
+    expect(t.o.getRun("a10").error).toContain("the GitHub App or its installation changed after the run was queued");
+  });
+});
+
 describe("the apply status of a pull request that applies on merge", () => {
   it("waits while the default branch or the tenant would stop the merge from applying the plan", async () => {
     const t = orchDb(() => json({ error: "unexpected" }, 500));
