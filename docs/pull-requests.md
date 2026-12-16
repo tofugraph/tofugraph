@@ -286,7 +286,9 @@ statuses are updated, the default branch's `.tofugraph.yml` is read again
 for this; while it cannot be read, the status stays pending and it is read
 again later. A
 pull request that had statuses keeps getting them on every new head, also
-one that removes `.tofugraph.yml`: with no projects, both pass.
+one that removes `.tofugraph.yml`: with no projects, both pass. Until
+`.tofugraph.yml` is read at a new head, both stay pending, since the
+projects it changes are not known; `tofugraph plan` reads it.
 
 ## Runs and timeouts
 

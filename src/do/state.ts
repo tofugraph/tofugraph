@@ -1478,6 +1478,8 @@ export class StateDO extends DurableObject<Env> {
     this.sameGeneration(t, "nothing was committed");
     const refused = this.unsavedRefusal(id);
     if (refused) throw refused;
+    // A run token commits only the apply it started: the state someone else's apply wrote is theirs to commit.
+    this.startedByCaller(t, c, "commit it");
     const pendingRaw = await this.readPendingTxState(id);
     // Without state, nothing is written to the state, so a lock does not matter; with state, it is checked first.
     if (pendingRaw && this.currentLock()) throw new LockedError(this.currentLock()!.info);
@@ -1876,6 +1878,9 @@ export class StateDO extends DurableObject<Env> {
         return new Response(req.method === "HEAD" ? null : data, { headers: { "content-type": "application/json" } });
       }
       case "put": {
+        // Writing state starts the apply for an applier: a run from before the upgrade that may be applying it is asked
+        // about first, so that the write does not take that run's apply.
+        await this.settleLegacy(txId, c);
         // Numbered as it arrives, before its body is read, so that a state sent earlier never replaces one sent later.
         const ticket = this.ticket(txId);
         this.beginWrite(txId, c, ticket);

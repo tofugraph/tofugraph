@@ -149,8 +149,95 @@ describe("the apply status of a pull request that applies on merge", () => {
     refusal = "project app: state app is not allowed.";
     expect((await apply()).status).toBe("pending: 1 must be planned again before merging");
     refusal = null;
+    // The settings recorded with the pull request changed after the plan, as an apply comment reads them, and the
+    // default branch changed back since: a merge checks the plan against both, and would not apply it.
+    t.o.config = () => ({ ...stored, runner: "agent" });
+    expect((await apply()).status).toBe("pending: 1 must be planned again before merging");
+    t.o.config = () => stored;
+    expect((await apply()).status).not.toMatch(/^pending/);
     // What cannot be read waits, and is read again later.
     live = new Error("GitHub is unavailable");
     expect(await apply()).toEqual({ unknown: true, status: "pending: 1 must be planned again before merging" });
+  });
+});
+
+describe("a merge whose applies were cut short", () => {
+  it("keeps every apply it recorded when it is tried again after it stopped while starting the first", async () => {
+    const { t, aborted } = (() => {
+      const aborted: string[] = [];
+      const t = orchDb((_, path) => {
+        const abort = /^transactions\/([^/]+)\/abort$/.exec(path);
+        if (abort) return aborted.push(abort[1]!), json({ status: "aborted" });
+        return json({ error: `unexpected ${path}` }, 500);
+      });
+      return { t, aborted };
+    })();
+    addPull(t, 7, "s1");
+    const db = { name: "db", dir: "infra/db", state: "db", workspace: "default" };
+    const two = { ...stored, projects: [app, db] };
+    t.db.prepare(`UPDATE pulls SET projects = '["app","db"]' WHERE number = 7`).run();
+    addRun(t, { id: "p-app", number: 7, project: "app", command: "plan", status: "succeeded", tx: "TA", changes: 1 });
+    addRun(t, { id: "p-db", number: 7, project: "db", command: "plan", status: "succeeded", tx: "TB", changes: 1 });
+    t.o.config = () => two;
+    t.o.gh = async () => ({ json: async () => merged(7) });
+    t.o.mergedPolicy = async () => ({ require: [], live: { runner: "actions", apply: "on_merge", require: [] } });
+    t.o.requirements = async () => [];
+    t.o.applyRefusal = () => null;
+    t.o.publish = async () => undefined;
+    t.db.prepare("UPDATE runs SET plan_sha256 = 'f00d', policy = ? WHERE command = 'plan'").run(await t.o.policyDigest(two));
+    // The object stops while it starts the first apply's workflow, before the second was started.
+    const sent: string[] = [];
+    t.o.dispatch = async (_: unknown, r: { tx_id: string }) => {
+      if (!sent.length) {
+        sent.push(r.tx_id);
+        throw new Error("the object stopped");
+      }
+      sent.push(r.tx_id);
+    };
+    await expect(t.o.closed(1, repo, merged(7))).rejects.toThrow("the object stopped");
+    const applies = () => t.db.prepare("SELECT tx_id, status FROM runs WHERE command = 'apply' ORDER BY tx_id").all();
+    expect(applies()).toEqual([
+      { tx_id: "TA", status: "waiting" },
+      { tx_id: "TB", status: "waiting" },
+    ]);
+    // Tried again, it keeps both applies and both plans: neither is cancelled, nor its transaction aborted.
+    await t.o.closed(1, repo, merged(7), true, false);
+    expect(applies()).toEqual([
+      { tx_id: "TA", status: "waiting" },
+      { tx_id: "TB", status: "waiting" },
+    ]);
+    expect(aborted).toEqual([]);
+    expect(pullRow(t, 7)).toMatchObject({ state: "merged", close_handled: "merged" });
+  });
+});
+
+describe("a plan queued while an apply waits to be started again", () => {
+  it("is started when that apply may not start after all", async () => {
+    const t = orchDb((_, path) => json({ error: `unexpected ${path}` }, 500));
+    addPull(t, 8, "s1");
+    const db = { name: "db", dir: "infra/db", state: "db", workspace: "default" };
+    const cfg = { ...stored, apply: "comment", projects: [app, db] };
+    t.db.prepare(`UPDATE pulls SET projects = '["app","db"]' WHERE number = 8`).run();
+    addRun(t, { id: "p8", number: 8, project: "app", command: "plan", status: "succeeded", tx: "T8", changes: 1 });
+    // The apply's first attempt to start its workflow was cut short: it waits for the alarm to try again.
+    addRun(t, { id: "a8", number: 8, project: "app", command: "apply", status: "waiting", tx: "T8" });
+    t.db.prepare("UPDATE runs SET started_at = NULL, dispatch_tries = 1, deadline = ?, plan_sha256 = 'f00d' WHERE id IN ('a8', 'p8')").run(Date.now() - 1);
+    t.o.config = () => cfg;
+    t.o.publish = async () => undefined;
+    const sent: string[] = [];
+    t.o.dispatch = async (_: unknown, r: { project: string }) => void sent.push(r.project);
+    // A plan of another project is queued meanwhile: it waits for the apply to finish.
+    await t.o.startPlans(t.o.pull("acme/infra", 8), [db], "alice");
+    expect(sent).toEqual([]);
+    expect(t.db.prepare("SELECT status, deadline FROM runs WHERE command = 'plan' AND project = 'db'").get()).toEqual({ status: "waiting", deadline: null });
+    // Checked again by the alarm, the apply may not start: it fails, and the plan that waited for it is due at once.
+    t.o.applyGate = async () => "a newer commit was pushed.";
+    await t.o.alarm();
+    expect(t.o.getRun("a8")).toMatchObject({ status: "failed" });
+    expect((t.db.prepare("SELECT deadline FROM runs WHERE command = 'plan' AND project = 'db'").get() as { deadline: number }).deadline).toBeLessThanOrEqual(Date.now());
+    // The next alarm starts it.
+    await new Promise((r) => setTimeout(r, 2));
+    await t.o.alarm();
+    expect(sent).toEqual(["db"]);
   });
 });

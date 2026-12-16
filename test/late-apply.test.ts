@@ -357,6 +357,12 @@ describe("an apply that stops sending heartbeats", () => {
     expect(discard.status).toBe(409);
     expect((await stub.fetch(`http://state/api/transactions/${theirs}/plan`, { headers: as("run:old2", theirs) })).status).toBe(409);
     expect((await h.api<{ status: string }>("GET", T(theirs), h.adminKey)).body.status).toBe("open");
+    // Nor to commit, once the one who started it wrote its state, also while the run may still be applying.
+    expect((await backend("POST", `${h.adminKey}#${theirs}`, stateFile(2, "a10"))).status).toBe(200);
+    const { "x-tg-recovery-only": _, ...running } = as("run:old2", theirs);
+    const commit = await stub.fetch(`http://state/api/transactions/${theirs}/commit`, { method: "POST", headers: running, body: "{}" });
+    expect(commit.status, await commit.text()).toBe(409);
+    expect((await h.api<{ status: string }>("GET", T(theirs), h.adminKey)).body.status).toBe("open");
     expect((await h.api("POST", T(theirs, "/abort"), h.adminKey, { discard_state: true })).status).toBe(200);
     // Nor is one that ended before its run used it: the run never started an apply there.
     const ended = (await planned(22, "r22", "a22")).tx;
@@ -522,6 +528,8 @@ describe("an apply that stops sending heartbeats", () => {
     const run = await applyJob(20);
     const other = (await planned(21, "r21", "a21", "terraform_data.f")).tx;
     const second = await applyJob(21);
+    const written = (await planned(23, "r23", "a23", "terraform_data.g")).tx;
+    const third = await applyJob(23);
     // The run failed just before the upgrade, without state written, and nothing has settled its transaction since.
     await h.restart((persist) => {
       const root = join(persist, "do");
@@ -530,7 +538,7 @@ describe("an apply that stops sending heartbeats", () => {
           const db = new DatabaseSync(join(root, dir, f));
           try {
             if (db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'runs'").get()) {
-              db.prepare("UPDATE runs SET status = 'failed', finished_at = ?, deadline = NULL, token_hash = NULL WHERE id IN (?, ?)").run(Date.now(), run.id, second.id);
+              db.prepare("UPDATE runs SET status = 'failed', finished_at = ?, deadline = NULL, token_hash = NULL WHERE id IN (?, ?, ?)").run(Date.now(), run.id, second.id, third.id);
               db.exec("ALTER TABLE runs DROP COLUMN protocol");
             }
             if (db.prepare("SELECT 1 FROM transactions WHERE id = ?").get(tx)) {
@@ -544,6 +552,10 @@ describe("an apply that stops sending heartbeats", () => {
         }
       }
     });
+    // A state write through the backend, first thing after the upgrade, asks the tenant first: the run is taken as
+    // applying it, and the write does not take its apply.
+    expect((await backend("POST", `${h.adminKey}#${written}`, stateFile(2, "a23"))).status).toBe(200);
+    expect((await h.api<{ apply_started_by: string }>("GET", T(written), h.adminKey)).body.apply_started_by).toBe(`run:${third.id}`);
     // A commit with no state, or an abort that keeps nothing, would drop what the run may have changed: the state object
     // asks the tenant first, and the run is taken as applying it.
     const commit = await h.api<{ applied: string }>("POST", T(tx, "/commit"), h.adminKey, {});
@@ -554,6 +566,7 @@ describe("an apply that stops sending heartbeats", () => {
     expect((await h.api<{ status: string; apply_started_by: string }>("GET", T(other), h.adminKey)).body).toMatchObject({ status: "open", apply_started_by: `run:${second.id}` });
     await until("the comment to list it", async () => h.gh.comment(20).includes(`transaction \`${tx}\``));
     expect((await h.api("POST", T(tx, "/abort"), h.adminKey, { discard_state: true })).status).toBe(200);
+    expect((await h.api("POST", T(written, "/abort"), h.adminKey, { discard_state: true })).status).toBe(200);
   });
 
   it("gives a transaction from before the upgrade a day to show that an apply wrote to it, also with no run behind it", async () => {
