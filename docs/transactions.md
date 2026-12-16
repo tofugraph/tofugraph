@@ -37,11 +37,16 @@ running the unmodified `tofu` or `terraform` binary.
    is tried again for up to ten minutes (`TOFUGRAPH_COMMIT_RETRY_SECONDS`).
 
 When the server refuses the state an apply writes, for example because it is
-larger than `TOFUGRAPH_MAX_STATE_BYTES`, OpenTofu and Terraform write it to
-`errored.tfstate` instead, and the transaction would hold an older state
-than the resources that exist. The server records the refusal on the
-transaction at once, so it cannot be committed until a state written after
-the refusal replaces it, even if the CLI is stopped before it can say so.
+larger than `TOFUGRAPH_MAX_STATE_BYTES` or is not a state it can read,
+OpenTofu and Terraform write it to `errored.tfstate` instead, and the
+transaction would hold an older state than the resources that exist. The
+server records the refusal on the transaction as soon as it knows of it,
+before it reads the rest of a body that is too large, so the transaction
+cannot be committed until a state written after the refusal replaces it,
+even if the CLI is stopped before it can say so. The server numbers the
+state writes to a transaction as they arrive: a write that arrives after a
+later one was taken, kept or refused, such as a slow earlier write, is
+refused with 409 and changes nothing.
 The CLI does not commit. It sends the file to the server, trying again after
 lost connections and server errors for as long as it tries a commit, and the
 server keeps it with the transaction (up to 64 MiB) and marks the
@@ -51,9 +56,16 @@ download against the digest the server sends with it. The transaction can
 be committed again once a state is written to it, for example once the
 limit was raised, or it is discarded with `tofugraph tx abort ID
 --discard-state`. If the server cannot keep the file either, the CLI says
-that the file is the only copy and exits with code 3. In a GitHub Actions
-job the message adds that the machine's files may be deleted when the job
-ends. `tofugraph agent` keeps the run's directory instead of deleting it
+that the file is the only copy and exits with code 3. When
+`TOFUGRAPH_RECOVERY_DIR` is set, as the workflow sets it, the CLI also
+leaves a copy there encrypted with a key the server made for the
+transaction when its apply started, and the workflow keeps that directory
+as the artifact `tofugraph-recovery`. The server holds the key and gives it
+only to those who may read the transaction's state: download the artifact
+and run `tofugraph tx recover ID FILE`, which writes the state to
+`recovered.tfstate` (`--out` names another file; it never writes over
+one). Without such a copy, in a GitHub Actions job the message adds that
+the machine's files may be deleted when the job ends. `tofugraph agent` keeps the run's directory instead of deleting it
 whenever a failed apply leaves an `errored.tfstate`, whether or not the
 runner could say so.
 

@@ -1,9 +1,10 @@
 // The tofugraph command.
 
 import { createHash } from "node:crypto";
-import { readFileSync, rmSync, statSync } from "node:fs";
+import { readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { Command, Option } from "commander";
 import { refString } from "../lib/names";
+import { openRecovery } from "../lib/recovery";
 import { ApiError, type Connection, UsageError, apiStatePath, connect, statePath, tenantOf } from "./client";
 import { deploy } from "./deploy";
 import { Runner, type Tx, exitCode, readPlanFile, tfCommand } from "./run";
@@ -420,6 +421,23 @@ tx.command("state")
     if (want && got !== want) {
       throw new Error(`the downloaded state (sha256 ${got}) is not the one the server holds (sha256 ${want}); download it again`);
     }
+  });
+
+tx.command("recover")
+  .description("decrypt the copy of a state that a workflow kept as an artifact because the server took none")
+  .argument("<id>")
+  .argument("<file>", "the encrypted copy, from the tofugraph-recovery artifact")
+  .addOption(stateOption())
+  .option("--out <path>", "where to write the state", "recovered.tfstate")
+  .action(async (id: string, file: string, o: { state?: string; out: string }) => {
+    const c = conn(o, true);
+    const { recovery_key } = await c.client.json<{ recovery_key: string }>("GET", txPath(c, id, "/recovery-key"));
+    const state = await openRecovery(Buffer.from(recovery_key, "base64"), id, readFileSync(file));
+    // The state may hold secrets; it is never written over another file.
+    writeFileSync(o.out, state, { mode: 0o600, flag: "wx" });
+    err(
+      `Wrote the state of transaction ${id} to ${o.out}. Write it to the transaction, for example with a backend address that uses the password KEY#${id}, then run tofugraph tx commit ${id}.`,
+    );
   });
 
 // ---- tenants and keys ----------------------------------------------------------

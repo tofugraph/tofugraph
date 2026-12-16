@@ -24,7 +24,7 @@ import {
   type Json,
   type State,
 } from "../lib/tfstate";
-import { gunzip, gzip, md5Base64, randomId, Sealer, sha256Hex } from "../lib/crypto";
+import { base64, gunzip, gzip, md5Base64, randomId, Sealer, sha256Hex } from "../lib/crypto";
 import { error, HttpError, intParam, json } from "../lib/http";
 import { refString, type StateRef } from "../lib/names";
 import { allows, isRole, type Role } from "../lib/roles";
@@ -99,6 +99,10 @@ interface TxRow {
   refused_at: number | null;
   /** The SHA-256 of the state kept with the transaction because the apply could not save it, if any. */
   unsaved_sha256: string | null;
+  /** How many state writes reached the transaction; each takes the next number as it arrives, before its body is read. */
+  writes: number;
+  /** The number of the newest write whose state the transaction took, refused or kept; an older write is not taken. */
+  state_ticket: number;
   [k: string]: SqlStorageValue;
 }
 
@@ -181,6 +185,9 @@ const ADDED_COLUMNS: [string, string, string][] = [
   ["transactions", "fenced", "TEXT NOT NULL DEFAULT '[]'"],
   ["transactions", "refused_at", "INTEGER"],
   ["transactions", "unsaved_sha256", "TEXT"],
+  ["transactions", "writes", "INTEGER NOT NULL DEFAULT 0"],
+  ["transactions", "state_ticket", "INTEGER NOT NULL DEFAULT 0"],
+  ["transactions", "recovery_key", "BLOB"],
 ];
 
 /** Largest saved plan file a transaction can hold. */
@@ -388,13 +395,16 @@ export class StateDO extends DurableObject<Env> {
     });
   }
 
-  private async readBody(req: Request): Promise<string> {
+  /** Reads a state body. refused is told why the body is refused as soon as that is known, before the rest is drained. */
+  private async readBody(req: Request, refused: (why: string) => void = () => undefined): Promise<string> {
     const max = maxStateBytes(this.env);
     const declared = Number(req.headers.get("content-length"));
     const reader = req.body?.getReader();
+    const tooLarge = `state is larger than ${max} bytes`;
     if (declared > max) {
+      refused(tooLarge);
       await drainRefused(reader, declared - max);
-      throw new HttpError(413, `state is larger than ${max} bytes`);
+      throw new HttpError(413, tooLarge);
     }
     // Read a piece at a time, so that a body without a declared length is never held past the limit.
     const parts: Uint8Array[] = [];
@@ -404,14 +414,19 @@ export class StateDO extends DurableObject<Env> {
       if (r.done) break;
       size += r.value.length;
       if (size > max) {
+        refused(tooLarge);
         await drainRefused(reader, null);
-        throw new HttpError(413, `state is larger than ${max} bytes`);
+        throw new HttpError(413, tooLarge);
       }
       parts.push(r.value);
     }
     const buf = concat(parts);
     const want = req.headers.get("content-md5");
-    if (want && (await md5Base64(buf)) !== want) throw new HttpError(400, "Content-MD5 does not match the request body");
+    if (want && (await md5Base64(buf)) !== want) {
+      const why = "Content-MD5 does not match the request body";
+      refused(why);
+      throw new HttpError(400, why);
+    }
     return new TextDecoder().decode(buf);
   }
 
@@ -754,6 +769,8 @@ export class StateDO extends DurableObject<Env> {
       generation: this.meta()?.generation ?? 0,
       refused_at: null,
       unsaved_sha256: null,
+      writes: 0,
+      state_ticket: 0,
     };
   }
 
@@ -1168,6 +1185,8 @@ export class StateDO extends DurableObject<Env> {
     const first = this.openTx(id);
     this.mayUse(first, c, true);
     if (first.apply_started_at === null) throw new HttpError(409, `transaction ${id} is not being applied; only an apply can keep a state it could not save`);
+    this.startedByCaller(first, c, "keep its state");
+    const ticket = this.ticket(id);
     const up = await this.receive(req, MAX_UNSAVED_STATE_BYTES, "unsaved states");
     try {
       if (up.size === 0) throw new HttpError(400, "the state is empty");
@@ -1177,6 +1196,9 @@ export class StateDO extends DurableObject<Env> {
         this.ctx.storage.transactionSync(() => {
           t = this.openTx(id);
           this.mayUse(t, c, true);
+          this.startedByCaller(t, c, "keep its state");
+          // A state sent before one the transaction took since is older than what it holds.
+          if (ticket < t.state_ticket) throw new HttpError(409, `a state sent to transaction ${id} after this one was already received; this one is not kept`);
           this.takeUpload(up, "tx_unsaved", id);
           t.attention = UNSAVED_ATTENTION;
           t.refused_at = Math.max(Date.now(), t.refused_at ?? 0);
@@ -1187,6 +1209,7 @@ export class StateDO extends DurableObject<Env> {
             `the apply could not save its state (${up.size} bytes, sha256 ${up.sha256}), so it is kept with the transaction: read it with tofugraph tx state ${id} --unsaved`,
           );
           this.putTx(t);
+          this.sql.exec("UPDATE transactions SET state_ticket = ? WHERE id = ?", ticket, id);
         });
         return t;
       });
@@ -1205,17 +1228,32 @@ export class StateDO extends DurableObject<Env> {
     return this.sql.exec("SELECT 1 FROM tx_unsaved WHERE tx_id = ? LIMIT 1", id).toArray().length > 0;
   }
 
+  /** Numbers a state write to transaction id as it arrives, before its body is read: see TxRow.state_ticket. */
+  private ticket(id: string): number {
+    this.sql.exec("UPDATE transactions SET writes = writes + 1 WHERE id = ?", id);
+    return this.sql.exec<{ n: number }>("SELECT writes AS n FROM transactions WHERE id = ?", id).one().n;
+  }
+
+  /** Refuses a run token whose transaction's apply someone else started: it may not write or keep that apply's state. */
+  private startedByCaller(t: TxRow, c: Caller, what: string): void {
+    if (c.boundTx !== null && t.apply_started_by && t.apply_started_by !== c.principal) {
+      throw new HttpError(409, `the apply of transaction ${t.id} was started by someone else; this run may not ${what}`);
+    }
+  }
+
   /**
    * Records that the server refused a state the transaction's apply wrote, for example because it is larger than
    * the server takes: the transaction then holds an older state than the resources that exist, and is not committed
    * until a state written after this replaces it. Only a write that would have been taken but for its body counts.
    */
-  private refusedWrite(id: string, c: Caller, why: string): void {
+  private refusedWrite(id: string, c: Caller, why: string, ticket: number): void {
     if (!allows(c.role, "apply")) return;
     this.ctx.storage.transactionSync(() => {
       const t = this.sql.exec<TxRow>("SELECT * FROM transactions WHERE id = ?", id).toArray()[0];
       if (!t || t.status !== "open") return;
       if (c.boundTx !== null && t.apply_started_by && t.apply_started_by !== c.principal) return;
+      // A state sent before one the transaction took since does not matter any more.
+      if (ticket < t.state_ticket) return;
       if (t.apply_started_at === null) {
         if (c.boundTx !== null && (JSON.parse(t.fenced) as string[]).includes(c.principal)) return;
         t.apply_started_at = Date.now();
@@ -1227,6 +1265,7 @@ export class StateDO extends DurableObject<Env> {
       if (t.attention === null) t.attention = REFUSED_ATTENTION;
       this.log(t, "warn", `the server refused a state the apply wrote (${why}); the transaction cannot be committed until a state written after this replaces it`);
       this.putTx(t);
+      this.sql.exec("UPDATE transactions SET state_ticket = ? WHERE id = ?", ticket, id);
     });
   }
 
@@ -1257,9 +1296,16 @@ export class StateDO extends DurableObject<Env> {
    * the state is kept until someone commits or discards it. A planner may
    * write only before an apply starts, and that state counts as no apply's.
    */
-  private async writeTxState(id: string, text: string, c: Caller, arrived: number): Promise<void> {
+  private async writeTxState(id: string, text: string, c: Caller, ticket: number): Promise<void> {
     this.mayUse(this.openTx(id), c, true);
-    const s = parseState(text);
+    let s: State;
+    try {
+      s = parseState(text);
+    } catch (e) {
+      // A state the server cannot read is refused like one too large to take, in turn with commits.
+      if (e instanceof StateError) this.refusedWrite(id, c, e.message, ticket);
+      throw e;
+    }
     const z = await gzip(new TextEncoder().encode(text));
     const parts: Uint8Array[] = [];
     for (let i = 0; i < z.length || i === 0; i += CHUNK) parts.push(await this.sealer.seal(z.subarray(i, i + CHUNK)));
@@ -1268,8 +1314,11 @@ export class StateDO extends DurableObject<Env> {
       const t = this.openTx(id);
       this.mayUse(t, c, true);
       // A run token writes only the state of the apply it started, not of one someone else started.
-      if (c.boundTx !== null && t.apply_started_by && t.apply_started_by !== c.principal) {
-        throw new HttpError(409, `the apply of transaction ${id} was started by someone else; this run may not write its state`);
+      this.startedByCaller(t, c, "write its state");
+      // A state sent before one the transaction took, refused or kept since, such as a slow earlier write, is older
+      // than what the apply made by then: it does not replace it.
+      if (ticket < t.state_ticket) {
+        throw new HttpError(409, `a state sent to transaction ${id} after this one was already received; this one does not replace it`);
       }
       if (t.apply_started_at === null && allows(c.role, "apply")) {
         this.notFenced(t, c);
@@ -1282,20 +1331,17 @@ export class StateDO extends DurableObject<Env> {
       parts.forEach((p, i) => this.sql.exec("INSERT INTO tx_state (tx_id, i, data) VALUES (?, ?, ?)", id, i, p));
       this.extendExpiry(t);
       this.log(t, "info", `state written (serial ${s.serial})`);
-      // A state written after an apply could not save its own replaces it, for example once the limit was raised. One
-      // that arrived before that, such as a slow earlier write, does not.
+      // A state written after an apply could not save its own replaces it, for example once the limit was raised: it
+      // was sent after the refused or kept one, or the check above refused it.
       if (this.hasUnsaved(id) || t.refused_at !== null) {
-        if (t.refused_at !== null && arrived <= t.refused_at) {
-          this.log(t, "warn", "this state was sent before the state the server refused, so it does not replace it");
-        } else {
-          this.sql.exec("DELETE FROM tx_unsaved WHERE tx_id = ?", id);
-          t.refused_at = null;
-          t.unsaved_sha256 = null;
-          if (t.attention === UNSAVED_ATTENTION || t.attention === REFUSED_ATTENTION) t.attention = null;
-          this.log(t, "info", "this state replaces the one the server did not take");
-        }
+        this.sql.exec("DELETE FROM tx_unsaved WHERE tx_id = ?", id);
+        t.refused_at = null;
+        t.unsaved_sha256 = null;
+        if (t.attention === UNSAVED_ATTENTION || t.attention === REFUSED_ATTENTION) t.attention = null;
+        this.log(t, "info", "this state replaces the one the server did not take");
       }
       this.putTx(t);
+      this.sql.exec("UPDATE transactions SET state_ticket = ? WHERE id = ?", ticket, id);
     });
   }
 
@@ -1598,7 +1644,7 @@ export class StateDO extends DurableObject<Env> {
    * the plan is frozen, the expiry moves out, and the transaction is no
    * longer aborted unless someone discards it.
    */
-  private startApply(id: string, c: Caller): TxRow {
+  private startApply(id: string, c: Caller, recoveryKey: Uint8Array): TxRow {
     let t!: TxRow;
     this.ctx.storage.transactionSync(() => {
       t = this.openTx(id);
@@ -1626,6 +1672,7 @@ export class StateDO extends DurableObject<Env> {
       t.frozen = 1;
       this.extendExpiry(t);
       this.putTx(t);
+      this.sql.exec("UPDATE transactions SET recovery_key = ? WHERE id = ?", recoveryKey, id);
     });
     return t;
   }
@@ -1664,15 +1711,12 @@ export class StateDO extends DurableObject<Env> {
         return new Response(req.method === "HEAD" ? null : data, { headers: { "content-type": "application/json" } });
       }
       case "put": {
-        const arrived = Date.now();
-        try {
-          const text = await this.readBody(req);
-          await this.serialize(() => this.writeTxState(txId, text, c, arrived));
-        } catch (e) {
-          // OpenTofu and Terraform keep a refused state in errored.tfstate; the transaction must not pass for holding it.
-          if (e instanceof HttpError && (e.status === 413 || e.status === 400)) this.refusedWrite(txId, c, e.message);
-          throw e;
-        }
+        // Numbered as it arrives, before its body is read, so that a state sent earlier never replaces one sent later.
+        const ticket = this.ticket(txId);
+        // OpenTofu and Terraform keep a refused state in errored.tfstate; the transaction must not pass for holding it.
+        // The refusal is recorded as soon as it is known, before the rest of the body is read and dropped.
+        const text = await this.readBody(req, (why) => this.refusedWrite(txId, c, why, ticket));
+        await this.serialize(() => this.writeTxState(txId, text, c, ticket));
         return new Response(null, { status: 200 });
       }
     }
@@ -1766,8 +1810,20 @@ export class StateDO extends DurableObject<Env> {
         const body = (await req.json().catch(() => ({}))) as { plan_sha256?: unknown; intent_sha256?: unknown } | null;
         return json(txView(await this.serialize(() => this.freezeTx(id, body?.plan_sha256, body?.intent_sha256))));
       }
-      case "tx.applying":
-        return json(txView(await this.serialize(async () => this.startApply(id, c))));
+      case "tx.applying": {
+        // A key for the copy of the state that a runner keeps encrypted when the server takes no copy of it; given only
+        // to whoever starts the apply, and to those who may read the transaction's state.
+        const key = crypto.getRandomValues(new Uint8Array(32));
+        const sealed = await this.sealer.seal(key);
+        const t = await this.serialize(async () => this.startApply(id, c, sealed));
+        return json({ ...txView(t), recovery_key: base64(key) });
+      }
+      case "tx.recovery_key": {
+        this.mayUse(this.getTx(id), c, false);
+        const row = this.sql.exec<{ k: ArrayBuffer | null }>("SELECT recovery_key AS k FROM transactions WHERE id = ?", id).toArray()[0];
+        if (!row?.k) return error(404, "this transaction has no recovery key: its apply was not started, or was started by an older server");
+        return json({ recovery_key: base64(await this.sealer.open(new Uint8Array(row.k))) });
+      }
       case "tx.fence": {
         const body = (await req.json().catch(() => ({}))) as { principal?: unknown; legacy?: unknown } | null;
         return json(await this.serialize(async () => this.fenceTx(id, body?.principal, body?.legacy === true)));

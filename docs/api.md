@@ -88,7 +88,8 @@ It cannot create agent keys.
 | `GET /states/{t}/{s}/{w}/transactions/{id}/state` | owner or applier | the state the transaction holds: what was written to it, else its base revision, or once committed the revision it committed; 410 once that is gone |
 | `PUT /states/{t}/{s}/{w}/transactions/{id}/unsaved-state` (raw bytes, up to 64 MiB) | applier | keep the state an apply wrote but the server refused, for example for its size; the transaction stays open and cannot be committed until a state is written to it again |
 | `GET /states/{t}/{s}/{w}/transactions/{id}/unsaved-state` | owner or applier | that kept state, with its sha256 in `x-tofugraph-sha256` (also `unsaved_sha256` on the transaction); 404 if there is none |
-| `POST /states/{t}/{s}/{w}/transactions/{id}/applying` | applier | check that the plan can still be committed, and mark the apply as started; see below |
+| `GET /states/{t}/{s}/{w}/transactions/{id}/recovery-key` | owner or applier | `{recovery_key}`: the base64 key that decrypts a copy of the state a runner kept because the server took none (see `tofugraph tx recover`); 404 if the apply was not started with `applying` |
+| `POST /states/{t}/{s}/{w}/transactions/{id}/applying` | applier | check that the plan can still be committed, and mark the apply as started; returns the transaction with its `recovery_key`; see below |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/commit` | applier | commit; committing a committed transaction again returns it unchanged |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/abort` `{reason, discard_state}` | owner or applier | abort; see below |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/freeze` `{plan_sha256, intent_sha256}` | admin | freeze the plan and intent; the orchestrator calls this when a plan run reports |
@@ -135,8 +136,8 @@ lineage instead), or when an apply of the transaction already
 started (`"applied"`), so a plan is applied once. Otherwise it marks the
 apply as started, records who started it (`apply_started_by`) and moves the
 expiry out. An applier or admin that writes state to a transaction marks
-its apply as started too. A run token writes state only to an apply it
-started itself. A run that `fence` stopped cannot start the apply either
+its apply as started too. A run token writes or keeps state only for an
+apply it started itself. A run that `fence` stopped cannot start the apply either
 way. The token of an apply run that stopped reporting may use only a
 transaction whose apply that run started (`apply_started_by`); anything
 else gets 409. A run from before runners told the server that they started

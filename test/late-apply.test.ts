@@ -268,6 +268,27 @@ describe("an apply that stops sending heartbeats", () => {
     expect((await h.api("POST", T(tx, "/abort"), h.adminKey, { discard_state: true })).status).toBe(200);
   });
 
+  it("keeps a run's token from writing or keeping the state of an apply someone else started", async () => {
+    const { tx } = await planned(12, "r12", "a13");
+    const run = await applyJob(12);
+    expect((await h.api("POST", T(tx, "/applying"), h.adminKey, {})).status).toBe(200);
+    const kept = await fetch(h.url + T(tx, "/unsaved-state"), {
+      method: "PUT",
+      headers: { authorization: `Bearer ${run.token}`, "content-type": "application/json" },
+      body: JSON.stringify(stateFile(2, "a13")),
+    });
+    expect(kept.status).toBe(409);
+    expect(await kept.text()).toContain(`the apply of transaction ${tx} was started by someone else; this run may not keep its state`);
+    const written = await backend("POST", `${run.token}#${tx}`, stateFile(2, "a13"));
+    expect(written.status).toBe(409);
+    expect(await written.text()).toContain("this run may not write its state");
+    // Neither left anything with the transaction.
+    expect((await h.api("GET", T(tx, "/unsaved-state"), h.adminKey)).status).toBe(404);
+    expect((await h.api<{ attention: string | null }>("GET", T(tx), h.adminKey)).body.attention).toBeNull();
+    expect((await h.api("POST", T(tx, "/abort"), h.adminKey, { discard_state: true })).status).toBe(200);
+    await h.api("POST", `/api/v1/tenants/acme/runs/${run.id}/report`, run.token, { ok: false, error: "stopped by the test" });
+  });
+
   it("lets the token of a run that stopped reporting finish only an apply it started", async () => {
     const { tx } = await planned(6, "r6", "a7");
     const state = await h.mf.getDurableObjectNamespace("STATE");

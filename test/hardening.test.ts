@@ -3,6 +3,8 @@
 // tenant summary, instances too large for a row, and encryption at rest.
 
 import { createHash } from "node:crypto";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +13,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Client } from "../src/cli/client";
 import { checkPlanBackend } from "../src/cli/planfile";
 import { Runner } from "../src/cli/run";
-import { BIN, CLI, ok, run } from "./harness";
+import { BIN, CLI, ok, run, until } from "./harness";
 import { ROOT_KEY, startServer } from "./server";
 
 interface Res {
@@ -35,6 +37,25 @@ function client(url: () => string) {
       // not JSON
     }
     return { status: r.status, json, text };
+  };
+}
+
+/** A request body that sends first now, and the rest once end is called. */
+function held(first: string): { body: ReadableStream<Uint8Array>; end: (rest?: string) => void } {
+  const enc = new TextEncoder();
+  let ctl!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({
+    start(c) {
+      ctl = c;
+      c.enqueue(enc.encode(first));
+    },
+  });
+  return {
+    body,
+    end: (rest = "") => {
+      if (rest) ctl.enqueue(enc.encode(rest));
+      ctl.close();
+    },
   };
 }
 
@@ -453,6 +474,14 @@ describe.skipIf(!BIN)("states larger than the server takes", () => {
   let mf: Miniflare;
   let url = "";
   const call = client(() => url);
+  /** Writes a state to a transaction through the backend, as OpenTofu would; body may be a stream. */
+  const backend = (state: string, tx: string, body: unknown) =>
+    fetch(`${url}/acme/${state}`, {
+      method: "POST",
+      headers: { authorization: `Basic ${btoa(`x:${ROOT_KEY}#${tx}`)}` },
+      body: body instanceof ReadableStream ? body : JSON.stringify(body),
+      duplex: "half",
+    } as RequestInit);
 
   beforeAll(async () => {
     ({ mf, url } = await startServer({ TOFUGRAPH_MAX_STATE_BYTES: "4096" }));
@@ -513,6 +542,74 @@ describe.skipIf(!BIN)("states larger than the server takes", () => {
     }
   });
 
+  it("leaves an encrypted copy for the workflow to keep when the server takes no copy of the state", { timeout: 90_000 }, async () => {
+    // The server stops answering just as the runner sends it the state it could not save.
+    const proxy = createServer((req, res) => {
+      const parts: Buffer[] = [];
+      req.on("data", (d: Buffer) => parts.push(d));
+      req.on("end", async () => {
+        if (req.method === "PUT" && req.url!.endsWith("/unsaved-state")) {
+          res.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify({ error: "unavailable" }));
+          return;
+        }
+        const headers = new Headers();
+        for (const [k, v] of Object.entries(req.headers)) if (typeof v === "string" && !["host", "connection", "content-length"].includes(k)) headers.set(k, v);
+        const r = await fetch(url + req.url, { method: req.method, headers, body: parts.length ? Buffer.concat(parts) : undefined });
+        const out: Record<string, string> = {};
+        r.headers.forEach((v, k) => {
+          if (!["content-length", "content-encoding", "transfer-encoding"].includes(k)) out[k] = v;
+        });
+        res.writeHead(r.status, out).end(Buffer.from(await r.arrayBuffer()));
+      });
+    });
+    await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", r));
+    const via = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+    const dir = mkdtempSync(join(tmpdir(), "tofugraph-recover-"));
+    try {
+      writeFileSync(join(dir, "main.tf"), `terraform {\n  backend "http" {}\n}\nresource "terraform_data" "big" {\n  input = "${"y".repeat(6000)}"\n}\n`);
+      const addr = `${via}/acme/kept`;
+      ok(await run(BIN!, ["init", "-input=false"], dir, { TF_HTTP_ADDRESS: addr, TF_HTTP_LOCK_ADDRESS: addr + "/lock", TF_HTTP_UNLOCK_ADDRESS: addr + "/lock", TF_HTTP_USERNAME: "tofugraph", TF_HTTP_PASSWORD: ROOT_KEY }));
+      const recoveryDir = join(dir, "recovery");
+      const cli = { TOFUGRAPH_URL: via, TOFUGRAPH_API_KEY: ROOT_KEY, TF_CMD: BIN!, TOFUGRAPH_COMMIT_RETRY_SECONDS: "0", TOFUGRAPH_RECOVERY_DIR: recoveryDir, GITHUB_ACTIONS: "true" };
+      ok(await run(process.execPath, [CLI, "plan", "--state", "acme/kept", "--out", "p.tfplan"], dir, cli));
+      const txId = (JSON.parse(readFileSync(join(dir, "p.tfplan.tofugraph.json"), "utf8")) as { tx_id: string }).tx_id;
+
+      const applied = await run(process.execPath, [CLI, "apply", "p.tfplan"], dir, cli);
+      // The exit code that keeps an agent's directory.
+      expect(applied.code, applied.stderr).toBe(3);
+      const copy = join(recoveryDir, `${txId}.tfstate.enc`);
+      expect(applied.stderr).toContain(`encrypted in ${copy}, which the workflow keeps as the artifact tofugraph-recovery`);
+      expect(applied.stderr).toContain(`tofugraph tx recover ${txId} <file> --state acme/kept`);
+      const errored = readFileSync(join(dir, "errored.tfstate"), "utf8");
+      expect(errored).toContain("y".repeat(6000));
+      expect(statSync(copy).mode & 0o777).toBe(0o600);
+      expect(readFileSync(copy).includes("y".repeat(100))).toBe(false);
+      expect((await call("GET", `/api/v1/states/acme/kept/default/transactions/${txId}`)).json.status).toBe("open");
+
+      // Whoever may read the transaction's state decrypts it; a viewer may not.
+      const viewer = (await call("POST", "/api/v1/tenants/acme/keys", ROOT_KEY, { name: "recover-viewer", role: "viewer" })).json.secret as string;
+      expect((await call("GET", `/api/v1/states/acme/kept/default/transactions/${txId}/recovery-key`, viewer)).status).toBe(403);
+      const out = join(dir, "recovered.tfstate");
+      ok(await run(process.execPath, [CLI, "tx", "recover", txId, copy, "--state", "acme/kept", "--out", out], dir, { TOFUGRAPH_URL: url, TOFUGRAPH_API_KEY: ROOT_KEY }));
+      expect(readFileSync(out, "utf8")).toBe(errored);
+      expect(statSync(out).mode & 0o777).toBe(0o600);
+      // It never writes over a file.
+      const again = await run(process.execPath, [CLI, "tx", "recover", txId, copy, "--state", "acme/kept", "--out", out], dir, { TOFUGRAPH_URL: url, TOFUGRAPH_API_KEY: ROOT_KEY });
+      expect(again.code).toBe(1);
+      expect(readFileSync(out, "utf8")).toBe(errored);
+      // A copy of another transaction does not open with this one's key.
+      const other = (await call("POST", "/api/v1/states/acme/kept/default/transactions", ROOT_KEY, {})).json.id as string;
+      expect((await call("POST", `/api/v1/states/acme/kept/default/transactions/${other}/applying`)).status).toBe(200);
+      const wrong = await run(process.execPath, [CLI, "tx", "recover", other, copy, "--state", "acme/kept", "--out", join(dir, "wrong.tfstate")], dir, { TOFUGRAPH_URL: url, TOFUGRAPH_API_KEY: ROOT_KEY });
+      expect(wrong.code).toBe(1);
+      expect(wrong.stderr).toContain(`this recovery copy is not one of transaction ${other}, or it was changed`);
+      for (const id of [txId, other]) expect((await call("POST", `/api/v1/states/acme/kept/default/transactions/${id}/abort`, ROOT_KEY, { discard_state: true })).status).toBe(200);
+    } finally {
+      proxy.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("does not commit an older state after the server refused the one an apply wrote", async () => {
     const tx = (await call("POST", "/api/v1/states/acme/refused/default/transactions", ROOT_KEY, {})).json.id as string;
     const backend = (body: unknown) =>
@@ -530,10 +627,80 @@ describe.skipIf(!BIN)("states larger than the server takes", () => {
     expect((await call("POST", `${txUrl}/abort`, ROOT_KEY, {})).status).toBe(409);
     expect((await call("GET", "/acme/refused")).status).toBe(404);
     // A state written afterwards replaces the refused one and can be committed.
-    await new Promise((r) => setTimeout(r, 5));
     expect((await backend(stateFile(3, { a: "small again" }))).status).toBe(200);
     expect((await call("GET", txUrl)).json.attention).toBeNull();
     expect((await call("POST", `${txUrl}/commit`)).status).toBe(200);
+  });
+
+  it("does not commit an older state after the server could not read the one an apply wrote", async () => {
+    const tx = (await call("POST", "/api/v1/states/acme/unreadable/default/transactions", ROOT_KEY, {})).json.id as string;
+    const txUrl = `/api/v1/states/acme/unreadable/default/transactions/${tx}`;
+    expect((await backend("unreadable", tx, stateFile(1, { a: "one" }))).status).toBe(200);
+    // The final state has no lineage: OpenTofu keeps it in errored.tfstate, and the transaction must not pass for holding it.
+    const { lineage: _, ...noLineage } = stateFile(2, { a: "two" });
+    const bad = await backend("unreadable", tx, noLineage);
+    expect(bad.status).toBe(400);
+    expect(await bad.text()).toContain("missing lineage");
+    expect((await call("GET", txUrl)).json.attention).toMatch(/refused a state its apply wrote/);
+    const commit = await call("POST", `${txUrl}/commit`);
+    expect(commit.status, commit.text).toBe(409);
+    expect(commit.json.error).toMatch(/refused a state the apply of transaction .* wrote/);
+    expect((await backend("unreadable", tx, stateFile(3, { a: "three" }))).status).toBe(200);
+    expect((await call("GET", txUrl)).json.attention).toBeNull();
+    // So does a state whose body does not match its Content-MD5.
+    const garbled = await fetch(`${url}/acme/unreadable`, {
+      method: "POST",
+      headers: { authorization: `Basic ${btoa(`x:${ROOT_KEY}#${tx}`)}`, "content-md5": createHash("md5").update("something else").digest("base64") },
+      body: JSON.stringify(stateFile(4, { a: "four" })),
+    });
+    expect(garbled.status).toBe(400);
+    expect((await call("POST", `${txUrl}/commit`)).status).toBe(409);
+    expect((await backend("unreadable", tx, stateFile(5, { a: "five" }))).status).toBe(200);
+    expect((await call("POST", `${txUrl}/commit`)).status).toBe(200);
+    expect((await call("GET", "/acme/unreadable")).json.resources[0].instances[0].attributes.input).toBe("five");
+  });
+
+  it("records that it refused a state too large before it has read the rest of it", async () => {
+    const tx = (await call("POST", "/api/v1/states/acme/draining/default/transactions", ROOT_KEY, {})).json.id as string;
+    const txUrl = `/api/v1/states/acme/draining/default/transactions/${tx}`;
+    expect((await backend("draining", tx, stateFile(1, { a: "one" }))).status).toBe(200);
+    // Past the limit already, and the client is still sending.
+    const big = held("x".repeat(6000));
+    const sent = backend("draining", tx, big.body);
+    await until("the refusal to be recorded", async () => /refused a state its apply wrote/.test((await call("GET", txUrl)).json.attention ?? ""), 5000);
+    const commit = await call("POST", `${txUrl}/commit`);
+    expect(commit.status, commit.text).toBe(409);
+    big.end("x".repeat(1000));
+    expect((await sent).status).toBe(413);
+    expect((await call("GET", "/acme/draining")).status).toBe(404);
+    expect((await call("POST", `${txUrl}/abort`, ROOT_KEY, { discard_state: true })).status).toBe(200);
+  });
+
+  it("does not let a state sent earlier replace one sent after it", async () => {
+    const tx = (await call("POST", "/api/v1/states/acme/late/default/transactions", ROOT_KEY, {})).json.id as string;
+    const txUrl = `/api/v1/states/acme/late/default/transactions/${tx}`;
+    // Writes that are slow to arrive, for example ones the client sent again after a timeout: one too large, one not.
+    const slowBig = held("{");
+    const slowBigSent = backend("late", tx, slowBig.body);
+    const text = JSON.stringify(stateFile(3, { a: "three" }));
+    const slow = held(text.slice(0, 20));
+    const slowSent = backend("late", tx, slow.body);
+    // The server has the start of them before the later writes.
+    await new Promise((r) => setTimeout(r, 300));
+    expect((await backend("late", tx, stateFile(4, { a: "x".repeat(6000) }))).status).toBe(413);
+    expect((await backend("late", tx, stateFile(5, { a: "five" }))).status).toBe(200);
+    expect((await call("GET", txUrl)).json.attention).toBeNull();
+    // The server refuses the one too large, but it was sent before the state the transaction holds, which it leaves be.
+    slowBig.end("x".repeat(6000));
+    expect((await slowBigSent).status).toBe(413);
+    expect((await call("GET", txUrl)).json.attention).toBeNull();
+    slow.end(text.slice(20));
+    const late = await slowSent;
+    expect(late.status).toBe(409);
+    expect(await late.text()).toContain(`a state sent to transaction ${tx} after this one was already received; this one does not replace it`);
+    expect((await call("GET", txUrl)).json.attention).toBeNull();
+    expect((await call("POST", `${txUrl}/commit`)).status).toBe(200);
+    expect((await call("GET", "/acme/late")).json.resources[0].instances[0].attributes.input).toBe("five");
   });
 
   it("refuses a commit that would make the state larger than the server takes", async () => {

@@ -8,10 +8,11 @@
 // same time.
 
 import { spawn } from "node:child_process";
-import { accessSync, constants, lstatSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
+import { sealRecovery } from "../lib/recovery";
 import { DEFAULT_WORKSPACE, type StateRef, refString } from "../lib/names";
 import { ApiError, type Client, type Connection, UsageError, apiStatePath, backendAddress, backendConfig, statePath } from "./client";
 import { checkPlanBackend } from "./planfile";
@@ -245,8 +246,9 @@ export class Runner {
         `${resolve(ERRORED_STATE)} ${before === "present" ? "already exists" : "could not be checked"}; it may be the only copy of the state an earlier apply wrote. Move it somewhere safe, then apply again; nothing was applied`,
       );
     }
+    let recoveryKey: string | null = null;
     try {
-      await this.client.json<Tx>("POST", this.txPath(txId, "/applying"));
+      recoveryKey = (await this.client.json<Tx & { recovery_key?: string }>("POST", this.txPath(txId, "/applying"))).recovery_key ?? null;
     } catch (e) {
       if (e instanceof ApiError && (e.status === 409 || e.status === 404)) throw new Error(`the plan can no longer be applied; nothing was changed:\n${e.message}`);
       throw e;
@@ -261,7 +263,7 @@ export class Runner {
     // Terraform write it to errored.tfstate in the working directory instead. Committing now would record an older
     // state than the resources that exist, so the transaction stays open and the state is kept. A file that cannot
     // be checked is taken to hold such a state.
-    if (fileState(ERRORED_STATE) !== "absent") await this.keepUnsaved(txId, applyErr ? (applyErr as Error).message : `it wrote ${ERRORED_STATE}`);
+    if (fileState(ERRORED_STATE) !== "absent") await this.keepUnsaved(txId, applyErr ? (applyErr as Error).message : `it wrote ${ERRORED_STATE}`, recoveryKey);
     // Commit even when apply failed part way: the state it wrote describes what now exists.
     let tx: Tx;
     try {
@@ -302,7 +304,7 @@ export class Runner {
    * Keeps the state an apply wrote but could not save: on the server with the transaction, which stays open, and
    * in errored.tfstate. Always throws: an UnsavedStateError when only the file holds it.
    */
-  private async keepUnsaved(txId: string, why: string): Promise<never> {
+  private async keepUnsaved(txId: string, why: string, recoveryKey: string | null): Promise<never> {
     const file = resolve(ERRORED_STATE);
     const next = `Once the server can take the whole state, write it to the transaction and run tofugraph tx commit ${txId}; or discard the transaction with tofugraph tx abort ${txId} --discard-state after moving what it created elsewhere.`;
     let data: Uint8Array<ArrayBuffer>;
@@ -321,15 +323,40 @@ export class Runner {
         this.client.request("PUT", this.txPath(txId, "/unsaved-state"), data, { "content-type": "application/json" }),
       );
     } catch (e) {
+      const failed = `apply failed (${why}), and the server did not take the state it wrote (${data.length} bytes), nor keep it with transaction ${txId}: ${(e as Error).message}.`;
+      // A workflow job's files go with it: the state is left encrypted where the workflow keeps it as an artifact.
+      const copy = await this.keepEncrypted(txId, data, recoveryKey);
+      if (copy) {
+        throw new UnsavedStateError(
+          `${failed} It is in ${file}, and encrypted in ${copy}, which the workflow keeps as the artifact ${RECOVERY_ARTIFACT}. Download that artifact and decrypt the copy with tofugraph tx recover ${txId} <file> --state ${refString(this.state)}. Transaction ${txId} stays open. ${next}`,
+          file,
+        );
+      }
       const hosted = process.env.GITHUB_ACTIONS === "true" ? " This machine's files may be deleted when the job ends, and that state with them." : "";
-      throw new UnsavedStateError(
-        `apply failed (${why}), and the server did not take the state it wrote (${data.length} bytes), nor keep it with transaction ${txId}: ${(e as Error).message}. The only copy of that state is ${file}: keep it.${hosted} Transaction ${txId} stays open. ${next}`,
-        file,
-      );
+      throw new UnsavedStateError(`${failed} The only copy of that state is ${file}: keep it.${hosted} Transaction ${txId} stays open. ${next}`, file);
     }
     throw new Error(
       `apply failed (${why}), and the server did not take the state it wrote (${data.length} bytes). The state is kept with transaction ${txId}, which stays open: read it with tofugraph tx state ${txId} --unsaved. It is also in ${file}. ${next}`,
     );
+  }
+
+  /**
+   * Writes the state encrypted with the transaction's recovery key to the directory TOFUGRAPH_RECOVERY_DIR names, which
+   * the workflow keeps as an artifact. Returns the file, or null when there is no such directory or key, or the copy
+   * could not be written.
+   */
+  private async keepEncrypted(txId: string, data: Uint8Array, recoveryKey: string | null): Promise<string | null> {
+    const dir = process.env.TOFUGRAPH_RECOVERY_DIR;
+    if (!dir || !recoveryKey) return null;
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const file = join(dir, `${txId}.tfstate.enc`);
+      writeFileSync(file, await sealRecovery(Buffer.from(recoveryKey, "base64"), txId, data), { mode: 0o600 });
+      return file;
+    } catch (e) {
+      this.log(`tofugraph: could not keep an encrypted copy of the state: ${(e as Error).message}`);
+      return null;
+    }
   }
 
   /**
@@ -416,6 +443,8 @@ export class Runner {
 
 /** Where OpenTofu and Terraform write a state that the backend refused. */
 export const ERRORED_STATE = "errored.tfstate";
+/** The artifact the workflow keeps the encrypted copies of states in; see workflow.ts. */
+export const RECOVERY_ARTIFACT = "tofugraph-recovery";
 
 /** The exit code that tells tofugraph agent to keep a run's directory, because it holds the only copy of a state. */
 export const KEEP_DIR_EXIT = 3;

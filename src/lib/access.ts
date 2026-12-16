@@ -89,6 +89,7 @@ export type StateOp =
   | "tx.abort"
   | "tx.state"
   | "tx.unsaved.get"
+  | "tx.recovery_key"
   | "tx.unsaved.put"
   | "tx.freeze"
   | "tx.applying"
@@ -118,6 +119,7 @@ const ROUTES: readonly Route[] = [
   ["PUT", ["transactions", "*", "plan"], "tx.plan.put", "plan"],
   ["GET", ["transactions", "*", "state"], "tx.state", "plan"],
   ["GET", ["transactions", "*", "unsaved-state"], "tx.unsaved.get", "plan"],
+  ["GET", ["transactions", "*", "recovery-key"], "tx.recovery_key", "plan"],
   // Kept by an apply whose state the server refused, so only an apply may store it.
   ["PUT", ["transactions", "*", "unsaved-state"], "tx.unsaved.put", "apply"],
   ["PUT", ["transactions", "*", "intent"], "tx.intent", "plan"],

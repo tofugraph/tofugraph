@@ -4,6 +4,7 @@
 const CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1";
 const SETUP_NODE = "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0";
 const SETUP_TOFU = "opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2";
+const UPLOAD_ARTIFACT = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2";
 
 /**
  * The workflow file for a deployment at publicUrl. The job downloads the
@@ -66,5 +67,15 @@ jobs:
         env:
           TOFUGRAPH_URL: ${publicUrl}
           TOFUGRAPH_RUN: \${{ inputs.run }}
+          TOFUGRAPH_RECOVERY_DIR: \${{ runner.temp }}/tofugraph-recovery
+      # When the server took no copy of the state an apply wrote, the runner leaves one here, encrypted with a key
+      # that only the server holds; tofugraph tx recover decrypts it.
+      - name: Keep the state the server did not take
+        if: failure()
+        uses: ${UPLOAD_ARTIFACT}
+        with:
+          name: tofugraph-recovery
+          path: \${{ runner.temp }}/tofugraph-recovery
+          if-no-files-found: ignore
 `;
 }
