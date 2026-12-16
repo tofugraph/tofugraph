@@ -273,6 +273,10 @@ describe("an apply that stops sending heartbeats", () => {
     });
     const start = (principal: string, recoveryOnly: boolean) =>
       stub.fetch(`http://state/api/transactions/${tx}/applying`, { method: "POST", headers: as(principal, recoveryOnly), body: "{}" });
+    // Nor may it commit before it started the apply: that would end the transaction with its plan unapplied.
+    const early = await stub.fetch(`http://state/api/transactions/${tx}/commit`, { method: "POST", headers: as("run:quiet", false), body: "{}" });
+    expect(early.status, await early.text()).toBe(409);
+    expect((await h.api<{ status: string }>("GET", T(tx), h.adminKey)).body.status).toBe("open");
     const refused = await start("run:quiet", true);
     expect(refused.status).toBe(409);
     expect(await refused.text()).toContain("stopped reporting before it started the apply");
