@@ -95,6 +95,8 @@ interface Caller {
   role: Role;
   /** For a run token, the one transaction it may use. */
   boundTx: string | null;
+  /** For the token of an apply run that stopped reporting: it may only use a transaction whose apply it started. */
+  recoveryOnly: boolean;
 }
 
 interface TxLog {
@@ -275,6 +277,7 @@ export class StateDO extends DurableObject<Env> {
         principal: req.headers.get("x-tg-principal") ?? "",
         role,
         boundTx: req.headers.get("x-tg-bound-tx"),
+        recoveryOnly: req.headers.get("x-tg-recovery-only") === "1",
       };
       const [, area, ...rest] = url.pathname.split("/");
       if (area === "backend" && rest.length === 1) return await this.backend(req, url, ref, c, rest[0]!);
@@ -694,6 +697,10 @@ export class StateDO extends DurableObject<Env> {
    */
   private mayUse(t: TxRow, c: Caller, change: boolean): void {
     if (c.boundTx !== null && c.boundTx !== t.id) throw new HttpError(403, "a run token can only use its own transaction");
+    // A run that stopped reporting may finish the apply it started, and nothing else: whether it started one is settled here, not by the orchestrator.
+    if (c.recoveryOnly && t.apply_started_by !== c.principal) {
+      throw new HttpError(409, `the run stopped reporting before it started the apply of transaction ${t.id}, so it may no longer use it; nothing was applied`);
+    }
     if (allows(c.role, "apply")) return;
     if (t.owner === null || t.owner !== c.principal) {
       throw new HttpError(403, `transaction ${t.id} was opened by another key; only that key, an applier or an admin can use it`);
@@ -752,13 +759,25 @@ export class StateDO extends DurableObject<Env> {
   /**
    * Settles whether run principal started the apply of transaction id. If
    * no apply started, the run may no longer start one, so the orchestrator
-   * can stop waiting for it. Only the orchestrator calls this, as an admin.
+   * can stop waiting for it. A run from before runners asked first (legacy)
+   * may be applying without the server knowing, so its apply is recorded
+   * as started instead: the transaction is then neither aborted nor
+   * expired until someone commits or discards it. Only the orchestrator
+   * calls this, as an admin.
    */
-  private fenceTx(id: string, principal: unknown): { status: string; applied: "state" | "apply" | null; started_by_run: boolean } {
+  private fenceTx(id: string, principal: unknown, legacy: boolean): { status: string; applied: "state" | "apply" | null; started_by_run: boolean } {
     if (typeof principal !== "string" || !/^run:[A-Za-z0-9_-]{1,64}$/.test(principal)) throw new HttpError(400, "principal must be run:ID");
     let out!: { status: string; applied: "state" | "apply" | null; started_by_run: boolean };
     this.ctx.storage.transactionSync(() => {
       const t = this.getTx(id);
+      if (legacy && t.status === "open" && t.apply_started_at === null) {
+        t.apply_started_at = Date.now();
+        t.apply_started_by = principal;
+        t.frozen = 1;
+        t.attention = "an apply run from before the server was upgraded may have changed resources; commit it or discard it once it ended";
+        this.log(t, "warn", `${principal} was applying when the server was upgraded and may be changing resources; the transaction is kept until someone commits or discards it`);
+        this.putTx(t);
+      }
       const startedByRun = t.apply_started_by === principal;
       if (t.status === "open" && t.apply_started_at === null) {
         const fenced = JSON.parse(t.fenced ?? "[]") as string[];
@@ -1403,8 +1422,8 @@ export class StateDO extends DurableObject<Env> {
       case "tx.applying":
         return json(txView(await this.serialize(async () => this.startApply(id, c))));
       case "tx.fence": {
-        const body = (await req.json().catch(() => ({}))) as { principal?: unknown } | null;
-        return json(await this.serialize(async () => this.fenceTx(id, body?.principal)));
+        const body = (await req.json().catch(() => ({}))) as { principal?: unknown; legacy?: unknown } | null;
+        return json(await this.serialize(async () => this.fenceTx(id, body?.principal, body?.legacy === true)));
       }
       case "tx.state": {
         const data = await this.readTxState(id, c);

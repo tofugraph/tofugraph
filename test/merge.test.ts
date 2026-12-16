@@ -45,6 +45,20 @@ async function released(n: number) {
   });
 }
 
+/** Two projects in one directory, each with its own state. */
+const TWO = `
+version: 1
+require: [approved]
+apply: on_merge
+projects:
+  - name: app
+    dir: infra/app
+    state: app
+  - name: app2
+    dir: infra/app
+    state: app2
+`;
+
 describe.skipIf(!BIN)("applying on merge", () => {
   it("ignores apply: on_merge in the pull request's own .tofugraph.yml", async () => {
     // The default branch has no .tofugraph.yml, so the tenant's before_merge holds.
@@ -219,5 +233,33 @@ describe.skipIf(!BIN)("states of more than one repository", () => {
     );
     expect((await h.runsOf(6)).filter((r) => r.command === "apply")).toEqual([]);
     expect(await h.state()).toMatchObject({ "terraform_data.a": "a4" });
+  });
+  it("ends the plans it does not apply on merge, so that they hold no reservations", async () => {
+    expect((await h.api("PUT", "/api/v1/tenants/acme/orchestration", h.adminKey, { repos: ["acme/infra"], require: ["approved"] })).status).toBe(200);
+    gh.configs.set("main", TWO);
+    const n = 20;
+    // It changes b, which no other pull request here holds, and creates app2's resources.
+    const a = (await h.state())["terraform_data.a"]!;
+    h.commit(`m${n}`, a, "b20", TWO);
+    gh.pulls.set(n, { number: n, sha: `m${n}`, ref: `pr${n}`, files: ["infra/app/main.tf"], mergeable: true, reviews: [{ user: "carol", state: "APPROVED" }] });
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("opened", n));
+    const plans = await h.finished(n, "plan", 2);
+    expect(plans.map((p) => p.status), JSON.stringify(plans)).toEqual(["succeeded", "succeeded"]);
+    // The tenant's settings change, and only app is planned again under them: app2's plan is stale.
+    expect((await h.api("PUT", "/api/v1/tenants/acme/orchestration", h.adminKey, { repos: ["acme/infra"], require: ["approved", "mergeable"] })).status).toBe(200);
+    await gh.webhook(h.url, "issue_comment", gh.commentEvent(n, "carol", "tofugraph plan -p app"));
+    await until("app planned again", async () =>
+      (await h.runsOf(n)).some((r) => r.command === "plan" && r.project === "app" && r.status === "succeeded" && (r as { actor?: string }).actor === "carol"),
+    );
+    gh.configs.set(`merge${n}`, TWO);
+    Object.assign(gh.pulls.get(n)!, { state: "closed", merged: true, mergedBy: "dave", mergeCommit: `merge${n}` });
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("closed", n));
+    const [apply] = await h.finished(n, "apply");
+    expect(apply!.project).toBe("app");
+    await until("app2's plan discarded", async () => {
+      const r = await h.api<{ transactions: unknown[] }>("GET", "/api/v1/states/acme/app2/default/transactions?status=open", h.adminKey);
+      return r.body.transactions.length === 0;
+    });
+    gh.configs.delete("main");
   });
 });
