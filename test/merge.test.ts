@@ -2,6 +2,8 @@
 // what conditions, which come from the default branch and the tenant, and
 // which states it may name once the tenant has more than one repository.
 
+import { cpSync } from "node:fs";
+import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { BIN, Harness, TOFUGRAPH_YML, until } from "./harness";
 
@@ -45,7 +47,7 @@ async function released(n: number) {
   });
 }
 
-/** Two projects in one directory, each with its own state. */
+/** Two projects, each with its own directory and state. */
 const TWO = `
 version: 1
 require: [approved]
@@ -55,7 +57,7 @@ projects:
     dir: infra/app
     state: app
   - name: app2
-    dir: infra/app
+    dir: infra/app2
     state: app2
 `;
 
@@ -240,8 +242,10 @@ describe.skipIf(!BIN)("states of more than one repository", () => {
     const n = 20;
     // It changes b, which no other pull request here holds, and creates app2's resources.
     const a = (await h.state())["terraform_data.a"]!;
-    h.commit(`m${n}`, a, "b20", TWO);
-    gh.pulls.set(n, { number: n, sha: `m${n}`, ref: `pr${n}`, files: ["infra/app/main.tf"], mergeable: true, reviews: [{ user: "carol", state: "APPROVED" }] });
+    // Each project has its own directory, so that its two plans, run in the same checkout here, do not share one.
+    const dir = h.commit(`m${n}`, a, "b20", TWO);
+    cpSync(join(dir, "infra/app"), join(dir, "infra/app2"), { recursive: true });
+    gh.pulls.set(n, { number: n, sha: `m${n}`, ref: `pr${n}`, files: ["infra/app/main.tf", "infra/app2/main.tf"], mergeable: true, reviews: [{ user: "carol", state: "APPROVED" }] });
     await gh.webhook(h.url, "pull_request", gh.pullEvent("opened", n));
     const plans = await h.finished(n, "plan", 2);
     expect(plans.map((p) => p.status), JSON.stringify(plans)).toEqual(["succeeded", "succeeded"]);
