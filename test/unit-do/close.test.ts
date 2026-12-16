@@ -257,8 +257,15 @@ describe("closes recorded by the server before the one that records them as hand
     addPull(t, 16, "s1");
     t.db.prepare("UPDATE pulls SET state = 'merged' WHERE number IN (15, 16)").run();
     t.db.prepare("UPDATE pulls SET close_at = ? WHERE number = 16").run(Date.now() + 60_000);
+    // A later build queued the close of 17 as a delivery to try again.
+    addPull(t, 17, "s1");
+    t.db.prepare("UPDATE pulls SET state = 'merged' WHERE number = 17").run();
+    t.db
+      .prepare("INSERT INTO events (delivery, key, name, payload, attempts, next_at, received_at, error) VALUES ('d17', 'acme/infra#17', 'pull_request', ?, 1, ?, ?, NULL)")
+      .run(JSON.stringify({ action: "closed", pull_request: { number: 17 } }), Date.now() + 60_000, 1);
     migrateOrchestration(sqlStorage(t.db));
     expect(pullRow(t, 15)).toMatchObject({ close_handled: "merged" });
     expect(pullRow(t, 16)).toMatchObject({ close_handled: null });
+    expect(pullRow(t, 17)).toMatchObject({ close_handled: null });
   });
 });
