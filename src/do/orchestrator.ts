@@ -74,6 +74,7 @@ const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["runs", "delivery", "TEXT"],
   ["events", "moved", "INTEGER NOT NULL DEFAULT 0"],
   ["runs", "claim_by", "INTEGER"],
+  ["pulls", "close_handled", "TEXT"],
 ];
 
 /** Adds the columns that are missing. Returns them, as "table.column". */
@@ -89,6 +90,8 @@ export function migrateOrchestration(sql: SqlStorage): Set<string> {
   // A delivery tried before the server recorded whether an attempt moved the pull request may have moved it: it plans
   // afresh when it is tried again, as it did before.
   if (added.has("events.moved")) sql.exec("UPDATE events SET moved = 1 WHERE attempts > 0");
+  // A pull request recorded as merged or closed had its close handled, as the server before this one took it.
+  if (added.has("pulls.close_handled")) sql.exec("UPDATE pulls SET close_handled = state WHERE state IN ('merged', 'closed')");
   // How long a workflow may claim its run was told by deadline alone. A run whose workflow was confirmed, or whose last
   // attempt was sent, keeps that time. One that waits to be tried again, or for its pull request's applies, may have
   // started a workflow at any of its attempts: that workflow has a whole claim time from now.
@@ -614,7 +617,9 @@ export class Orchestrator {
       }
     }
     this.sql.exec("DELETE FROM deliveries WHERE at < ?", Date.now() - DELIVERY_MEMORY);
-    this.sql.exec("DELETE FROM comment_heads WHERE at < ?", Date.now() - DELIVERY_MEMORY);
+    // The head an apply comment was first read at is kept while its delivery waits to be tried again, however long ago
+    // that was: a delivery GitHub sent again just before it is forgotten still applies only that head.
+    this.sql.exec("DELETE FROM comment_heads WHERE at < ? AND delivery NOT IN (SELECT delivery FROM events)", Date.now() - DELIVERY_MEMORY);
     this.armAlarm();
   }
 
@@ -711,7 +716,8 @@ export class Orchestrator {
        ON CONFLICT (repo, number) DO UPDATE SET repo_id = excluded.repo_id, installation_id = excluded.installation_id, head_sha = excluded.head_sha,
          base_ref = excluded.base_ref, default_branch = excluded.default_branch, fork = excluded.fork, state = excluded.state, config = excluded.config, config_error = excluded.config_error,
          projects = excluded.projects, note = excluded.note, comment_id = excluded.comment_id, comment_hash = excluded.comment_hash,
-         statuses = excluded.statuses, held = excluded.held, updated_at = excluded.updated_at`,
+         statuses = excluded.statuses, held = excluded.held, updated_at = excluded.updated_at,
+         close_handled = CASE WHEN excluded.state = 'open' THEN NULL ELSE pulls.close_handled END`,
       p.repo, p.number, p.repo_id, p.installation_id, p.head_sha, p.base_ref, p.default_branch, p.fork, p.state, p.config, p.config_error, p.projects, p.note,
       p.comment_id, p.comment_hash, p.statuses, p.held, p.updated_at,
     );
@@ -1075,8 +1081,10 @@ export class Orchestrator {
     // A merged pull request stays merged: a close that says otherwise is older than the merge.
     if (cur.state === "merged" && !pr.merged) return;
     // Each close is handled once: a second delivery for a merge already handled must not apply or discard again.
-    // A retry goes on, since the attempt before it may have stopped before it finished.
-    if (!retry && cur.state === (pr.merged ? "merged" : "closed")) return;
+    // A retry goes on, since the attempt before it may have stopped before it finished. Whether it was handled is
+    // recorded apart from the state seen: a late close that saw the merge and never finished handling it does not
+    // make the merge's own delivery skip it.
+    if (!retry && cur.close_handled === (pr.merged ? "merged" : "closed")) return;
     const { pull } = this.upsertPull(installation, repo, pr);
     const cfg = this.config(pull);
     if (pr.merged && cfg?.apply === "on_merge") {
@@ -1153,6 +1161,7 @@ export class Orchestrator {
           // plans: also an older plan of a project applied now, for example one whose own apply failed before it started.
           await this.discardPlans(pull, null, "the pull request was merged", false, new Set(ready.map((v) => v.plan!.tx_id!)));
           await this.startApplies(pull, ready.map((v) => v.name), merger!, effective!);
+          this.closeHandled(pull);
           await this.publish(pull);
           return;
         }
@@ -1163,7 +1172,14 @@ export class Orchestrator {
     // them keeps them.
     await this.discardPlans(pull, null, pr.merged ? "the pull request was merged" : "the pull request was closed", !!pr.merged && cfg?.apply === "on_merge");
     this.savePull(pull);
+    this.closeHandled(pull);
     await this.publish(pull);
+  }
+
+  /** Records that the pull request's close, or merge, as it is recorded now, was handled. */
+  private closeHandled(pull: PullRow): void {
+    pull.close_handled = pull.state;
+    this.sql.exec("UPDATE pulls SET close_handled = ? WHERE repo = ? AND number = ?", pull.state, pull.repo, pull.number);
   }
 
   /** The projects of a configuration with these names. */

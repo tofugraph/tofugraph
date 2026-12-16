@@ -120,3 +120,41 @@ describe("a close the server before the queue of deliveries was trying again", (
     expect(pullRow(t, 11)).toMatchObject({ state: "open" });
   });
 });
+
+describe("a merge that a late close saw first", () => {
+  it("is still handled when the close stops before it handled it", async () => {
+    const { t } = withAborts();
+    addPull(t, 9, "s1");
+    addRun(t, { id: "p9", number: 9, project: "app", command: "plan", status: "succeeded", tx: "T9", changes: 1 });
+    const app = { name: "app", dir: "infra/app", state: "app", workspace: "default" };
+    const stored = { apply: "on_merge", runner: "actions", require: [], base_require: [], policy: 1, projects: [app] };
+    t.o.config = () => stored;
+    t.db.prepare("UPDATE runs SET plan_sha256 = 'f00d', policy = ? WHERE id = 'p9'").run(await t.o.policyDigest(stored));
+    t.o.views = () => [{ name: "app", plan: { status: "succeeded", summary: { instances: 1 }, tx_id: "T9" }, apply: null }];
+    t.o.applyRefusal = () => null;
+    t.o.requirements = async () => [];
+    t.o.publish = async () => undefined;
+    const merged = { ...closeEvent(9, "s1", true), merged_by: { login: "dave" }, merge_commit_sha: "m9" };
+    // The close of an earlier time arrives late, finds the pull request merged, and fails while it checks the merge.
+    t.o.gh = async () => github(merged);
+    t.o.mergedPolicy = async () => {
+      throw new Error("GitHub is unavailable");
+    };
+    await expect(t.o.closed(1, REPO, closeEvent(9, "s1"), false, false)).rejects.toThrow("GitHub is unavailable");
+    expect(pullRow(t, 9)).toMatchObject({ state: "merged" });
+    // Tried again, GitHub no longer knows the pull request: the close is older than the merge and changes nothing.
+    t.o.gh = async () => github(404);
+    await t.o.closed(1, REPO, closeEvent(9, "s1"), true, false);
+    // The merge's own delivery still applies the plan.
+    t.o.gh = async () => github(merged);
+    t.o.mergedPolicy = async () => ({ require: [], live: { runner: "actions", apply: "on_merge", require: [] } });
+    const started: string[] = [];
+    t.o.startApplies = async (_: unknown, names: string[]) => void started.push(...names);
+    await t.o.closed(1, REPO, merged, false, false);
+    expect(started).toEqual(["app"]);
+    // Handled once: the same merge delivered again starts nothing more.
+    await t.o.closed(1, REPO, merged, false, false);
+    expect(started).toEqual(["app"]);
+  });
+});
+
