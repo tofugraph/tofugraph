@@ -4,6 +4,7 @@ import type { Env } from "./env";
 import { sha256Hex, timingSafeEqual } from "./lib/crypto";
 import { error, HttpError, intParam, json } from "./lib/http";
 import { DEFAULT_WORKSPACE, globMatch, validRef, validTenant, type StateRef } from "./lib/names";
+import { globError } from "./lib/glob";
 import { allows, type Permission, type Principal } from "./lib/roles";
 import { backendPermission, pathSegment, pathSegments, stateRoute, validTxId, type BackendOp } from "./lib/access";
 import type { SearchItem } from "./lib/search";
@@ -11,7 +12,7 @@ import { handleGitHub } from "./github";
 import { githubUrls, TokenError, verifyActionsToken } from "./lib/github";
 import { workflowFile } from "./lib/orch/workflow";
 import type { AgentInfo } from "./do/orchestrator";
-import type { KeyInfo } from "./do/tenant";
+import { addSummary, type InstanceSummary, type KeyInfo } from "./do/tenant";
 
 export { StateDO } from "./do/state";
 export { TenantDO } from "./do/tenant";
@@ -60,7 +61,7 @@ function credentials(req: Request): Credentials | null {
 
 /** The tenant named in a tgk_ or tgr_ secret, which is <prefix>_<tenant>_<43 characters>. */
 function keyTenant(secret: string): string | null {
-  if (secret.length <= 4 + 1 + 1 + 43 || secret[secret.length - 44] !== "_") return null;
+  if (secret.length < 4 + 1 + 1 + 43 || secret[secret.length - 44] !== "_") return null;
   const tenant = secret.slice(4, -44);
   return validTenant(tenant) ? tenant : null;
 }
@@ -124,8 +125,12 @@ function need(p: Principal, perm: Permission, tenant: string, state?: string, wo
  * and nothing else.
  */
 function needOwnRun(p: Principal, parts: readonly string[]): void {
-  if (p.tx === undefined) return;
   const [a, t, b, c, d, e] = parts;
+  if (p.reportOnly) {
+    if (a === "tenants" && t === p.tenant && b === "runs" && `run:${c}` === p.id && d === "report" && parts.length === 5) return;
+    throw new HttpError(403, "this run has reported; its token can only repeat that report");
+  }
+  if (p.tx === undefined) return;
   if (a === "tenants" && t === p.tenant && b === "runs" && `run:${c}` === p.id && (d === "heartbeat" || d === "report") && parts.length === 5) return;
   if (a === "states" && t === p.tenant && d === "transactions" && e === p.tx) return;
   throw new HttpError(403, "a run token can only report on its own run and use its own transaction");
@@ -229,6 +234,7 @@ async function backend(req: Request, url: URL, env: Env, p: Principal, txId: str
   }
   const perm = backendPermission(op, !!txId);
   if (!perm) return error(405, "method not allowed", {});
+  if (p.reportOnly) throw new HttpError(403, "this run has reported; its token can only repeat that report");
   need(p, perm, ref.tenant, ref.state, ref.workspace);
   if (p.tx !== undefined && txId !== p.tx) throw new HttpError(403, "a run token can only use its own transaction");
   if (perm !== "read") await tenantExists(env, p, ref.tenant);
@@ -420,7 +426,8 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
         need(p, "read", tenant);
         // The settings name the states each repository may use, which a key limited to some states does not see.
         needAllStates(p, "read the tenant's pull request settings");
-        return json({ config: await t.orchestrationConfig() });
+        const r = await t.orchestrationConfig();
+        return "error" in r ? json(r, 409) : json(r);
       }
       if (m === "PUT") {
         need(p, "admin", tenant);
@@ -455,7 +462,8 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
         needAllStates(p, "read the tenant's workflow file");
         if (!app) return error(409, "no GitHub App is set up; run tofugraph github setup with the root key");
         const cfg = await t.orchestrationConfig();
-        return json({ path: `.github/workflows/${cfg.workflow}`, content: workflowFile(app.public_url, VERSION, __RUNNER_SHA256__) });
+        if ("error" in cfg) return error(409, cfg.error);
+        return json({ path: `.github/workflows/${cfg.config.workflow}`, content: workflowFile(app.public_url, VERSION, __RUNNER_SHA256__) });
       }
     }
     if (what === "runs") {
@@ -523,8 +531,8 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
     need(p, route.perm, ref.tenant, ref.state, ref.workspace);
     if (route.perm !== "read") await tenantExists(env, p, ref.tenant);
     if (m === "GET") return stateApi(env, ref, p, m, rest, q);
-    // Plan files are raw bytes; every other body is JSON.
-    if (route.op === "tx.plan.put") return stateApi(env, ref, p, m, rest, q, { raw: req.body });
+    // Plan files and unsaved states are raw bytes; every other body is JSON.
+    if (route.op === "tx.plan.put" || route.op === "tx.unsaved.put") return stateApi(env, ref, p, m, rest, q, { raw: req.body });
     // Setting a retention override needs a body: null removes it, so an empty one must not stand for {}.
     return stateApi(env, ref, p, m, rest, q, { json: route.op === "retention.set" ? await readJson(req) : await readJsonOrEmpty(req) });
   }
@@ -537,6 +545,14 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
 const FANOUT = 6;
 const MAX_STATES_PER_PAGE = 40;
 
+/** The state glob of a query, if it is within the limits. */
+function stateGlobParam(q: URLSearchParams): string | null {
+  const g = q.get("state");
+  const msg = g === null ? null : globError(g);
+  if (msg) throw new HttpError(400, `state: ${msg}`);
+  return g;
+}
+
 /**
  * Searches every state of a tenant the key can reach. The cursor is
  * "state/workspace" plus, when a state was cut short, a newline and the
@@ -544,7 +560,7 @@ const MAX_STATES_PER_PAGE = 40;
  */
 async function tenantSearch(env: Env, p: Principal, tenant: string, q: URLSearchParams) {
   const limit = Math.max(1, Math.min(intParam(q.get("limit"), "limit", 100)!, 1000));
-  const stateGlob = q.get("state");
+  const stateGlob = stateGlobParam(q);
   const ws = q.get("workspace");
   let states = (await env.TENANT.getByName(tenant).listStates()).filter(
     (s) => canReach(p, tenant, s.state) && (!stateGlob || globMatch(stateGlob, s.state)) && (!ws || s.workspace === ws),
@@ -604,25 +620,49 @@ async function tenantSearch(env: Env, p: Principal, tenant: string, q: URLSearch
   return next ? { resources: out, next } : { resources: out };
 }
 
+/** States whose summary the tenant's catalog does not hold yet are asked directly, at most this many per request. */
+const MAX_SUMMARY_CALLS = 30;
+
+/** At most this many states that could not be counted are named in one answer; the others are only counted. */
+const MAX_INCOMPLETE = 100;
+
+/**
+ * Adds up the instances of every state the key can reach. The tenant's
+ * catalog holds each state's summary as of its last write. States written
+ * before the catalog held summaries are asked directly, which also stores
+ * their summary in the catalog; states that could not be counted are listed
+ * under incomplete.
+ */
 async function tenantSummary(env: Env, p: Principal, tenant: string, q: URLSearchParams) {
-  const stateGlob = q.get("state");
-  const states = (await env.TENANT.getByName(tenant).listStates()).filter((s) => canReach(p, tenant, s.state) && (!stateGlob || globMatch(stateGlob, s.state)));
-  const total = { instances: 0, by_type: {} as Record<string, number>, by_module: {} as Record<string, number>, by_provider: {} as Record<string, number>, by_state: {} as Record<string, number> };
-  for (let i = 0; i < states.length; i += FANOUT) {
-    const batch = states.slice(i, i + FANOUT);
+  const stateGlob = stateGlobParam(q);
+  // The tenant object filters and adds up the summaries, so the answer stays small however many states there are.
+  const after = q.get("after");
+  if (after !== null && !/^[^/]+\/[^/]+$/.test(after)) throw new HttpError(400, "after must be STATE/WORKSPACE, as next gave it");
+  const { missing, uncounted, uncounted_more, next, ...total } = await env.TENANT.getByName(tenant).summarize(p.states ?? null, stateGlob ?? null, MAX_SUMMARY_CALLS, after);
+  const incomplete: { state: string; workspace: string; error: string }[] = uncounted.slice(0, MAX_INCOMPLETE).map((s) => ({ ...s, error: "not counted yet; ask again" }));
+  let incompleteMore = uncounted_more + Math.max(0, uncounted.length - MAX_INCOMPLETE);
+  for (let i = 0; i < missing.length; i += FANOUT) {
+    const batch = missing.slice(i, i + FANOUT);
     const rs = await Promise.all(
       batch.map(async (s) => {
-        const r = await stateApi(env, { tenant, state: s.state, workspace: s.workspace }, p, "GET", ["summary"], new URLSearchParams());
-        return { s, sum: (await r.json()) as { instances: number; by_type: Record<string, number>; by_module: Record<string, number>; by_provider: Record<string, number> } };
+        try {
+          const r = await stateApi(env, { tenant, state: s.state, workspace: s.workspace }, p, "GET", ["summary"], new URLSearchParams());
+          const body = (await r.json()) as InstanceSummary & { error?: string };
+          return r.ok ? { s, sum: body } : { s, error: body.error ?? `status ${r.status}` };
+        } catch (e) {
+          return { s, error: e instanceof Error ? e.message : String(e) };
+        }
       }),
     );
-    for (const { s, sum } of rs) {
-      total.instances += sum.instances;
-      total.by_state[`${s.state}/${s.workspace}`] = sum.instances;
-      for (const k of ["by_type", "by_module", "by_provider"] as const) for (const [n, c] of Object.entries(sum[k])) total[k][n] = (total[k][n] ?? 0) + c;
+    for (const r of rs) {
+      if (r.sum) addSummary(total, r.s, r.sum);
+      else if (incomplete.length < MAX_INCOMPLETE) incomplete.push({ state: r.s.state, workspace: r.s.workspace, error: r.error ?? "unknown error" });
+      else incompleteMore++;
     }
   }
-  return total;
+  const page = next ? { next } : {};
+  if (!incomplete.length && !incompleteMore) return { ...total, ...page };
+  return { ...total, incomplete, ...(incompleteMore ? { incomplete_more: incompleteMore } : {}), ...page };
 }
 
 

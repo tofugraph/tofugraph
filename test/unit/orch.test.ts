@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { parseCommand } from "../../src/lib/orch/commands";
-import { ConfigError, DEFAULT_CENTRAL, globRegex, parseCentral, parseRepoConfig, projectMatches, repoStateGlobs } from "../../src/lib/orch/config";
-import { renderComment, statuses, tail, type ProjectView } from "../../src/lib/orch/render";
+import { ConfigError, DEFAULT_CENTRAL, parseCentral, parseRepoConfig, projectMatches, repoStateGlobs } from "../../src/lib/orch/config";
+import { checksProblem } from "../../src/lib/orch/checks";
+import { escapeFence, renderComment, statuses, tail, type ProjectView } from "../../src/lib/orch/render";
 
 describe("repository config", () => {
   const yml = `
@@ -52,6 +53,19 @@ projects:
   it("validates central config", () => {
     expect(parseCentral({ require: ["checks"], apply: "on_merge" })).toMatchObject({ require: ["checks"], apply: "on_merge", workflow: "tofugraph.yml" });
     expect(() => parseCentral({ require: ["nothing"] })).toThrow(/unknown requirement/);
+  });
+
+  it("reads saved settings whose globs predate the size limits", () => {
+    const many = Array.from({ length: 150 }, (_, i) => `org/repo-${i}`);
+    const long = "a".repeat(300) + "*";
+    const wild = "*a".repeat(20);
+    const v = { repos: many, states: [long], repo_states: { [wild]: [long] } };
+    expect(() => parseCentral(v)).toThrow(/at most 100 globs/);
+    expect(() => parseCentral({ states: [long] })).toThrow(/longer than/);
+    expect(() => parseCentral({ repo_states: { [wild]: ["s"] } })).toThrow(/wildcards/);
+    expect(parseCentral(v, true)).toMatchObject({ repos: many, states: [long], repo_states: { [wild]: [long] } });
+    // Saved settings still have to make sense.
+    expect(() => parseCentral({ repos: "org/*" }, true)).toThrow(/list of strings/);
     expect(() => parseCentral({ workflow: "../x.yml" })).toThrow(/workflow/);
     expect(() => parseCentral({ colour: 1 })).toThrow(/unknown setting/);
   });
@@ -75,11 +89,12 @@ projects:
     expect(() => parseCentral({ repo_states: { "acme/*": "app" } })).toThrow(/list of strings/);
   });
 
-  it("compiles globs", () => {
-    expect(globRegex("a/**/b.tf").test("a/b.tf")).toBe(true);
-    expect(globRegex("a/**/b.tf").test("a/x/y/b.tf")).toBe(true);
-    expect(globRegex("a/*.tf").test("a/x/b.tf")).toBe(false);
-    expect(globRegex("acme/*").test("acme/infra")).toBe(true);
+  it("refuses globs that are too long or have too many wildcards", () => {
+    const many = "*a".repeat(17);
+    expect(() => parseRepoConfig(`version: 1\nprojects:\n  - dir: x\n    state: s\n    when_modified: ["${many}"]\n`, DEFAULT_CENTRAL)).toThrow(/more than 16 wildcards/);
+    expect(() => parseCentral({ states: ["a".repeat(257)] })).toThrow(/longer than 256/);
+    expect(() => parseCentral({ repo_states: { [many]: ["x"] } })).toThrow(/wildcards/);
+    expect(() => parseCentral({ repos: Array.from({ length: 101 }, (_, i) => `acme/r${i}`) })).toThrow(/at most 100 globs/);
   });
 });
 
@@ -89,8 +104,9 @@ describe("comment commands", () => {
     expect(parseCommand("\n  Tofugraph apply -p a --project b --project=c\nthanks")).toEqual({ command: { name: "apply", projects: ["a", "b", "c"] } });
     expect(parseCommand("tofugraph")).toEqual({ command: { name: "help", projects: [] } });
     expect(parseCommand("looks good, tofugraph apply")).toBeNull();
-    expect(parseCommand("tofugraph destroy")).toEqual({ error: 'unknown command "destroy"' });
-    expect(parseCommand("tofugraph apply -p")).toEqual({ error: "-p needs a project name" });
+    expect(parseCommand("tofugraph destroy")).toEqual({ error: "unknown command `destroy`" });
+    expect(parseCommand("tofugraph apply -p")).toEqual({ error: "`-p` needs a project name" });
+    expect(parseCommand("tofugraph plan @someone`x`")).toEqual({ error: "unexpected argument `@someonex`" });
     expect(parseCommand("tofugraph unlock -p a")).toEqual({ error: "unlock takes no projects" });
   });
 });
@@ -171,5 +187,60 @@ describe("rendering", () => {
     expect(body.split("</details>").length).toBe(4);
     // No run of three backticks is left inside an output.
     for (const block of body.split("<details>").slice(1)) expect(block.slice(block.indexOf("```\n") + 4, block.lastIndexOf("\n```"))).not.toContain("```");
+    // Longer runs too, which an escape that handled only runs of three left longer when escaped a second time.
+    for (const run of ["````", "`````", "``````` x"]) {
+      const long = Array.from({ length: 3 }, (_, i) => ({ ...view({ output: run.repeat(30_000) }), name: `p${i}` }));
+      const b = renderComment({ sha: "abc", apply: "before_merge", projects: long, note: null, configError: null });
+      expect(b.length).toBeLessThanOrEqual(65_536);
+      expect(b).not.toContain("(cut to fit GitHub's comment limit)");
+      expect(b.split("<details>").length).toBe(b.split("</details>").length);
+      for (const block of b.split("<details>").slice(1)) expect(block.slice(block.indexOf("```\n") + 4, block.lastIndexOf("\n```"))).not.toContain("```");
+    }
+  });
+
+  it("escapes code fences so that escaping again changes nothing", () => {
+    for (let n = 0; n < 12; n++) {
+      const text = `a${"`".repeat(n)}b${"`".repeat(n + 1)}`;
+      const once = escapeFence(text);
+      expect(once).not.toContain("```");
+      expect(escapeFence(once)).toBe(once);
+      expect(once.replace(/\u200b/g, "")).toBe(text);
+    }
+  });
+});
+
+describe("checks requirement", () => {
+  const ok = { name: "ci", status: "completed", conclusion: "success" };
+  const bot = "tofugraph-test[bot]";
+  const bots = [bot];
+  const by = (login: string) => ({ creator: { login } });
+  it("needs at least one other check, and every one passed", () => {
+    expect(checksProblem([], [], bots)).toMatch(/No checks have reported/);
+    expect(checksProblem([{ context: "tofugraph/plan", state: "success", ...by(bot) }, { context: "tofugraph/apply", state: "pending", ...by(bot) }], [], bots)).toMatch(/No checks/);
+    // Only Tofugraph's own two statuses are left out: names that merely look like them count.
+    expect(checksProblem([{ context: "tofugraph/plan", state: "success", ...by(bot) }, { context: "tofugraph/planner", state: "failure", ...by(bot) }], [ok], bots)).toBe(
+      "These checks have not passed: tofugraph/planner.",
+    );
+    expect(checksProblem([{ context: "tofugraph/apply", state: "pending", ...by(bot) }], [ok, { name: "tofugraph-lint", status: "completed", conclusion: "failure" }], bots)).toBe(
+      "These checks have not passed: tofugraph-lint.",
+    );
+    expect(checksProblem([], [ok], bots)).toBeNull();
+    expect(checksProblem([{ context: "lint", state: "success" }], [], bots)).toBeNull();
+    expect(checksProblem([{ context: "lint", state: "pending" }], [ok, { name: "test", status: "in_progress", conclusion: null }], bots)).toBe("These checks have not passed: lint, test.");
+    expect(checksProblem([], [{ name: "e2e", status: "completed", conclusion: "failure" }], bots)).toBe("These checks have not passed: e2e.");
+  });
+
+  it("counts a status named like Tofugraph's that someone else set", () => {
+    expect(checksProblem([{ context: "tofugraph/plan", state: "pending", ...by("mallory") }], [ok], bots)).toBe("These checks have not passed: tofugraph/plan.");
+  });
+
+  it("goes by the newest status of each context", () => {
+    expect(checksProblem([{ context: "lint", state: "success" }, { context: "lint", state: "failure" }], [], bots)).toBeNull();
+    expect(checksProblem([{ context: "lint", state: "failure" }, { context: "lint", state: "success" }], [], bots)).toBe("These checks have not passed: lint.");
+  });
+
+  it("does not pass when there may be more checks than it reads", () => {
+    expect(checksProblem([], Array.from({ length: 1000 }, () => ok), bots)).toMatch(/at least 1000 statuses or check runs, as many as Tofugraph reads/);
+    expect(checksProblem(Array.from({ length: 1000 }, () => ({ context: "lint", state: "success" })), [ok], bots)).toMatch(/at least 1000 statuses or check runs, as many as Tofugraph reads/);
   });
 });

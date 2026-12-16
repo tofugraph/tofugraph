@@ -26,7 +26,8 @@ const checkouts = h.checkouts;
 const runnerResults = h.runnerResults;
 
 beforeAll(async () => {
-  await h.start();
+  // Run output is sealed like states when the deployment has an encryption key.
+  await h.start({ TOFUGRAPH_ENCRYPTION_KEY: Buffer.alloc(32, 9).toString("base64") });
   ({ url, adminKey } = h);
 });
 
@@ -112,7 +113,15 @@ describe.skipIf(!BIN)("pull requests", () => {
     ]);
     expect(steps[download]!["timeout-minutes"]).toBe(5);
     expect(steps[start]!.run!.trim().split("\n")).toEqual([check, `node ${file}`]);
-    expect(steps[start]!.env).toEqual({ TOFUGRAPH_URL: url, TOFUGRAPH_RUN: "${{ inputs.run }}" });
+    expect(steps[start]!.env).toEqual({ TOFUGRAPH_URL: url, TOFUGRAPH_RUN: "${{ inputs.run }}", TOFUGRAPH_RECOVERY_DIR: "${{ runner.temp }}/tofugraph-recovery" });
+    // When the job fails, what the runner left in that directory is kept as an artifact, by an action pinned to a commit.
+    const keep = steps[start + 1] as Step & { uses?: string; with?: Record<string, string> };
+    expect(keep.uses).toMatch(/^actions\/upload-artifact@[0-9a-f]{40}$/);
+    expect(keep.if).toBe("failure() || cancelled()");
+    // The runner's step ends before the job, so that this step has time to run.
+    expect(steps[start]!["timeout-minutes"]).toBe(345);
+    expect((parse(wf.body.content) as { jobs: { run: { "timeout-minutes": number } } }).jobs.run["timeout-minutes"]).toBe(360);
+    expect(keep.with).toEqual({ name: "tofugraph-recovery", path: "${{ runner.temp }}/tofugraph-recovery", "if-no-files-found": "ignore" });
     for (const s of [steps[download]!, steps[start]!]) {
       // GitHub runs shell: bash with -e, so a failed check ends the step and the job.
       expect(s.shell).toBe("bash");
@@ -196,6 +205,11 @@ describe.skipIf(!BIN)("pull requests", () => {
     expect(gh.dispatches[0]).toMatchObject({ workflow: "tofugraph.yml", ref: "main", inputs: { sha: "sha1" } });
     expect(gh.comment(1)).toContain("| app | app/default | +0 ~2 -0 |");
     expect(gh.comment(1)).toContain("waiting for `tofugraph apply`");
+    // The plan's output, stored sealed, reads back in the run and the comment; a list of runs leaves it out.
+    expect(p1!.output).toBeNull();
+    const one = await api<{ output: string }>("GET", `/api/v1/tenants/acme/runs/${p1!.id}`, adminKey);
+    expect(one.body.output).toMatch(/Plan: 0 to add, 2 to change, 0 to destroy/);
+    expect(gh.comment(1)).toMatch(/Plan: 0 to add, 2 to change, 0 to destroy/);
     expect(gh.latestStatuses("sha1")).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ context: "tofugraph/plan", state: "success" }),
@@ -269,7 +283,7 @@ describe.skipIf(!BIN)("pull requests", () => {
     const claim = (q: string) =>
       fetch(`${gh.url}/oidc-token?audience=${encodeURIComponent(url)}&${q}`)
         .then((r) => r.json() as Promise<{ value: string }>)
-        .then((t) => fetch(`${url}/api/v1/tenants/${tenant}/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${t.value}` }, body: JSON.stringify({ protocol: 2 }) }));
+        .then((t) => fetch(`${url}/api/v1/tenants/${tenant}/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${t.value}` }, body: JSON.stringify({ protocol: 3 }) }));
     expect((await claim("repo=evil/repo&repo_id=666")).status).toBe(403);
     expect((await claim("workflow=other.yml")).status).toBe(403);
     // So is the right workflow file started on another branch, such as one a pusher made with their own copy.
@@ -322,8 +336,10 @@ describe.skipIf(!BIN)("pull requests", () => {
     expect(seen.body.runs).toEqual([expect.objectContaining({ id, state: "app", workspace: "default" })]);
     expect((await api("GET", `/api/v1/tenants/acme/runs/${id}`, here)).status).toBe(200);
     expect((await api("POST", `/api/v1/tenants/acme/runs/${id}/report`, token, { ok: false, error: "stopped by the test" })).status).toBe(200);
-    // The token ends with the run.
-    expect((await api("GET", "/api/v1/whoami", token)).status).toBe(401);
+    // The token ends with the run: for a while it may only repeat its report, in case the runner lost the answer.
+    expect((await api("GET", "/api/v1/whoami", token)).status).toBe(403);
+    expect((await api("GET", `${S}/transactions/${claimed.tx_id}`, token)).status).toBe(403);
+    expect((await api<{ status: string }>("POST", `/api/v1/tenants/acme/runs/${id}/report`, token, { ok: true })).body.status).toBe("failed");
   });
 
   it("fails a run whose workflow ends without reporting", async () => {
@@ -431,7 +447,7 @@ describe.skipIf(!BIN)("pull requests", () => {
     const [, id] = queued.run.split("/");
     expect((await api("POST", `/api/v1/tenants/acme/runs/${id}/claim`, otherKey)).status).toBe(403);
     const oidc = await fetch(`${gh.url}/oidc-token?audience=${encodeURIComponent(url)}`).then((r) => r.json() as Promise<{ value: string }>);
-    const viaWorkflow = await fetch(`${url}/api/v1/tenants/acme/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${oidc.value}` }, body: JSON.stringify({ protocol: 2 }) });
+    const viaWorkflow = await fetch(`${url}/api/v1/tenants/acme/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${oidc.value}` }, body: JSON.stringify({ protocol: 3 }) });
     expect(viaWorkflow.status).toBe(409);
     expect(((await viaWorkflow.json()) as { error: string }).error).toContain("self-hosted agent");
     // A failed workflow run whose title names the run does not fail it.

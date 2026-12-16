@@ -22,7 +22,7 @@ const ON_MERGE = TOFUGRAPH_YML + "apply: on_merge\n";
 async function claimAs(d: Dispatch, ref = "main"): Promise<{ id: string; res: Response }> {
   const oidc = (await (await fetch(`${gh.url}/oidc-token?audience=${encodeURIComponent(h.url)}&ref=${ref}`)).json()) as { value: string };
   const id = d.inputs.run!.split("/")[1]!;
-  const res = await fetch(`${h.url}/api/v1/tenants/acme/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${oidc.value}` }, body: JSON.stringify({ protocol: 2 }) });
+  const res = await fetch(`${h.url}/api/v1/tenants/acme/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${oidc.value}` }, body: JSON.stringify({ protocol: 3 }) });
   return { id, res };
 }
 
@@ -114,7 +114,7 @@ describe("pull request settings", () => {
     const many = Array.from({ length: 1000 }, (_, i) => ({ sha: "p2", context: `lint-${i}`, state: "success", description: "", creator: "ci" }));
     gh.statuses.push(...many);
     await say(2, "tofugraph apply");
-    await refused(2, "apply", "The head commit has more than 1000 statuses or check runs, more than Tofugraph reads.");
+    await refused(2, "apply", "The head commit has at least 1000 statuses or check runs, as many as Tofugraph reads, so one it did not read may have failed.");
     gh.statuses = gh.statuses.filter((s) => !(many as typeof gh.statuses).includes(s));
 
     // With every check passed, it applies.

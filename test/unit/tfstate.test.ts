@@ -28,6 +28,22 @@ describe("parseState", () => {
     const dup = { ...res("a", {}), instances: [{ attributes: {} }, { attributes: {} }] };
     expect(() => parseState(state([dup]))).toThrow(StateError);
   });
+
+  it("rejects a number written as 1e2 where an object belongs", () => {
+    // Such a number is kept as its source text, in an object; it must not pass for an instance, resource or output.
+    const empty = state([{ ...res("a", {}), instances: [] }]);
+    expect(() => parseState(empty.replace('"instances":[]', '"instances":[1e2]'))).toThrow("resource terraform_data.a: instance 0 is not an object");
+    expect(() => parseState(state([]).replace('"resources":[]', '"resources":[1e2]'))).toThrow("resource 0 is not an object");
+    // Instances that are not a list are refused, not read as none, which would delete the resource's instances.
+    for (const bad of ["1e2", "7", '"x"', "{}"]) {
+      expect(() => parseState(empty.replace('"instances":[]', `"instances":${bad}`))).toThrow("resource terraform_data.a: instances must be a list");
+    }
+    expect(parseState(empty.replace('"instances":[]', '"instances":null')).resources[0]!.instances).toEqual([]);
+    expect(() => parseState(state([]).replace('"outputs":{}', '"outputs":1e2'))).toThrow("outputs must be an object");
+    expect(() => parseState(state([]).replace('"outputs":{}', '"outputs":{"o":1e2}'))).toThrow('output "o" is not an object');
+    // As a value, it is kept as written.
+    expect(encodeState(parseState(state([res("a", { n: 1 })]).replace('"n":1', '"n":1e2')))).toContain('"n": 1e2');
+  });
 });
 
 describe("instance keys", () => {
@@ -75,6 +91,35 @@ describe("merging", () => {
     expect(m.has("terraform_data.c")).toBe(true);
     const removed = applyInstances(theirs, parseState(state([res("b", {})])), ["terraform_data.a"]);
     expect(instances(removed).has("terraform_data.a")).toBe(false);
+  });
+
+  it("replaces each instance once when a key is given twice, and keeps resource order", () => {
+    const theirs = parseState(state([res("a", { v: "theirs" }), res("b", { v: "theirs" })]));
+    const ours = parseState(state([res("a", { v: "ours" }), res("b", { v: "ours" })]));
+    const merged = applyInstances(theirs, ours, ["terraform_data.b", "terraform_data.b"]);
+    expect(merged.resources.map((r) => r.name)).toEqual(["a", "b"]);
+    expect(merged.resources[1]!.instances).toHaveLength(1);
+    expect((merged.resources[1]!.instances[0]!.attributes as { v: string }).v).toBe("ours");
+  });
+
+  it("merges large states in linear time", () => {
+    const n = 20_000;
+    const many = (v: string) => {
+      const r = res("many", {});
+      r.instances = Array.from({ length: n }, (_, i) => ({ schema_version: 0, attributes: { v }, index_key: i }));
+      return parseState(state([r]));
+    };
+    const theirs = many("theirs");
+    const ours = many("ours");
+    // In reverse order, so that each key is found at the far end of what is left.
+    const keys = [...instances(ours).keys()].reverse();
+    const t0 = performance.now();
+    const merged = applyInstances(theirs, ours, keys);
+    // The quadratic merge took minutes at this size.
+    expect(performance.now() - t0).toBeLessThan(2_000);
+    expect(merged.resources[0]!.instances).toHaveLength(n);
+    expect(merged.resources[0]!.instances[0]!.index_key).toBe(n - 1);
+    expect(merged.resources[0]!.instances.every((i) => (i.attributes as { v: string }).v === "ours")).toBe(true);
   });
 
   it("merges outputs three ways", () => {

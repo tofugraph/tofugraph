@@ -14,6 +14,7 @@ import { pipeline } from "node:stream/promises";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { RUNNER_PROTOCOL } from "../lib/orch/protocol";
 import { UsageError } from "./client";
+import { ERRORED_STATE, KEEP_DIR_EXIT, REPORT_LOST_EXIT, fileState } from "./run";
 import { runApiPath, type ClaimedRun } from "./runner";
 
 /** A run the server offers to agents. */
@@ -73,6 +74,8 @@ export class Agent {
   private readonly base: string;
   private readonly queue = new Map<string, Offer>();
   private readonly active = new Map<string, Promise<void>>();
+  /** Run directories to keep instead of deleting, because they hold the only copy of an apply's state. */
+  private readonly keep = new Set<string>();
   private ws: WebSocket | null = null;
   private timers: NodeJS.Timeout[] = [];
   private stopping = false;
@@ -228,20 +231,25 @@ export class Agent {
       const label = `${offer.repo}#${offer.number} ${offer.project} ${offer.command}`;
       this.o.log(`tofugraph agent: ${label}: claimed run ${offer.run}`);
       // From here on every failure is reported, so the run fails at once instead of timing out.
-      let failure: string | null;
+      let failure: string | null | false;
       try {
         failure = await this.runClaimed(claimed, dir, label);
       } catch (e) {
         failure = (e as Error).message;
       }
-      if (failure) {
+      if (failure === false) {
+        // A failure report now would turn a finished run into a failed one; the server times the run out instead.
+        this.o.log(`tofugraph agent: ${label}: finished, but the runner could not report the result, so the server will time the run out`);
+      } else if (failure) {
         this.o.log(`tofugraph agent: ${label}: ${failure}`);
         await this.reportFailure(claimed, failure);
       } else {
         this.o.log(`tofugraph agent: ${label}: done`);
       }
     } finally {
-      await this.cleanUp(dir);
+      if (this.keep.delete(dir)) {
+        this.o.log(`tofugraph agent: kept ${dir}, because its checkout holds the only copy of the state an apply wrote (${ERRORED_STATE}); delete it once the state is safe`);
+      } else await this.cleanUp(dir);
     }
   }
 
@@ -267,8 +275,8 @@ export class Agent {
     rmSync(dir, { recursive: true, force: true });
   }
 
-  /** Runs a claimed run. Returns null on success, or why it failed. */
-  private async runClaimed(claimed: ClaimedRun, dir: string, label: string): Promise<string | null> {
+  /** Runs a claimed run. Returns null on success, why it failed, or false if it finished but could not report that. */
+  private async runClaimed(claimed: ClaimedRun, dir: string, label: string): Promise<string | null | false> {
     const src = join(dir, "src");
     const home = join(dir, "home");
     let tarball: string;
@@ -294,6 +302,11 @@ export class Agent {
     }
     const { checkout: _checkout, ...forRunner } = claimed;
     const result = await this.spawnRunner(JSON.stringify(forRunner), src, home, label);
+    // A failed apply's checkout is kept when the runner says it holds the only copy of a state, and also when the
+    // runner ended without saying, for example because it was killed, while an errored.tfstate may be there.
+    const errored = claimed.run.command === "apply" && result !== 0 ? fileState(join(src, claimed.run.project.dir || ".", ERRORED_STATE)) : "absent";
+    if (result === KEEP_DIR_EXIT || errored !== "absent") this.keep.add(dir);
+    if (result === REPORT_LOST_EXIT) return false;
     // A runner that reported a failure exits non-zero too; the server ignores a second report.
     return result === 0 ? null : typeof result === "string" ? result : `the runner exited with code ${result}`;
   }

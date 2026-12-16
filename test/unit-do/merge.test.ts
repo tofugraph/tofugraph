@@ -190,6 +190,7 @@ describe("the apply status of a pull request that applies on merge", () => {
     t.o.config = () => stored;
     t.db.prepare("UPDATE runs SET plan_sha256 = 'f00d', policy = ? WHERE id = 'p10'").run(await t.o.policyDigest(stored));
     t.o.views = () => [{ name: "app", plan: { status: "succeeded", summary: { instances: 1 }, tx_id: "T10" }, apply: null }];
+    t.o.openViews = async () => ({ projects: t.o.views(), leftOut: 0 });
     t.o.postComment = async () => undefined;
     const sent = new Map<string, string>();
     t.o.gh = async () => ({

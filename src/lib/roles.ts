@@ -35,6 +35,8 @@ export interface Principal {
   /** For a pull request run's token: the one workspace and transaction it may use. */
   workspace?: string;
   tx?: string;
+  /** For the token of a run that already reported: it may only send that report again. */
+  reportOnly?: boolean;
   /** For the token of an apply run that stopped reporting: it may only finish an apply it already started. */
   recoveryOnly?: boolean;
   /** For the token of an apply run from before runners asked the server before applying. */

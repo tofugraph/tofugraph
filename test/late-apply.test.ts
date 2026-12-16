@@ -36,7 +36,7 @@ async function claimAs(d: Dispatch, body: unknown): Promise<{ id: string; ghRun:
 }
 
 async function claim(d: Dispatch): Promise<Claimed> {
-  const { id, ghRun, res } = await claimAs(d, { protocol: 2 });
+  const { id, ghRun, res } = await claimAs(d, { protocol: 3 });
   expect(res.status).toBe(201);
   return { id, ghRun, ...((await res.json()) as Omit<Claimed, "id" | "ghRun">) };
 }
@@ -134,6 +134,15 @@ describe("an apply that stops sending heartbeats", () => {
     });
     expect(reported.body.status).toBe("succeeded");
     expect((await h.api<{ frozen: boolean }>("GET", T(tx), h.adminKey)).body.frozen).toBe(true);
+    // A runner whose answer was lost sends the report again and learns what was recorded, whatever it sends now.
+    const repeated = await h.api<{ status: string }>("POST", `/api/v1/tenants/acme/runs/${plan.id}/report`, plan.token, { ok: false, error: "x" });
+    expect(repeated.status).toBe(200);
+    expect(repeated.body.status).toBe("succeeded");
+    // That is all the token can still do.
+    expect((await h.api("GET", T(tx), plan.token)).status).toBe(403);
+    expect((await h.api("POST", `/api/v1/tenants/acme/runs/${plan.id}/heartbeat`, plan.token, {})).status).toBe(403);
+    expect((await backend("POST", `${plan.token}#${tx}`, stateFile(2, "evil"))).status).toBe(403);
+    expect((await h.api("GET", "/api/v1/tenants/acme/runs", plan.token)).status).toBe(403);
 
     seen = h.gh.dispatches.length;
     await h.gh.webhook(h.url, "issue_comment", h.gh.commentEvent(1, "alice", "tofugraph apply"));
@@ -259,6 +268,27 @@ describe("an apply that stops sending heartbeats", () => {
     expect((await h.api("POST", T(tx, "/abort"), h.adminKey, { discard_state: true })).status).toBe(200);
   });
 
+  it("keeps a run's token from writing or keeping the state of an apply someone else started", async () => {
+    const { tx } = await planned(15, "r15", "a18");
+    const run = await applyJob(15);
+    expect((await h.api("POST", T(tx, "/applying"), h.adminKey, {})).status).toBe(200);
+    const kept = await fetch(h.url + T(tx, "/unsaved-state"), {
+      method: "PUT",
+      headers: { authorization: `Bearer ${run.token}`, "content-type": "application/json" },
+      body: JSON.stringify(stateFile(2, "a13")),
+    });
+    expect(kept.status).toBe(409);
+    expect(await kept.text()).toContain(`the apply of transaction ${tx} was started by someone else; this run may not keep its state`);
+    const written = await backend("POST", `${run.token}#${tx}`, stateFile(2, "a13"));
+    expect(written.status).toBe(409);
+    expect(await written.text()).toContain("this run may not write its state");
+    // Neither left anything with the transaction.
+    expect((await h.api("GET", T(tx, "/unsaved-state"), h.adminKey)).status).toBe(404);
+    expect((await h.api<{ attention: string | null }>("GET", T(tx), h.adminKey)).body.attention).toBeNull();
+    expect((await h.api("POST", T(tx, "/abort"), h.adminKey, { discard_state: true })).status).toBe(200);
+    await h.api("POST", `/api/v1/tenants/acme/runs/${run.id}/report`, run.token, { ok: false, error: "stopped by the test" });
+  });
+
   it("lets the token of a run that stopped reporting finish only an apply it started", async () => {
     const { tx } = await planned(6, "r6", "a7");
     const state = await h.mf.getDurableObjectNamespace("STATE");
@@ -279,7 +309,7 @@ describe("an apply that stops sending heartbeats", () => {
     expect((await h.api<{ status: string }>("GET", T(tx), h.adminKey)).body.status).toBe("open");
     const refused = await start("run:quiet", true);
     expect(refused.status).toBe(409);
-    expect(await refused.text()).toContain("stopped reporting before it started the apply");
+    expect(await refused.text()).toContain("did not start the apply of transaction");
     // Nor may it read the transaction, its intent or its log.
     expect((await stub.fetch(`http://state/api/transactions/${tx}`, { headers: as("run:quiet", true) })).status).toBe(409);
     expect((await start("run:quiet", false)).status).toBe(200);
@@ -349,7 +379,7 @@ describe("an apply that stops sending heartbeats", () => {
     h.gh.pulls.set(3, { number: 3, sha: "r3", ref: "pr3", files: ["infra/app/main.tf"], mergeable: true, reviews: [] });
     const seen = h.gh.dispatches.length;
     await h.gh.webhook(h.url, "pull_request", h.gh.pullEvent("opened", 3));
-    const old = await claimAs(await until("the plan's dispatch", async () => h.gh.dispatches[seen]), {});
+    const old = await claimAs(await until("the plan's dispatch", async () => h.gh.dispatches[seen]), { protocol: 2 });
     expect(old.res.status).toBe(426);
     const r = await runOf(3, old.id);
     expect(r.status).toBe("failed");
@@ -636,5 +666,21 @@ describe("an apply that stops sending heartbeats", () => {
     await until("the note", async () => h.gh.comment(14).includes("planned before plans were frozen for their apply: other"));
     if (main === undefined) h.gh.configs.delete("main");
     else h.gh.configs.set("main", main);
+  });
+});
+
+describe("a command on a pull request from a fork", () => {
+  it("is ignored before anything is read or planned for it", async () => {
+    h.commit("f9", "a9", "b9");
+    h.gh.pulls.set(19, { number: 19, sha: "f9", ref: "main", files: ["infra/app/main.tf"], mergeable: true, reviews: [], fork: true });
+    const seen = h.gh.dispatches.length;
+    const from = h.gh.requests.length;
+    expect((await h.gh.webhook(h.url, "issue_comment", h.gh.commentEvent(19, "alice", "tofugraph plan"))).status).toBe(202);
+    await until("the pull request to be read", async () => h.gh.requests.slice(from).includes("GET /repos/acme/infra/pulls/19"), 10_000);
+    await new Promise((r) => setTimeout(r, 1000));
+    // Only the pull request itself was read: not its files, its configuration or the commenter's permission.
+    expect(h.gh.requests.slice(from).filter((r) => !r.startsWith("POST /app/installations/"))).toEqual(["GET /repos/acme/infra/pulls/19"]);
+    expect(h.gh.dispatches.length).toBe(seen);
+    expect(h.gh.comment(19)).toBe("");
   });
 });

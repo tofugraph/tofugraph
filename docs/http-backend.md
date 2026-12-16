@@ -60,13 +60,24 @@ carry `Content-MD5`; uploads that send `Content-MD5` are checked against it.
 A new state must be a version 4 state file with a `lineage` and a `serial`,
 and each resource instance may appear in it once. Lineage and serial checks
 are left to the client, as with other backends, so `tofu state push -force`
-works. States larger than `TOFUGRAPH_MAX_STATE_BYTES` (32 MiB unless set) are
-refused with 413.
+works. States larger than `TOFUGRAPH_MAX_STATE_BYTES` (8 MiB unless set) are
+refused with 413. A commit that merges holds several parsed copies of a state
+in a Durable Object's 128 MB of memory, so raise the limit with care.
 
 ## Storage
 
 Each write becomes a numbered revision, stored gzip-compressed in 1 MiB
 chunks. When the Worker has a `TOFUGRAPH_ENCRYPTION_KEY` secret (created by
-`tofugraph deploy` unless `--no-encryption` is given), revisions and resource
-attributes are encrypted with AES-256-GCM before they are stored. Keep a copy
-of the key: without it the stored states cannot be read.
+`tofugraph deploy` unless `--no-encryption` is given), revisions, resource
+attributes, outputs, saved plans and the output of pull request runs are
+encrypted with AES-256-GCM before they are stored. Keep a copy of the key:
+without it the stored states cannot be read. Run output stored before the
+key was set is encrypted when its tenant next starts, a batch at a time,
+and an alarm goes on with the rest. Until then it stays readable as stored,
+and afterwards copies of it may survive in the database's free pages and in
+Cloudflare's point-in-time recovery of Durable Objects (up to 30 days), as
+with anything that is overwritten there.
+
+An instance or output larger than 7.5 MiB does not fit in a row; a write
+that holds one is refused with 413 and names it (`address` or `output` in
+the error).

@@ -95,6 +95,21 @@ export function parseStateName(s: string, env = process.env): StateRef {
   return r;
 }
 
+/** The backend that init recorded in the working directory's data directory, if any. */
+export function backendConfig(dir: string, env = process.env): { type: string; address: string; lock_address: string; unlock_address: string } {
+  let dataDir = env.TF_DATA_DIR || ".terraform";
+  if (!isAbsolute(dataDir)) dataDir = join(dir, dataDir);
+  try {
+    const cfg = JSON.parse(readFileSync(join(dataDir, "terraform.tfstate"), "utf8")) as {
+      backend?: { type?: string; config?: { address?: string | null; lock_address?: string | null; unlock_address?: string | null } };
+    };
+    const c = cfg.backend?.config;
+    return { type: cfg.backend?.type ?? "", address: c?.address ?? "", lock_address: c?.lock_address ?? "", unlock_address: c?.unlock_address ?? "" };
+  } catch {
+    return { type: "", address: "", lock_address: "", unlock_address: "" };
+  }
+}
+
 /**
  * Returns the http backend address configured for a working directory:
  * the address recorded by init, or TF_HTTP_ADDRESS.

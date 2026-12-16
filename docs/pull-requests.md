@@ -81,7 +81,12 @@ Both run the same code, and a run is claimed by exactly one of them.
    ```
 
    Add steps that log in to your cloud before the step that runs the
-   runner. The job downloads the runner from your server and runs it only
+   runner. When an apply fails or the job is cancelled and the server took
+   no copy of the state it wrote, the last step keeps an encrypted copy as
+   the artifact `tofugraph-recovery`; see [Transactions](transactions.md).
+   The runner step stops after 345 minutes so that the last step still
+   runs inside the job's 360-minute limit; your login steps count against
+   that limit too, so keep them short. The job downloads the runner from your server and runs it only
    if its SHA-256 matches the one in the file, which is the runner of the
    server version that printed it; it checks the file again right before
    running it.
@@ -125,10 +130,13 @@ projects:
 ```
 
 - Each project's backend block is `backend "http" {}` with no settings; the
-  runner points it at the project's state.
+  runner points it at the project's state. The runner passes the state's
+  addresses to `init` on the command line, where they override any address
+  in the block, and fails a project that uses another backend.
 - `when_modified` globs are relative to `dir`, may use `**`, and a glob
   starting with `!` excludes. The default is `["**/*.tf", "**/*.tfvars",
-  "**/*.tofu"]`.
+  "**/*.tofu"]`. Here and in the tenant's settings, a glob is at most 256
+  characters with at most 16 wildcards, and a list has at most 100 globs.
 - `name` defaults to `dir`. `autoplan: false` plans only on request.
 - `runner` picks the executor for every project of the repository; the
   default is the tenant's `runner` setting.
@@ -230,8 +238,10 @@ apply requirements:
   before the apply starts, and the apply is refused if GitHub found
   conflicts then, or, before a workflow or agent claims the run, is still
   working them out.
-- `checks`: every other commit status and check run passed. Tofugraph's own
-  statuses are left out.
+- `checks`: every other commit status and check run of the head commit
+  passed, and at least one has reported. Tofugraph's own statuses,
+  `tofugraph/plan` and `tofugraph/apply`, are left out, so a repository
+  without any other CI cannot meet this requirement.
 
 An apply comment applies the head it was first read at. If handling it
 fails and it is tried again after a push, or GitHub sends it again after
@@ -373,7 +383,9 @@ still be running, so its token keeps working for its own transaction for
 workflow run completed, successfully or not, even if the settings no longer
 name its repository or workflow file. For that time the token can only
 finish the apply its run started: the state server refuses it for anything
-else, such as starting the apply, if the run had not started it. An apply
+else, such as starting the apply, if the run had not started it. So can
+the token of an apply run that a runner older than the server's run
+protocol claimed before the server was upgraded. An apply
 run from a runner older than the server's run protocol may have been
 applying without saying so first; when it stops reporting, its transaction
 is recorded as started and kept until someone commits or discards it.

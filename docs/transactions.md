@@ -36,8 +36,95 @@ running the unmodified `tofu` or `terraform` binary.
    refused because a plain run holds the lock (423), or by a server error,
    is tried again for up to ten minutes (`TOFUGRAPH_COMMIT_RETRY_SECONDS`).
 
+When the server refuses the state an apply writes, for example because it is
+larger than `TOFUGRAPH_MAX_STATE_BYTES` or is not a state it can read,
+OpenTofu and Terraform write it to `errored.tfstate` instead, and the
+transaction would hold an older state than the resources that exist. The
+server records the refusal on the transaction as soon as it knows of it,
+before it reads the rest of a body that is too large, so the transaction
+cannot be committed until a state written after the refusal replaces it,
+even if the CLI is stopped before it can say so. The server numbers the
+state writes to a transaction as they arrive: a write that arrives after a
+later one was taken, kept or refused, such as a slow earlier write, is
+refused with 409 and changes nothing. A write that the server began to read
+for someone who may apply, but that never arrived whole (the connection was
+lost) or failed in a way the server could not record, also keeps the
+transaction from being committed until a full state is written to it again,
+since the transaction may hold an older state than the apply made.
+The CLI does not commit. It sends the file to the server, trying again after
+lost connections and server errors for as long as it tries a commit, and the
+server keeps it with the transaction (up to 64 MiB) and marks the
+transaction for attention. The CLI leaves the file where it is.
+`tofugraph tx state ID --unsaved` reads the kept state and checks the
+download against the digest the server sends with it. The transaction can
+be committed again once a state is written to it, for example once the
+limit was raised, or it is discarded with `tofugraph tx abort ID
+--discard-state`. If the server cannot keep the file either, the CLI says
+that the file is the only copy and exits with code 3. When
+`TOFUGRAPH_RECOVERY_DIR` is set, as the workflow sets it, the CLI also
+leaves a copy there encrypted with a key the server made for the
+transaction when its apply started. It writes that copy before it first
+tries to send the state, so a job that is cancelled or runs out of time
+while the CLI retries still has it, and deletes it once the server keeps
+the state. The workflow keeps that directory as the artifact
+`tofugraph-recovery`, also when the job is cancelled; the runner step ends
+at 345 minutes so that this step still runs inside the job's 360. The server holds the key and gives it
+only to those who may read the transaction's state: download the artifact
+and run `tofugraph tx recover ID FILE`, which writes the state to
+`recovered.tfstate` (`--out` names another file; it never writes over
+one). Without such a copy, in a GitHub Actions job the message adds that
+the machine's files may be deleted when the job ends. `tofugraph agent` keeps the run's directory instead of deleting it
+whenever a failed apply leaves an `errored.tfstate`, whether or not the
+runner could say so.
+
+A commit is also refused with 413 when the merged state would be larger
+than the server takes; the transaction stays open with its state.
+
+`tofugraph apply` refuses to start when an `errored.tfstate` is already in
+the directory, since it may be the only copy of a state an earlier apply
+wrote: move it somewhere safe first. It also holds the directory while it
+applies, in the file `.tofugraph-apply.lock`, and refuses to start while
+another apply holds it, since one apply would send the `errored.tfstate`
+of the other to its own transaction. The hold names the apply's process
+and, while it runs, the OpenTofu or Terraform process it started; before
+that process starts, the hold says that it is starting, and the apply does
+not start it if the hold cannot say so. A hold left on the same machine by
+processes that are no longer running is taken over, by one apply only when
+several find it at once, but not one that says its OpenTofu or Terraform
+process was starting; delete the file if no apply is running. It
+applies a copy of the saved plan that it reads once, so the plan it checks
+is the plan it applies even if the file is replaced meanwhile. `tofugraph
+plan` likewise makes, shows and hashes the plan in a directory of its own
+next to the path it was given, and moves it there once its changes are
+reserved, so two plans into one path do not mix. It applies a saved plan only at the
+state the plan was made for: the backend addresses in the plan must be that
+state's (for the default workspace, either `/TENANT/STATE` or
+`/TENANT/STATE/default`), and the apply is pointed at them whatever
+`TF_HTTP_ADDRESS` and the other backend variables say. It also applies a
+plan only in the transaction it was planned in: `tofugraph plan` records
+the plan file's SHA-256 with the intent, and the server refuses to start an
+apply of another file, for example one whose plan names no backend address
+because the addresses came from the environment. When the server refuses
+to start an apply, `tofugraph apply` without a plan file aborts the
+transaction it planned in, so that its reservations do not stay.
+
+A runner that applied and committed but could not report the result to the
+server exits with code 4. The agent then reports nothing either, since a
+failure report would mark a finished run as failed, and the server times
+the run out instead.
+
 The plan file's transaction is recorded next to it in
-`FILE.tofugraph.json`, so plan and apply can run in different jobs. A
+`FILE.tofugraph.json`, so plan and apply can run in different jobs. It
+also records the plan's digest. When another plan is saved to the same
+file while `tofugraph apply FILE` reads it, the apply stops without
+changing anything, and it removes the `.tofugraph.json` file only while
+that file still names the transaction it applied. While a plan and its
+`.tofugraph.json` file are moved into place, or that file is removed, the
+path is held in `FILE.tofugraph.lock`, so that two plans saved to one path
+move their files one plan at a time. The hold lasts only as long as the
+moves; another `tofugraph plan` waits up to ten seconds for it, and a hold
+left on the same machine by a process that is no longer running is taken
+over. A
 transaction can also hold the plan file itself (`PUT
 .../transactions/{id}/plan`), which is how pull request runs pass plans
 from the plan job to the apply job. It is deleted when the transaction
@@ -131,3 +218,5 @@ apply is refused with 503 and can be tried again.
 Commit it with `tofugraph tx commit ID`. If the apply changed nothing, an
 applier can discard it with `tofugraph tx abort ID --discard-state`; the
 state it held stays readable with `tofugraph tx state ID` for 30 days.
+Ids never start with `-`; one made by an earlier version that does goes
+last, after `--`, for example `tofugraph tx commit --state T/S/W -- ID`.

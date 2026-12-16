@@ -1,11 +1,13 @@
 // The tofugraph command.
 
-import { readFileSync, rmSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { Command, Option } from "commander";
-import { refString } from "../lib/names";
+import { refString, txCommand } from "../lib/names";
+import { openRecovery } from "../lib/recovery";
 import { ApiError, type Connection, UsageError, apiStatePath, connect, statePath, tenantOf } from "./client";
 import { deploy } from "./deploy";
-import { Runner, type Tx, readPlanFile, tfCommand } from "./run";
+import { Runner, type Tx, exitCode, readPlanFile, tfCommand } from "./run";
 import { Agent, lookupUser } from "./agent";
 import { executeRun, runRunner, type ClaimedRun } from "./runner";
 
@@ -48,6 +50,17 @@ function int(name: string) {
 const program = new Command("tofugraph")
   .description("A state server for OpenTofu and Terraform, on Cloudflare Workers.")
   .version(VERSION, "-v, --version")
+  // A command's options end at its subcommand's name, so `resources summary --tenant X` reaches summary, not resources.
+  .enablePositionalOptions()
+  // Ids made before ids stopped starting with "-" look like options: they go last, after "--".
+  .configureOutput({
+    outputError: (str, write) =>
+      write(
+        /unknown option '-[A-Za-z0-9_-]{15}'/.test(str)
+          ? `${str}An id that starts with "-" goes last, after "--", for example: tofugraph tx commit --state TENANT/STATE/WORKSPACE -- ID\n`
+          : str,
+      ),
+  })
   .showHelpAfterError()
   .addHelpText(
     "after",
@@ -66,8 +79,9 @@ program
   .option("--account-id <id>", "Cloudflare account ID (default: CLOUDFLARE_ACCOUNT_ID, or the only account the token can see)")
   .option("--rotate-root-key", "replace the root key; the old one stops working")
   .option("--no-encryption", "on the first deploy, do not create an encryption key for stored state")
-  .action(async (o: { name: string; accountId?: string; rotateRootKey?: boolean; encryption: boolean }) => {
-    const r = await deploy({ name: o.name, accountId: o.accountId, rotateRootKey: !!o.rotateRootKey, encryption: o.encryption, log: err });
+  .option("--no-logs", "turn Workers Logs off (each deploy turns them on otherwise)")
+  .action(async (o: { name: string; accountId?: string; rotateRootKey?: boolean; encryption: boolean; logs: boolean }) => {
+    const r = await deploy({ name: o.name, accountId: o.accountId, rotateRootKey: !!o.rotateRootKey, encryption: o.encryption, logs: o.logs, log: err });
     if (r.migrations.length) err(`Applied Durable Object migrations: ${r.migrations.join(", ")}`);
     out(r.url ? `Deployed: ${r.url}` : "Deployed.");
     if (r.rootKey) {
@@ -101,8 +115,14 @@ program
     if (rest.length && !rest[0]!.startsWith("-")) {
       const planPath = rest[0]!;
       const pf = readPlanFile(planPath);
-      const c = connect(refString(pf.state), true);
-      await new Runner(c, tfCommand(), err).apply(planPath, pf.tx_id, rest.slice(1));
+      // The plan's transaction lives on the server it was planned against. The API key goes only to the server that
+      // TOFUGRAPH_URL names, never to a URL read from a file next to the plan.
+      const set = (process.env.TOFUGRAPH_URL ?? "").replace(/\/+$/, "");
+      const planned = String(pf.url ?? "").replace(/\/+$/, "");
+      if (!set) throw new UsageError(`set TOFUGRAPH_URL to the server ${planPath} was planned on (${planned || "unknown"})`);
+      if (set !== planned) throw new UsageError(`${planPath} was planned on ${planned || "an unknown server"}, but TOFUGRAPH_URL is ${set}`);
+      const c = connect(refString(pf.state), true, { ...process.env, TOFUGRAPH_URL: set });
+      await new Runner(c, tfCommand(), err).apply(planPath, pf.tx_id, rest.slice(1), undefined, undefined, true);
       return;
     }
     await new Runner(conn(o, true), tfCommand(), err).planAndApply(rest, !!o.autoApprove);
@@ -169,11 +189,32 @@ resources
   .action(async (o: { state?: string; tenant?: string; states?: string; json?: boolean }) => {
     const c = connect(o.state, false);
     const oneState = !!c.state && !o.tenant;
-    const s = oneState
-      ? await c.client.json<Record<string, unknown>>("GET", `${apiStatePath(c.state!)}/summary`)
-      : await c.client.json<Record<string, unknown>>("GET", `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/resources/summary${o.states ? `?state=${encodeURIComponent(o.states)}` : ""}`);
+    let s: Record<string, unknown>;
+    if (oneState) s = await c.client.json<Record<string, unknown>>("GET", `${apiStatePath(c.state!)}/summary`);
+    else {
+      // A large tenant answers in pages, each counting the states after the one the last page ended on.
+      const base = `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/resources/summary`;
+      s = {};
+      for (let after: string | null = null; ; ) {
+        const q = new URLSearchParams();
+        if (o.states) q.set("state", o.states);
+        if (after) q.set("after", after);
+        const page = await c.client.json<Record<string, unknown>>("GET", `${base}${q.size ? `?${q}` : ""}`);
+        s = addSummaryPages(s, page);
+        if (typeof page.next !== "string" || page.next === after) break;
+        after = page.next;
+      }
+    }
     if (o.json) return printJson(s);
     out(`${s.instances} managed instances`);
+    // States the server could not count are left out of the sums; say so rather than show a partial total as whole.
+    const incomplete = (s.incomplete as { state: string; workspace: string; error: string }[] | undefined) ?? [];
+    const more = Number(s.incomplete_more ?? 0);
+    if (incomplete.length || more) {
+      err(`tofugraph: ${incomplete.length + more} states are not counted in these numbers:`);
+      for (const i of incomplete) err(`  ${i.state}/${i.workspace}: ${i.error}`);
+      if (more) err(`  and ${more} more`);
+    }
     for (const k of ["by_state", "by_type", "by_module", "by_provider"]) {
       const m = s[k] as Record<string, number> | undefined;
       if (!m || !Object.keys(m).length) continue;
@@ -373,9 +414,39 @@ tx.command("state")
   .description("write the state a transaction holds to stdout")
   .argument("<id>")
   .addOption(stateOption())
-  .action(async (id: string, o: { state?: string }) => {
+  .option("--unsaved", "the state its apply wrote but the server did not take, which is kept with the transaction")
+  .action(async (id: string, o: { state?: string; unsaved?: boolean }) => {
     const c = conn(o, true);
-    process.stdout.write(await c.client.text("GET", txPath(c, id, "/state")));
+    const res = await c.client.request("GET", txPath(c, id, o.unsaved ? "/unsaved-state" : "/state"));
+    if (!res.body) return;
+    const want = res.headers.get("x-tofugraph-sha256");
+    const hash = createHash("sha256");
+    for await (const chunk of res.body) {
+      hash.update(chunk);
+      process.stdout.write(chunk);
+    }
+    // A download that was cut short, or that took parts of two states, must not pass for the state that was kept.
+    const got = hash.digest("hex");
+    if (want && got !== want) {
+      throw new Error(`the downloaded state (sha256 ${got}) is not the one the server holds (sha256 ${want}); download it again`);
+    }
+  });
+
+tx.command("recover")
+  .description("decrypt the copy of a state that a workflow kept as an artifact because the server took none")
+  .argument("<id>")
+  .argument("<file>", "the encrypted copy, from the tofugraph-recovery artifact")
+  .addOption(stateOption())
+  .option("--out <path>", "where to write the state", "recovered.tfstate")
+  .action(async (id: string, file: string, o: { state?: string; out: string }) => {
+    const c = conn(o, true);
+    const { recovery_key } = await c.client.json<{ recovery_key: string }>("GET", txPath(c, id, "/recovery-key"));
+    const state = await openRecovery(Buffer.from(recovery_key, "base64"), id, readFileSync(file));
+    // The state may hold secrets; it is never written over another file.
+    writeFileSync(o.out, state, { mode: 0o600, flag: "wx" });
+    err(
+      `Wrote the state of transaction ${id} to ${o.out}. Write it to the transaction, for example with a backend address that uses the password KEY#${id}, then run ${txCommand("commit", id)}.`,
+    );
   });
 
 // ---- tenants and keys ----------------------------------------------------------
@@ -678,10 +749,27 @@ program
   .description("show the API key in use")
   .action(async () => printJson(await connect(undefined, false).client.json("GET", "/api/v1/whoami")));
 
+/** Adds a page of a tenant summary to the pages before it. */
+function addSummaryPages(sum: Record<string, unknown>, page: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...sum };
+  out.instances = Number(sum.instances ?? 0) + Number(page.instances ?? 0);
+  for (const k of ["by_state", "by_type", "by_module", "by_provider"]) {
+    const m: Record<string, number> = { ...((sum[k] as Record<string, number> | undefined) ?? {}) };
+    for (const [n, c] of Object.entries((page[k] as Record<string, number> | undefined) ?? {})) m[n] = (m[n] ?? 0) + c;
+    out[k] = m;
+  }
+  const incomplete = [...((sum.incomplete as unknown[] | undefined) ?? []), ...((page.incomplete as unknown[] | undefined) ?? [])];
+  const more = Number(sum.incomplete_more ?? 0) + Number(page.incomplete_more ?? 0);
+  if (incomplete.length) out.incomplete = incomplete;
+  if (more) out.incomplete_more = more;
+  delete out.next;
+  return out;
+}
+
 try {
   await program.parseAsync(process.argv);
 } catch (e) {
   err(`tofugraph: ${e instanceof Error ? e.message : String(e)}`);
   if (process.env.TOFUGRAPH_DEBUG && e instanceof Error && !(e instanceof UsageError) && !(e instanceof ApiError)) err(e.stack ?? "");
-  process.exit(1);
+  process.exit(exitCode(e));
 }

@@ -4,6 +4,7 @@
 const CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1";
 const SETUP_NODE = "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0";
 const SETUP_TOFU = "opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2";
+const UPLOAD_ARTIFACT = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2";
 
 /**
  * The workflow file for a deployment at publicUrl. The job downloads the
@@ -58,7 +59,9 @@ jobs:
           curl -fsS --connect-timeout 20 --max-time 60 --retry 3 --retry-max-time 180 -o "$RUNNER_TEMP/tofugraph-runner.mjs" "${publicUrl}/api/v1/runner.js"
           ${check}
       # Add steps here that log in to your cloud, for example with OIDC.
+      # Ends before the job does, so that the step after it still has time to keep what the runner left.
       - name: Run the Tofugraph runner
+        timeout-minutes: 345
         shell: bash
         run: |
           ${check}
@@ -66,5 +69,15 @@ jobs:
         env:
           TOFUGRAPH_URL: ${publicUrl}
           TOFUGRAPH_RUN: \${{ inputs.run }}
+          TOFUGRAPH_RECOVERY_DIR: \${{ runner.temp }}/tofugraph-recovery
+      # When the server took no copy of the state an apply wrote, the runner leaves one here, encrypted with a key
+      # that only the server holds, before it tries to send it; tofugraph tx recover decrypts it.
+      - name: Keep the state the server did not take
+        if: failure() || cancelled()
+        uses: ${UPLOAD_ARTIFACT}
+        with:
+          name: tofugraph-recovery
+          path: \${{ runner.temp }}/tofugraph-recovery
+          if-no-files-found: ignore
 `;
 }

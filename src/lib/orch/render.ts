@@ -1,6 +1,7 @@
 // The sticky pull request comment and commit statuses.
 
 import type { ApplyMode } from "./config";
+import { txCommand } from "../names";
 
 export const COMMENT_MARKER = "<!-- tofugraph -->";
 /** GitHub's limit is 65,536 characters; leave room for the table and notes. */
@@ -83,6 +84,8 @@ export interface CommentInput {
    */
   unread?: boolean;
   held?: HeldTx[];
+  /** Outputs that were not read for the comment, since it could not show them anyway. */
+  leftOut?: number;
   /**
    * Projects with changes whose plan a merge would not apply, because how the pull request applies changed since
    * they were planned, or they were planned before plans were frozen: they must be planned again.
@@ -101,12 +104,15 @@ export function tail(text: string, max: number): string {
   return `... (${text.length - t.length} characters cut)\n${t}`;
 }
 
-/** Breaks up runs of three backticks, which would end a code block, with a zero-width space. */
-function escapeFence(text: string): string {
-  return text.replace(/```/g, "`\u200b``");
+/**
+ * Breaks up runs of three or more backticks, which would end a code block, with a zero-width space after every
+ * second backtick of a run. The result has no such run left, so escaping it again changes nothing.
+ */
+export function escapeFence(text: string): string {
+  return text.replace(/``(?=`)/g, "``\u200b");
 }
 
-/** A code block. The text is escaped before it is cut to size, so escaping does not make it longer; cutting can only join a new run at the start. */
+/** A code block. Escape the text before cutting it to size: escaping an escaped text does not make it longer. */
 function fence(text: string): string {
   return "```\n" + escapeFence(text).replace(/\s+$/, "") + "\n```";
 }
@@ -193,7 +199,7 @@ function heldLines(held: HeldTx[]): string[] {
     const ref = `${h.tenant}/${h.state}/${h.workspace}`;
     lines.push(
       `- ${h.project} (${h.state}/${h.workspace}), transaction \`${h.tx_id}\`: ${inlineCode(h.why, 400)}. ` +
-        `Commit: \`tofugraph tx commit ${h.tx_id} --state ${ref}\`. Discard: \`tofugraph tx abort ${h.tx_id} --state ${ref} --discard-state\`.`,
+        `Commit: \`${txCommand("commit", h.tx_id, `--state ${ref}`)}\`. Discard: \`${txCommand("abort", h.tx_id, `--state ${ref} --discard-state`)}\`.`,
     );
   }
   const more = held.length - MAX_HELD_SHOWN;
@@ -267,14 +273,19 @@ export function renderComment(c: CommentInput): string {
   let room = Math.min(COMMENT_BUDGET, COMMENT_MAX - 1000 - lines.join("\n").length - footer.join("\n").length);
   let left = details.length;
   for (const d of details) {
-    const wrap = `\n\n<details><summary>${d.title}</summary>\n\n\n\n</details>`.length + 20;
+    // Room for the block around the text, and for the note tail puts in front of a cut text.
+    const wrap = `\n\n<details><summary>${d.title}</summary>\n\n\`\`\`\n\n\`\`\`\n\n</details>`.length + 64;
     const share = Math.floor(room / left) - wrap;
     if (share < MIN_DETAIL) break;
     const block = ["", `<details><summary>${d.title}</summary>`, "", fence(tail(escapeFence(d.body), share)), "", "</details>"];
+    const size = block.join("\n").length + 1;
+    // Never more than the room left: a block cut by fit would leave its details open.
+    if (size > room) break;
     lines.push(...block);
-    room -= block.join("\n").length + 1;
+    room -= size;
     left--;
   }
+  left += c.leftOut ?? 0;
   const closing = left ? ["", `${left} more ${left === 1 ? "output was" : "outputs were"} left out to fit GitHub's comment limit; see the runs' logs.`] : [];
   closing.push(...footer);
   // Only a very long table can still be too long.

@@ -7,11 +7,53 @@ import type { Env } from "../env";
 import { randomId, randomSecret, sha256Hex } from "../lib/crypto";
 import type { RetentionPolicy } from "../lib/retention";
 import { parsePolicy } from "../lib/retention";
+import { globError, globMatch } from "../lib/glob";
 import { isRole, type Principal, type Role } from "../lib/roles";
 import type { ActionsClaims } from "../lib/github";
 import { HttpError } from "../lib/http";
 import type { CentralConfig } from "../lib/orch/config";
-import { claimTimeoutOf, migrateOrchestration, ORCH_SCHEMA, Orchestrator, runView, type AgentInfo, type ClaimedRun, type Event, type RunReport } from "./orchestrator";
+import { claimTimeoutOf, migrateOrchestration, ORCH_SCHEMA, Orchestrator, type AgentInfo, type ClaimedRun, type Event, type RunReport } from "./orchestrator";
+
+/** The managed instances of a state, counted by type, module and provider. */
+export interface InstanceSummary {
+  instances: number;
+  by_type: Record<string, number>;
+  by_module: Record<string, number>;
+  by_provider: Record<string, number>;
+}
+
+/** The summed summaries of a tenant's states, and the states that are not in them. */
+export interface SummaryTotals extends InstanceSummary {
+  by_state: Record<string, number>;
+  /** States whose summary the catalog does not hold, to be asked directly. */
+  missing: { state: string; workspace: string }[];
+  /** States that are not counted at all, up to MAX_UNCOUNTED; uncounted_more counts the others. */
+  uncounted: { state: string; workspace: string }[];
+  uncounted_more: number;
+  /** Set when the totals cover only the states up to this one, given as STATE/WORKSPACE: ask again after it. */
+  next: string | null;
+}
+
+/** At most this many states that were not counted are named. */
+export const MAX_UNCOUNTED = 100;
+
+/** Roughly how large the names in one answer of summarize may grow before the rest is left for another one. */
+export const SUMMARY_PAGE_BYTES = 2 * 1024 * 1024;
+
+/** Adds one state's summary to totals. Returns roughly how many bytes of new names it added. */
+export function addSummary(total: InstanceSummary & { by_state: Record<string, number> }, s: { state: string; workspace: string }, sum: InstanceSummary): number {
+  total.instances += sum.instances;
+  const name = `${s.state}/${s.workspace}`;
+  total.by_state[name] = sum.instances;
+  let added = name.length + 16;
+  for (const k of ["by_type", "by_module", "by_provider"] as const) {
+    for (const [n, c] of Object.entries(sum[k])) {
+      if (total[k][n] === undefined) added += n.length + 16;
+      total[k][n] = (total[k][n] ?? 0) + c;
+    }
+  }
+  return added;
+}
 
 export interface StateSummary {
   state: string;
@@ -23,6 +65,9 @@ export interface StateSummary {
   deleted: boolean;
   terraform_version: string;
   updated_at: number;
+  summary?: InstanceSummary;
+  /** The state object's update counter; absent from state objects of earlier versions. */
+  seq?: number;
 }
 
 export interface KeyInfo {
@@ -59,6 +104,9 @@ CREATE TABLE IF NOT EXISTS audit (seq INTEGER PRIMARY KEY AUTOINCREMENT, time IN
 /** Columns added after the tables were first created. */
 const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["keys", "repos", "TEXT"],
+  ["catalog", "summary", "TEXT"],
+  // A counter the state object raises with each write and delete, so that updates that arrive out of order are told apart.
+  ["catalog", "seq", "INTEGER"],
   // The id a state object gave an event it sends from its outbox, so that a retry does not record it twice.
   ["audit", "ref", "TEXT"],
 ];
@@ -76,34 +124,60 @@ export class TenantDO extends DurableObject<Env> {
   private sql: SqlStorage;
   private orch: Orchestrator;
 
+  /**
+   * True while the object has no tables. Keys name their tenant, so anyone can
+   * make the Worker call the object of a tenant that does not exist; checking
+   * such a key must not create the object's storage.
+   */
+  private fresh: boolean;
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
+    this.fresh = this.sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'info'").toArray().length === 0;
     this.orch = new Orchestrator(this.sql, ctx, env, () => this.info()?.name ?? "", (a, b, c, d) => this.audit(a, b, c, d));
-    ctx.blockConcurrencyWhile(async () => {
-      for (const s of (SCHEMA + ORCH_SCHEMA).split(";").map((x) => x.trim()).filter(Boolean)) this.sql.exec(s);
-      for (const [table, column, type] of ADDED_COLUMNS) {
-        if (!this.sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().some((c) => c.name === column)) {
-          this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
-        }
-      }
-      // Applies that were running when the server learned to fence them are listed until they are confirmed.
-      const migrated = migrateOrchestration(this.sql, claimTimeoutOf(env));
-      if (migrated.has("runs.protocol")) this.orch.adoptLegacyRuns();
-      this.orch.adoptPendingCloses();
-      if (migrated.has("runs.due")) await this.orch.armDue();
-      this.sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS audit_by_ref ON audit (ref)");
-    });
+    if (!this.fresh) {
+      ctx.blockConcurrencyWhile(async () => {
+        this.migrate();
+        // Run output stored before the deployment had an encryption key is sealed now.
+        await this.orch.sealTextOutputs();
+      });
+    }
     // Agents ping to keep their connection open; the answer needs no wake-up.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
 
+  private migrate(): void {
+    for (const s of (SCHEMA + ORCH_SCHEMA).split(";").map((x) => x.trim()).filter(Boolean)) this.sql.exec(s);
+    for (const [table, column, type] of ADDED_COLUMNS) {
+      if (!this.sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().some((c) => c.name === column)) {
+        this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+      }
+    }
+    // Applies that were running when the server learned to fence them are listed until they are confirmed.
+    const migrated = migrateOrchestration(this.sql, claimTimeoutOf(this.env));
+    if (migrated.has("runs.protocol")) this.orch.adoptLegacyRuns();
+    this.orch.adoptPendingCloses();
+    // The alarm hands over the runs a repair made due.
+    if (migrated.has("runs.due")) void this.orch.armDue();
+    this.sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS audit_by_ref ON audit (ref)");
+  }
+
+  /** Creates the tables of an object that has none. Every method that may write calls it first. */
+  private ready(): void {
+    if (!this.fresh) return;
+    this.migrate();
+    this.fresh = false;
+  }
+
   private info(): { name: string; created_at: number; retention: string | null } | null {
+    if (this.fresh) return null;
     return this.sql.exec<{ name: string; created_at: number; retention: string | null }>("SELECT name, created_at, retention FROM info WHERE id = 1").toArray()[0] ?? null;
   }
 
   /** Creates the tenant record. Called by the RootDO when a tenant is created. */
   async init(name: string, actor: string): Promise<void> {
+    this.ready();
     if (this.info()) return;
     this.sql.exec("INSERT INTO info (id, name, created_at) VALUES (1, ?, ?)", name, Date.now());
     this.audit(actor, "tenant.create", name, "");
@@ -127,6 +201,7 @@ export class TenantDO extends DurableObject<Env> {
 
   /** Resolves an agent key. Agent keys never authenticate anything else. */
   async authenticateAgent(hash: string): Promise<AgentInfo | null> {
+    if (this.fresh) return null;
     const k = this.sql.exec<{ id: string; name: string; role: string; repos: string | null }>("SELECT id, name, role, repos FROM keys WHERE hash = ?", hash).toArray()[0];
     if (!k || k.role !== "agent" || !this.info()) return null;
     return { id: k.id, name: k.name, repos: JSON.parse(k.repos ?? "[]") as string[] };
@@ -143,12 +218,13 @@ export class TenantDO extends DurableObject<Env> {
     actor: string,
     repos: string[] | null = null,
   ): Promise<{ key: KeyInfo; secret: string } | { error: string }> {
+    this.ready();
     const t = this.info();
     if (!t) return { error: "no such tenant" };
     if (!name || name.length > 128) return { error: "name must be 1 to 128 characters" };
     const agent = role === "agent";
     if (!agent && !isRole(role)) return { error: "role must be viewer, planner, applier, admin or agent" };
-    const globs = (v: unknown) => Array.isArray(v) && v.length > 0 && v.every((s) => typeof s === "string" && s !== "" && s.length <= 200);
+    const globs = (v: unknown) => Array.isArray(v) && v.length > 0 && v.length <= 100 && v.every((s) => typeof s === "string" && s !== "" && s.length <= 200 && globError(s) === null);
     if (states !== null && (agent || !globs(states))) return { error: agent ? "agent keys take repos, not states" : "states must be a list of state name globs" };
     if (repos !== null && (!agent || !globs(repos) || repos.length > MAX_AGENT_REPOS || new TextEncoder().encode(JSON.stringify(repos)).length > MAX_AGENT_REPOS_BYTES)) {
       return { error: agent ? `repos must be a list of 1 to ${MAX_AGENT_REPOS} OWNER/REPO globs, ${MAX_AGENT_REPOS_BYTES} bytes in all` : "only agent keys take repos" };
@@ -168,6 +244,7 @@ export class TenantDO extends DurableObject<Env> {
   }
 
   async listKeys(): Promise<KeyInfo[]> {
+    this.ready();
     const t = this.info();
     if (!t) return [];
     return this.sql
@@ -191,6 +268,7 @@ export class TenantDO extends DurableObject<Env> {
   }
 
   async deleteKey(id: string, actor: string): Promise<boolean> {
+    this.ready();
     const n = this.sql.exec("DELETE FROM keys WHERE id = ?", id).rowsWritten;
     if (n) {
       this.audit(actor, "key.delete", id, "");
@@ -206,12 +284,14 @@ export class TenantDO extends DurableObject<Env> {
   // ---- settings --------------------------------------------------------
 
   async retention(): Promise<RetentionPolicy> {
+    this.ready();
     const r = this.info()?.retention;
     return r ? (JSON.parse(r) as RetentionPolicy) : {};
   }
 
   /** Replaces the tenant's policy; fields left out or null are not set. */
   async setRetention(body: unknown, actor: string): Promise<{ policy: RetentionPolicy } | { error: string }> {
+    this.ready();
     const r = parsePolicy(body ?? {});
     if ("error" in r) return r;
     const clean = r.policy;
@@ -223,19 +303,71 @@ export class TenantDO extends DurableObject<Env> {
   // ---- catalog ---------------------------------------------------------
 
   async stateChanged(s: StateSummary): Promise<void> {
+    this.ready();
+    // Updates are sent in the background, retried, and can arrive out of order; an older one never replaces a newer
+    // one. Each carries the state object's counter, which a delete raises too, though it keeps the revision number.
+    // Rows from before the counter are compared by revision, then by time; on a tie a deletion, then a row with the
+    // counter, wins.
     this.sql.exec(
-      `INSERT INTO catalog (state, workspace, revision, serial, resources, instances, deleted, terraform_version, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO catalog (state, workspace, revision, serial, resources, instances, deleted, terraform_version, updated_at, summary, seq)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (state, workspace) DO UPDATE SET revision = excluded.revision, serial = excluded.serial, resources = excluded.resources,
-         instances = excluded.instances, deleted = excluded.deleted, terraform_version = excluded.terraform_version, updated_at = excluded.updated_at`,
+         instances = excluded.instances, deleted = excluded.deleted, terraform_version = excluded.terraform_version, updated_at = excluded.updated_at,
+         summary = excluded.summary, seq = excluded.seq
+       WHERE CASE WHEN excluded.seq IS NOT NULL AND catalog.seq IS NOT NULL THEN excluded.seq > catalog.seq
+                  WHEN excluded.revision != catalog.revision THEN excluded.revision > catalog.revision
+                  WHEN excluded.updated_at != catalog.updated_at THEN excluded.updated_at > catalog.updated_at
+                  WHEN excluded.deleted != catalog.deleted THEN excluded.deleted > catalog.deleted
+                  ELSE excluded.seq IS NOT NULL OR catalog.seq IS NULL END`,
       s.state, s.workspace, s.revision, s.serial, s.resources, s.instances, s.deleted ? 1 : 0, s.terraform_version, s.updated_at,
+      s.summary ? JSON.stringify(s.summary) : null, s.seq ?? null,
     );
   }
 
-  async listStates(includeDeleted = false): Promise<(Omit<StateSummary, "updated_at"> & { updated_at: string })[]> {
+  /**
+   * Adds up the instance summaries of the states that are not deleted and that every glob list matches: the
+   * caller's key's states (null for all) and an optional state name glob. The sums are made here, so that what
+   * crosses to the Worker stays small however many states there are. States whose summary the catalog does not
+   * hold are returned, up to maxMissing, for the Worker to ask directly; the rest are only counted, and up to
+   * MAX_UNCOUNTED of them are named. Once the names in the answer reach SUMMARY_PAGE_BYTES, the rest is left for
+   * another call: next says after which state to continue, and the caller adds up the answers.
+   */
+  async summarize(scope: string[] | null, stateGlob: string | null, maxMissing: number, after: string | null = null): Promise<SummaryTotals> {
+    this.ready();
+    const total: SummaryTotals = { instances: 0, by_type: {}, by_module: {}, by_provider: {}, by_state: {}, missing: [], uncounted: [], uncounted_more: 0, next: null };
+    const [afterState, afterWorkspace] = after ? (after.split("/") as [string, string?]) : [null, null];
+    const rows =
+      afterState !== null
+        ? this.sql.exec<{ state: string; workspace: string; summary: string | null }>(
+            "SELECT state, workspace, summary FROM catalog WHERE deleted = 0 AND (state > ?1 OR (state = ?1 AND workspace > ?2)) ORDER BY state, workspace",
+            afterState,
+            afterWorkspace ?? "",
+          )
+        : this.sql.exec<{ state: string; workspace: string; summary: string | null }>("SELECT state, workspace, summary FROM catalog WHERE deleted = 0 ORDER BY state, workspace");
+    let size = 0;
+    let last: string | null = null;
+    for (const r of rows) {
+      if (scope && !scope.some((g) => globMatch(g, r.state))) continue;
+      if (stateGlob && !globMatch(stateGlob, r.state)) continue;
+      if (size >= SUMMARY_PAGE_BYTES) {
+        total.next = last;
+        break;
+      }
+      last = `${r.state}/${r.workspace}`;
+      size += 64;
+      if (r.summary) size += addSummary(total, r, JSON.parse(r.summary) as InstanceSummary);
+      else if (total.missing.length < maxMissing) total.missing.push({ state: r.state, workspace: r.workspace });
+      else if (total.uncounted.length < MAX_UNCOUNTED) total.uncounted.push({ state: r.state, workspace: r.workspace });
+      else total.uncounted_more++;
+    }
+    return total;
+  }
+
+  async listStates(includeDeleted = false): Promise<(Omit<StateSummary, "updated_at" | "summary" | "seq"> & { updated_at: string })[]> {
+    this.ready();
     return this.sql
       .exec<{ state: string; workspace: string; revision: number; serial: number; resources: number; instances: number; deleted: number; terraform_version: string; updated_at: number }>(
-        `SELECT * FROM catalog ${includeDeleted ? "" : "WHERE deleted = 0"} ORDER BY state, workspace`,
+        `SELECT state, workspace, revision, serial, resources, instances, deleted, terraform_version, updated_at FROM catalog ${includeDeleted ? "" : "WHERE deleted = 0"} ORDER BY state, workspace`,
       )
       .toArray()
       .map((r) => ({ ...r, deleted: !!r.deleted, updated_at: new Date(r.updated_at).toISOString() }));
@@ -250,6 +382,7 @@ export class TenantDO extends DurableObject<Env> {
    * arrived.
    */
   async recordAudits(events: { ref: string; time: number; actor: string; action: string; target: string; detail: string }[]): Promise<void> {
+    this.ready();
     for (const e of events) {
       this.sql.exec("INSERT OR IGNORE INTO audit (time, actor, action, target, detail, ref) VALUES (?, ?, ?, ?, ?, ?)", e.time, e.actor, e.action, e.target, e.detail, e.ref);
     }
@@ -260,6 +393,7 @@ export class TenantDO extends DurableObject<Env> {
   }
 
   async listAudit(limit: number, before?: number): Promise<{ events: (AuditEvent & { seq: number })[] }> {
+    this.ready();
     const rows = this.sql
       .exec<{ seq: number; time: number; actor: string; action: string; target: string; detail: string }>(
         `SELECT seq, time, actor, action, target, detail FROM audit ${before ? "WHERE seq < ?" : ""} ORDER BY seq DESC LIMIT ?`,
@@ -271,11 +405,13 @@ export class TenantDO extends DurableObject<Env> {
 
   // ---- pull request orchestration --------------------------------------
 
-  async orchestrationConfig(): Promise<CentralConfig> {
-    return this.orch.central();
+  async orchestrationConfig(): Promise<{ config: CentralConfig } | { error: string; stored: string }> {
+    this.ready();
+    return this.orch.storedCentral();
   }
 
   async setOrchestrationConfig(v: unknown, actor: string): Promise<CentralConfig | { error: string }> {
+    this.ready();
     try {
       return this.orch.setCentral(v, actor);
     } catch (e) {
@@ -285,6 +421,7 @@ export class TenantDO extends DurableObject<Env> {
   }
 
   async githubEvent(delivery: string, e: Event): Promise<void> {
+    this.ready();
     if (!this.info()) return;
     await this.orch.event(delivery, e);
   }
@@ -300,18 +437,23 @@ export class TenantDO extends DurableObject<Env> {
   }
 
   async claimRun(id: string, claims: ActionsClaims, logUrl: string | null, protocol: number | null): Promise<ClaimedRun | { status: number; error: string }> {
+    // Any GitHub Actions job can ask, for any tenant name.
+    if (this.fresh) return { status: 404, error: "no such run" };
     return this.wrap(() => this.orch.claim(id, claims, logUrl, protocol));
   }
 
   async claimRunForAgent(id: string, agent: AgentInfo, protocol: number | null): Promise<ClaimedRun | { status: number; error: string }> {
+    this.ready();
     return this.wrap(() => this.orch.claimForAgent(id, agent, protocol));
   }
 
   async queuedForAgent(agent: AgentInfo) {
+    this.ready();
     return this.orch.queuedFor(agent);
   }
 
   async listAgents() {
+    this.ready();
     return this.orch.listAgents();
   }
 
@@ -320,6 +462,7 @@ export class TenantDO extends DurableObject<Env> {
    * passes the agent in x-tg-agent. The socket hibernates between messages.
    */
   override async fetch(req: Request): Promise<Response> {
+    this.ready();
     if (req.headers.get("upgrade")?.toLowerCase() !== "websocket") return new Response("expected a WebSocket", { status: 426 });
     const agent = JSON.parse(req.headers.get("x-tg-agent") ?? "null") as AgentInfo | null;
     if (!agent) return new Response("no agent", { status: 400 });
@@ -333,11 +476,13 @@ export class TenantDO extends DurableObject<Env> {
   }
 
   override async webSocketMessage(ws: WebSocket, msg: string | ArrayBuffer): Promise<void> {
+    this.ready();
     // Agents only listen; "ping" is answered without waking the object.
     if (msg !== "ping") ws.close(4000, "agents do not send messages");
   }
 
   override async webSocketClose(ws: WebSocket, code: number): Promise<void> {
+    this.ready();
     try {
       ws.close(code >= 3000 && code < 5000 ? code : 1000, "closed");
     } catch {
@@ -346,14 +491,17 @@ export class TenantDO extends DurableObject<Env> {
   }
 
   async authenticateRunner(hash: string): Promise<Principal | null> {
+    if (this.fresh) return null;
     return this.orch.authenticateRunner(hash);
   }
 
   async runHeartbeat(id: string): Promise<{ status: string } | { status: number; error: string }> {
+    this.ready();
     return this.wrap(() => this.orch.heartbeat(id));
   }
 
   async runReport(id: string, r: RunReport): Promise<{ status: string } | { status: number; error: string }> {
+    this.ready();
     return this.wrap(() => this.orch.report(id, r));
   }
 
@@ -368,15 +516,18 @@ export class TenantDO extends DurableObject<Env> {
   }
 
   async listRuns(q: { repo?: string | null; number?: number; limit: number; states?: string[] | null }) {
-    return this.orch.listRuns(q).map(runView);
+    this.ready();
+    return Promise.all(this.orch.listRuns(q).map((r) => this.orch.openRunView(r)));
   }
 
   async getRun(id: string) {
+    this.ready();
     const r = this.orch.getRun(id);
-    return r ? runView(r) : null;
+    return r ? this.orch.openRunView(r) : null;
   }
 
   override async alarm(): Promise<void> {
+    this.ready();
     await this.orch.alarm();
   }
 }

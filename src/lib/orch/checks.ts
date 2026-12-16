@@ -39,7 +39,7 @@ export function latestStatuses(statuses: CommitStatus[]): CommitStatus[] {
  */
 export function checksProblem(statuses: CommitStatus[], runs: CheckRun[], bots: readonly string[]): string | null {
   if (statuses.length >= MAX_CHECKS || runs.length >= MAX_CHECKS) {
-    return `The head commit has more than ${MAX_CHECKS} statuses or check runs, more than Tofugraph reads.`;
+    return `The head commit has at least ${MAX_CHECKS} statuses or check runs, as many as Tofugraph reads, so one it did not read may have failed.`;
   }
   const ours = new Set(bots.map((b) => b.toLowerCase()));
   const own = (s: CommitStatus) => OWN_STATUSES.includes(s.context) && !!s.creator && ours.has(s.creator.login.toLowerCase());

@@ -62,6 +62,10 @@ describe("permissions", () => {
     expect(perm("PUT", ["transactions", "T", "intent"])).toBe("plan");
     expect(perm("POST", ["transactions", "T", "abort"])).toBe("plan");
     expect(perm("POST", ["transactions", "T", "commit"])).toBe("apply");
+    expect(perm("GET", ["transactions", "T", "unsaved-state"])).toBe("plan");
+    expect(perm("PUT", ["transactions", "T", "unsaved-state"])).toBe("apply");
+    // The key that decrypts a copy of the state is read like the state.
+    expect(perm("GET", ["transactions", "T", "recovery-key"])).toBe("plan");
     expect(perm("PUT", ["retention"])).toBe("admin");
     expect(perm("POST", ["prune"], q("show_sensitive=true"))).toBe("admin");
   });

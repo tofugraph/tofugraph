@@ -199,6 +199,52 @@ describe("transaction owners", () => {
   });
 });
 
+describe("plan files", () => {
+  let mf: Miniflare;
+  let url = "";
+  let call: ReturnType<typeof client>;
+  let keys: Record<string, string>;
+
+  beforeAll(async () => {
+    ({ mf, url, call, keys } = await setup());
+  });
+
+  afterAll(() => mf?.dispose());
+
+  it("never mixes two plans when the plan is replaced while it is read", { timeout: 60_000 }, async () => {
+    const id = (await call("POST", S("/transactions"), keys.planner!, {})).json.id as string;
+    const size = 24 * 1024 * 1024;
+    const put = (fill: number) =>
+      fetch(url + T(id, "/plan"), { method: "PUT", headers: { authorization: `Bearer ${keys.planner!}` }, body: new Uint8Array(size).fill(fill) });
+    expect((await put(1)).status).toBe(200);
+    const res = await fetch(url + T(id, "/plan"), { headers: { authorization: `Bearer ${keys.planner!}` } });
+    const reader = res.body!.getReader();
+    const first = await reader.read();
+    expect(first.value![0]).toBe(1);
+    expect((await put(2)).status).toBe(200);
+    // The rest of the download either fails or holds only the first plan's bytes.
+    let got = first.value!.length;
+    let mixed = false;
+    let failed = false;
+    try {
+      for (;;) {
+        const r = await reader.read();
+        if (r.done) break;
+        got += r.value.length;
+        if (r.value.some((b) => b !== 1)) mixed = true;
+      }
+    } catch {
+      failed = true;
+    }
+    expect(mixed).toBe(false);
+    expect(failed || got === size).toBe(true);
+    // A download that starts now gets the new plan whole.
+    const fresh = new Uint8Array(await (await fetch(url + T(id, "/plan"), { headers: { authorization: `Bearer ${keys.planner!}` } })).arrayBuffer());
+    expect(fresh.length).toBe(size);
+    expect(fresh.every((b) => b === 2)).toBe(true);
+  });
+});
+
 describe("a transaction that an apply may have changed", () => {
   let mf: Miniflare;
   let call: ReturnType<typeof client>;

@@ -32,10 +32,16 @@ Roles build on each other:
 
 | Role | Can |
 | --- | --- |
-| `viewer` | read states, revisions, outputs (masked), resources and transactions |
+| `viewer` | read states, revisions, outputs, resources and transactions |
 | `planner` | also lock states, open transactions and reserve plans |
 | `applier` | also write states, commit transactions, and see sensitive values |
 | `admin` | also delete states, set retention, manage the tenant's keys and read its audit log |
+
+Outputs and resource queries mask sensitive values unless an applier asks
+for them, so they are not shown by accident. Masking is not access control:
+any key that can read a state can download the state file and its old
+revisions, which hold the sensitive values in plain text. Give a key read
+access only to states whose secrets its holder may see.
 
 Keys are stored as SHA-256 hashes. A deleted key may keep working for up to
 a minute, because lookups are cached.
@@ -62,7 +68,7 @@ It cannot create agent keys.
 | `GET /tenants/{t}/states[?deleted=true]` | viewer | the tenant's states and workspaces |
 | `GET /tenants/{t}/audit[?limit=&before=]` | admin | audit log, newest first; see below |
 | `GET /tenants/{t}/resources` | viewer | search every state; see below |
-| `GET /tenants/{t}/resources/summary[?state=GLOB]` | viewer | instance counts by type, module, provider and state |
+| `GET /tenants/{t}/resources/summary[?state=GLOB][&after=S/W]` | viewer | instance counts by type, module, provider and state, from the tenant's catalog; states that could not be counted are listed under `incomplete` (up to 100, the rest counted in `incomplete_more`). A large tenant answers in pages: `next` names the last state counted, and the same request with `after` set to it counts the states after it; the CLI adds the pages up |
 | `GET /states/{t}/{s}/{w}` | viewer | metadata of one state |
 | `GET /states/{t}/{s}/{w}/revisions[?limit=&before=]` | viewer | revisions, newest first |
 | `GET /states/{t}/{s}/{w}/revisions/{n}` | viewer | the state file of revision n |
@@ -77,15 +83,18 @@ It cannot create agent keys.
 | `GET /states/{t}/{s}/{w}/transactions[?status=]` | viewer | transactions, newest first |
 | `POST /states/{t}/{s}/{w}/transactions` `{label}` | planner | open a transaction owned by the calling key, with an optional label shown in conflicts |
 | `GET /states/{t}/{s}/{w}/transactions/{id}` | viewer | a transaction with its log; `applied` says whether an apply may have changed it (see below) |
-| `PUT /states/{t}/{s}/{w}/transactions/{id}/intent` `{addresses}` | owner or applier | reserve planned changes |
-| `PUT, GET /states/{t}/{s}/{w}/transactions/{id}/plan` | owner or applier | save or download the transaction's plan file (raw bytes, up to 64 MiB) |
+| `PUT /states/{t}/{s}/{w}/transactions/{id}/intent` `{addresses, plan_sha256}` | owner or applier | reserve planned changes; `plan_sha256`, optional, is the SHA-256 of the plan file they come from, which `applying` then requires |
+| `PUT, GET /states/{t}/{s}/{w}/transactions/{id}/plan` | owner or applier | save or download the transaction's plan file (raw bytes, up to 64 MiB, stored and sent in 1 MiB chunks); a download carries the file's sha256 in `x-tofugraph-sha256`, and fails part way if the file is replaced while it is read |
 | `GET /states/{t}/{s}/{w}/transactions/{id}/state` | owner or applier | the state the transaction holds: what was written to it, else its base revision, or once committed the revision it committed; 410 once that is gone |
-| `POST /states/{t}/{s}/{w}/transactions/{id}/applying` | applier | check that the plan can still be committed, and mark the apply as started; see below |
+| `PUT /states/{t}/{s}/{w}/transactions/{id}/unsaved-state` (raw bytes, up to 64 MiB) | applier | keep the state an apply wrote but the server refused, for example for its size; the transaction stays open and cannot be committed until a state is written to it again |
+| `GET /states/{t}/{s}/{w}/transactions/{id}/unsaved-state` | owner or applier | that kept state, with its sha256 in `x-tofugraph-sha256` (also `unsaved_sha256` on the transaction); 404 if there is none |
+| `GET /states/{t}/{s}/{w}/transactions/{id}/recovery-key` | owner or applier | `{recovery_key}`: the base64 key that decrypts a copy of the state a runner kept because the server took none (see `tofugraph tx recover`); 404 if the apply was not started with `applying` |
+| `POST /states/{t}/{s}/{w}/transactions/{id}/applying` `{plan_sha256}` | applier | check that the plan can still be committed, and mark the apply as started; returns the transaction with its `recovery_key`; see below |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/commit` | applier | commit; committing a committed transaction again returns it unchanged |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/abort` `{reason, discard_state}` | owner or applier | abort; see below |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/freeze` `{plan_sha256, intent_sha256}` | admin | freeze the plan and intent; the orchestrator calls this when a plan run reports |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/fence` `{principal, legacy}` | admin | say whether run `principal` (`run:ID`) started the apply, and if no apply started, stop that run from starting one; with `legacy: true` (a run from a runner that does not call `applying` first), record the apply as started by that run instead; the orchestrator calls this when an apply run stops reporting |
-| `GET, PUT /tenants/{t}/orchestration` | viewer, admin | the tenant's pull request settings |
+| `GET, PUT /tenants/{t}/orchestration` | viewer, admin | the tenant's pull request settings. If the saved settings can no longer be read, GET answers 409 with `error` and the `stored` text, and pull request runs stop until an admin sets them again |
 | `GET /tenants/{t}/github` | admin | the GitHub App and the tenant's installations |
 | `POST /tenants/{t}/github/install` `{account}` | admin | a link that installs the App on a GitHub account for the tenant |
 | `GET /tenants/{t}/github/workflow` | admin | the workflow file for repositories |
@@ -124,11 +133,13 @@ state was deleted since the transaction began (`"deleted": true`), even if
 it was written again since, when the state now has another lineage than
 the transaction's base (one that began on an empty state takes the new
 lineage instead), or when an apply of the transaction already
-started (`"applied"`), so a plan is applied once. Otherwise it marks the
+started (`"applied"`), so a plan is applied once. When the intent was set
+with a `plan_sha256`, it also refuses with 409 unless `plan_sha256` names
+the same plan file. Otherwise it marks the
 apply as started, records who started it (`apply_started_by`) and moves the
 expiry out. An applier or admin that writes state to a transaction marks
-its apply as started too. A run token writes state only to an apply it
-started itself. A run that `fence` stopped cannot start the apply either
+its apply as started too. A run token writes or keeps state only for an
+apply it started itself. A run that `fence` stopped cannot start the apply either
 way. The token of an apply run that stopped reporting may use only a
 transaction whose apply that run started (`apply_started_by`); anything
 else gets 409. A run from before runners told the server that they started
@@ -169,8 +180,12 @@ The resource endpoints return `{resources: [...], next}`. Pass `next` back as
 `after` (one state) or `cursor` (tenant) for the next page. Parameters:
 
 - `type`, `module`, `mode`, `provider`: exact matches.
-- `address`: a glob on the instance address (one state only).
+- `address`: a glob on the instance address (one state only). Only `*` and
+  `?` are wildcards; brackets match themselves, so `aws_instance.web[*]`
+  matches every instance of `aws_instance.web`.
 - `state`, `workspace`: a glob on state names and an exact workspace (tenant only).
+  Globs here are at most 256 characters with at most 16 wildcards (`*` or
+  `?`); the globs of a key's `states` or `repos` at most 200 characters.
 - `where`: a [CEL](https://cel.dev) expression over each instance.
 - `limit`: page size, up to 1000 (default 100).
 - `show_sensitive=true`: unmask sensitive attributes (applier).

@@ -112,9 +112,21 @@ describe.skipIf(!BIN)("self-hosted agents", () => {
     const n1 = await open();
     const [p1] = await h.finished(n1, "plan", 1, 10_000);
     expect(p1).toMatchObject({ status: "failed", error: "tofugraph agent: the runner exited with code 3" });
+    await a2.stop();
+
+    // A runner that finished but could not report its result: the agent reports nothing either, since a failure
+    // would turn a finished run into a failed one, and leaves the run to time out.
+    const a4 = agent(key.secret, logs, { runnerCommand: ["sh", "-c", "exit 4", "sh"] });
+    await a4.start();
+    const n4 = await open();
+    const lost = () => logs.some((l) => l.includes("finished, but the runner could not report the result"));
+    for (let i = 0; i < 100 && !lost(); i++) await new Promise((r) => setTimeout(r, 100));
+    expect(lost()).toBe(true);
+    await new Promise((r) => setTimeout(r, 500));
+    expect((await h.runsOf(n4)).find((r) => r.command === "plan")?.status).toBe("running");
+    await a4.stop();
 
     // A runner that cannot start.
-    await a2.stop();
     const a3 = agent(key.secret, logs, { runnerCommand: ["/nonexistent/tofugraph"] });
     await a3.start();
     const n2 = await open();
@@ -130,6 +142,39 @@ describe.skipIf(!BIN)("self-hosted agents", () => {
     expect(p3!.error).toContain(`downloading acme/infra at agent${n3}: 404`);
     await a3.stop();
     await h.api("DELETE", `/api/v1/tenants/acme/keys/${key.id}`, h.adminKey);
+  });
+
+  it("keeps the checkout of a failed apply that left an errored.tfstate", async () => {
+    const key = await agentKey("errored");
+    const logs: string[] = [];
+    const workDir = mkdtempSync(join(tmpdir(), "tofugraph-agent-"));
+    // Plans run for real. The apply fails as if the runner were killed after tofu wrote errored.tfstate, without
+    // saying that the checkout holds it.
+    const runner = [
+      "sh",
+      "-c",
+      `c=$(cat); case "$c" in *'"command":"apply"'*) echo '{"version":4}' > infra/app/errored.tfstate; exit 1;; esac; printf %s "$c" | "${process.execPath}" "${CLI}" "$@"`,
+      "sh",
+    ];
+    const a = agent(key.secret, logs, { workDir, runnerCommand: runner });
+    await a.start();
+    try {
+      // A change, so that there is something to apply, to b, which no other pull request here reserves.
+      const n = await open("a1", "b7");
+      const [p] = await h.finished(n, "plan");
+      expect(p!.status, JSON.stringify({ p, logs })).toBe("succeeded");
+      await gh.webhook(h.url, "issue_comment", gh.commentEvent(n, "alice", "tofugraph apply"));
+      const [apply] = await h.finished(n, "apply");
+      expect(apply!.status).toBe("failed");
+      const kept = () => logs.find((l) => l.includes("because its checkout holds the only copy of the state an apply wrote"));
+      await until("the agent keeps the checkout", async () => kept());
+      const dirs = readdirSync(workDir);
+      expect(dirs).toHaveLength(1);
+      expect(readdirSync(join(workDir, dirs[0]!), { recursive: true }).map(String)).toContain(join("src", "infra", "app", "errored.tfstate"));
+    } finally {
+      await a.stop();
+      await h.api("DELETE", `/api/v1/tenants/acme/keys/${key.id}`, h.adminKey);
+    }
   });
 
   it("reports a run it cannot unpack and keeps going", async () => {

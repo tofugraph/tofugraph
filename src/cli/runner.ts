@@ -12,7 +12,7 @@ import type { StateRef } from "../lib/names";
 import type { Project } from "../lib/orch/config";
 import { RUNNER_PROTOCOL } from "../lib/orch/protocol";
 import { ApiError, apiStatePath, Client, UsageError } from "./client";
-import { Runner, tfCommand } from "./run";
+import { ReportLostError, Runner, tfCommand } from "./run";
 
 export interface ClaimedRun {
   token: string;
@@ -35,6 +35,26 @@ export interface ClaimedRun {
 }
 
 const sha256 = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
+
+/** How long to wait before each new attempt to send a report. */
+const REPORT_RETRY_MS = [2_000, 5_000, 15_000, 30_000];
+
+/**
+ * Sends a run's report. A lost connection, a server error or a 429 is tried
+ * again after each wait in waits; the server accepts a report it already has.
+ */
+export async function sendReport<T>(send: () => Promise<T>, log: (s: string) => void, waits = REPORT_RETRY_MS): Promise<T> {
+  for (let i = 0; ; i++) {
+    try {
+      return await send();
+    } catch (e) {
+      const retry = !(e instanceof ApiError) || e.status >= 500 || e.status === 429;
+      if (!retry || i >= waits.length) throw e;
+      log(`tofugraph: reporting the result failed (${(e as Error).message.split("\n")[0]}); trying again in ${waits[i]! / 1000} s`);
+      await new Promise((r) => setTimeout(r, waits[i]));
+    }
+  }
+}
 
 interface PlanJson {
   resource_changes?: { change: { actions: string[]; importing?: unknown } }[];
@@ -114,8 +134,11 @@ export async function executeRun(
     if (output.length > OUTPUT_KEEP * 2) output = output.slice(-OUTPUT_KEEP);
   };
   const report = (body: Record<string, unknown>) =>
-    client.json<{ status?: string }>("POST", runPath + "/report", { log_url: logUrl, ...body, output: output.slice(-OUTPUT_KEEP) });
-  // The server may still turn a reported success into a failure, for example when the plan could not be frozen.
+    sendReport(() => client.json<{ status?: string }>("POST", runPath + "/report", { log_url: logUrl, ...body, output: output.slice(-OUTPUT_KEEP) }), opts.log);
+  // Set once the plan or apply has finished; a report that fails after that must not turn the run into a failure.
+  let succeeded = false;
+  // Set once the server has the result, which it may still turn into a failure, for example when the plan could not
+  // be frozen; nothing is reported after that.
   let alreadyReported = false;
   const reported = async (body: Record<string, unknown>) => {
     const res = await report(body);
@@ -133,7 +156,7 @@ export async function executeRun(
     const head = opts.verifyCheckout ? spawnSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }) : null;
     if (head && head.status === 0 && head.stdout.trim() !== run.sha) throw new Error(`the checkout is at ${head.stdout.trim()}, but the run is for ${run.sha}`);
     process.chdir(resolve(cwd, run.project.dir || "."));
-    const r = new Runner({ client, state: run.state }, tfCommand(env), opts.log);
+    const r = new Runner({ client, state: run.state }, tfCommand(env), opts.log, true);
     const varArgs = run.project.var_files.map((f) => `-var-file=${f}`);
     await r.init(run.tx_id, tee);
     const planPath = join(work, "plan.tfplan");
@@ -150,6 +173,7 @@ export async function executeRun(
       else await client.json("POST", `${txPath}/abort`, { reason: "the plan has no changes" });
       // The changes the plan reserved, as the server stored them, so that the server freezes exactly these.
       const intentSha = tx.hasChanges ? sha256(new TextEncoder().encode(JSON.stringify(tx.intent ?? []))) : null;
+      succeeded = true;
       await reported({ ok: true, summary: planSummary(tx.showJson, instances, tx.hasChanges), plan_sha256: planSha, intent_sha256: intentSha });
     } else {
       // Apply only the plan that was approved, which the server froze with its digest.
@@ -161,11 +185,13 @@ export async function executeRun(
       }
       writeFileSync(planPath, plan, { mode: 0o600 });
       await r.apply(planPath, run.tx_id, [], tee);
+      succeeded = true;
       await reported({ ok: true });
     }
     opts.log(`tofugraph: ${run.command} of ${run.project.name} succeeded`);
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
+    if (succeeded && !alreadyReported) throw new ReportLostError(`the ${run.command} succeeded, but its result could not be reported: ${msg}`);
     if (!alreadyReported) await report({ ok: false, error: msg }).catch((re: unknown) => opts.log(`tofugraph: reporting the failure: ${(re as Error).message}`));
     if (e instanceof ApiError && e.status === 409 && !msg.includes("conflict")) throw new Error(`the run was cancelled or changed: ${msg}`);
     throw e;

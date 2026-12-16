@@ -152,8 +152,14 @@ App setup and install links.
 [`cloudflare`](https://www.npmjs.com/package/cloudflare) TypeScript SDK. It
 uploads the bundled Worker as an ES module, binds the three Durable Object
 classes, applies any new Durable Object migrations listed in
-`src/manifest.ts`, keeps existing secrets, and turns on the `workers.dev`
-route.
+`src/manifest.ts`, keeps existing secrets and the variables set in the
+Cloudflare dashboard (such as `TOFUGRAPH_GITHUB_URL`), and turns on the
+`workers.dev` route and Workers Logs, so server errors can be read in the
+dashboard afterwards. Only what the Worker logs itself is kept: invocation
+logs, which record each request's URL and headers, stay off, and query
+strings are left out of logged URLs, since sign-in links and GitHub's
+callbacks carry one-time codes there. Each deploy sets the logs setting
+again: on, or off with `--no-logs`.
 
 ## Limits on the Workers Free plan
 

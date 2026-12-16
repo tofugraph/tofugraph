@@ -87,19 +87,27 @@ export function parseState(text: string): State {
   if (typeof s.lineage !== "string" || s.lineage === "") throw new StateError("missing lineage");
   if (typeof s.serial !== "number" || s.serial < 0) throw new StateError("serial must be a non-negative number");
   if (s.outputs === undefined || s.outputs === null) s.outputs = {};
-  if (typeof s.outputs !== "object" || Array.isArray(s.outputs)) throw new StateError("outputs must be an object");
+  // A number written so that it is kept as its source text, such as 1e2, is an object to JavaScript: it is not one here.
+  if (typeof s.outputs !== "object" || Array.isArray(s.outputs) || isRawJSON(s.outputs)) throw new StateError("outputs must be an object");
+  for (const [name, o] of Object.entries(s.outputs as JsonObject)) {
+    if (o === null || typeof o !== "object" || Array.isArray(o) || isRawJSON(o)) throw new StateError(`output ${JSON.stringify(name)} is not an object`);
+  }
   if (s.resources === undefined || s.resources === null) s.resources = [];
   if (!Array.isArray(s.resources)) throw new StateError("resources must be a list");
   if (typeof s.terraform_version !== "string") s.terraform_version = String(s.terraform_version ?? "");
   const state = s as unknown as State;
   const seen = new Set<string>();
   state.resources.forEach((r, i) => {
-    if (r === null || typeof r !== "object") throw new StateError(`resource ${i} is not an object`);
+    if (r === null || typeof r !== "object" || Array.isArray(r) || isRawJSON(r)) throw new StateError(`resource ${i} is not an object`);
     if (r.mode !== "managed" && r.mode !== "data") {
       throw new StateError(`resource ${resourceAddress(r)}: invalid mode ${JSON.stringify(r.mode)}`);
     }
     if (!r.type || !r.name) throw new StateError(`resource ${i}: missing type or name`);
-    if (!Array.isArray(r.instances)) r.instances = [];
+    if (r.instances === undefined || r.instances === null) r.instances = [];
+    if (!Array.isArray(r.instances)) throw new StateError(`resource ${resourceAddress(r)}: instances must be a list`);
+    r.instances.forEach((inst, j) => {
+      if (inst === null || typeof inst !== "object" || Array.isArray(inst) || isRawJSON(inst)) throw new StateError(`resource ${resourceAddress(r)}: instance ${j} is not an object`);
+    });
     for (const inst of r.instances) {
       const k = instanceKey(r, inst);
       if (seen.has(k)) throw new StateError(`duplicate instance ${k}`);
@@ -217,10 +225,6 @@ function cmp(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function sameResource(a: Resource, b: Resource): boolean {
-  return (a.module ?? "") === (b.module ?? "") && a.mode === b.mode && a.type === b.type && a.name === b.name;
-}
-
 /**
  * Returns a copy of dst in which every instance named in keys is replaced by
  * its version in src, added if dst lacks it, or removed if src lacks it.
@@ -232,20 +236,22 @@ export function applyInstances(dst: State | null, src: State, keys: string[]): S
     ? { ...dst, outputs: { ...dst.outputs }, resources: dst.resources.map((r) => ({ ...r, instances: [...r.instances] })) }
     : { version: src.version, terraform_version: src.terraform_version, serial: src.serial, lineage: src.lineage, outputs: {}, resources: [] };
   const srcEntries = instances(src);
-  for (const key of keys) {
-    for (const r of out.resources) {
-      const j = r.instances.findIndex((i) => instanceKey(r, i) === key);
-      if (j >= 0) {
-        r.instances.splice(j, 1);
-        break;
-      }
-    }
+  const wanted = new Set(keys);
+  // One pass over the instances and a map of the resources keep this linear in the size of the state.
+  const byAddress = new Map<string, Resource>();
+  for (const r of out.resources) {
+    r.instances = r.instances.filter((i) => !wanted.has(instanceKey(r, i)));
+    const a = resourceAddress(r);
+    if (!byAddress.has(a)) byAddress.set(a, r);
+  }
+  for (const key of wanted) {
     const e = srcEntries.get(key);
     if (!e) continue;
-    let r = out.resources.find((x) => sameResource(x, e.resource));
+    let r = byAddress.get(resourceAddress(e.resource));
     if (!r) {
       r = { ...e.resource, instances: [] };
       out.resources.push(r);
+      byAddress.set(resourceAddress(r), r);
     } else {
       // Resource-level fields follow the newest written version.
       r.provider = e.resource.provider;

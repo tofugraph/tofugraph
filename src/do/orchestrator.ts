@@ -5,10 +5,11 @@
 // so pull requests that change different resources run in parallel.
 
 import type { Env } from "../env";
-import { randomId, randomSecret, sha256Hex } from "../lib/crypto";
+import { base64, fromBase64, randomId, randomSecret, Sealer, sha256Hex } from "../lib/crypto";
 import { appJwt, GitHub, GitHubError, githubUrls, importPrivateKey, type ActionsClaims } from "../lib/github";
 import { HttpError } from "../lib/http";
-import { globMatch, type StateRef } from "../lib/names";
+import { globMatch, txCommand, type StateRef } from "../lib/names";
+import { pathGlob } from "../lib/glob";
 import type { Principal } from "../lib/roles";
 import { HELP, parseCommand, type Command } from "../lib/orch/commands";
 import {
@@ -20,17 +21,16 @@ import {
   repoAllowed,
   repoStateGlobs,
   stateAllowed,
-  globRegex,
   type ApplyMode,
   type CentralConfig,
   type Project,
   type RepoConfig,
   type RunnerKind,
 } from "../lib/orch/config";
+import { checksProblem, MAX_CHECKS, type CheckRun, type CommitStatus } from "../lib/orch/checks";
 import { planHasChanges, renderComment, statuses, tail, type CommentInput, type HeldTx, type PlanSummary, type ProjectView, type RunStatus, type RunView } from "../lib/orch/render";
 import { slimPayload } from "../lib/orch/events";
 import { heartbeatEvery, MIN_RUNNER_PROTOCOL } from "../lib/orch/protocol";
-import { checksProblem, MAX_CHECKS, type CheckRun, type CommitStatus } from "../lib/orch/checks";
 import type { GitHubApp } from "./root";
 
 export const ORCH_SCHEMA = `
@@ -67,6 +67,8 @@ const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["pulls", "publish_tries", "INTEGER NOT NULL DEFAULT 0"],
   ["runs", "state", "TEXT"],
   ["runs", "dispatch_tries", "INTEGER NOT NULL DEFAULT 0"],
+  ["runs", "reported_token", "TEXT"],
+  ["runs", "output_format", "INTEGER NOT NULL DEFAULT 0"],
   ["runs", "protocol", "INTEGER"],
   ["runs", "policy", "TEXT"],
   ["runs", "gate_tries", "INTEGER NOT NULL DEFAULT 0"],
@@ -211,6 +213,9 @@ export function migrateOrchestration(sql: SqlStorage, claimMs = CLAIM_TIMEOUT): 
   // The state a run is on, so that runs can be listed by state without reading each run.
   sql.exec("UPDATE runs SET state = json_extract(project_json, '$.state') WHERE state IS NULL");
   sql.exec("CREATE INDEX IF NOT EXISTS runs_by_state ON runs (state, created_at)");
+  sql.exec("CREATE INDEX IF NOT EXISTS runs_by_reported_token ON runs (reported_token)");
+  // Output stored as text, which is sealed once the deployment has an encryption key; empty when there is none.
+  sql.exec(`CREATE INDEX IF NOT EXISTS runs_with_text_output ON runs (id) WHERE output_format = ${OUTPUT_TEXT} AND output IS NOT NULL`);
   sql.exec("CREATE INDEX IF NOT EXISTS runs_by_delivery ON runs (delivery)");
   // The states that have runs, so that a list of runs limited to some states does not read every run to find them.
   const listed = sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'run_states'").toArray().length > 0;
@@ -255,12 +260,28 @@ export const HEARTBEAT_TIMEOUT = 10 * MIN;
 export const MAX_RUN = 6 * 60 * MIN;
 /** How long the token of an apply that timed out keeps working for its own transaction, in case the job is still running. */
 const LATE_APPLY = 24 * 60 * MIN;
+/** How long a run's token may repeat the report it sent. */
+const REPORT_GRACE = 60 * MIN;
 /** The entry of a pull request's statuses that says statuses were sent for it, whether GitHub confirmed them or not. */
 const POSTED = "posted";
 
 /** How many times publishing a pull request's comment and statuses is tried again after a failure. */
 const PUBLISH_TRIES = 10;
 const OUTPUT_MAX = 64 * 1024;
+
+/** At most this many runs, or this much output, is sealed in one go by sealTextOutputs. */
+const SEAL_ROWS = 500;
+const SEAL_BYTES = 8 * 1024 * 1024;
+
+/**
+ * A pull request's comment opens at most this many sealed outputs, and this much output in all: it has room for
+ * about 60,000 characters of output, at least 500 for each output it shows.
+ */
+const COMMENT_OPEN_RUNS = 128;
+const COMMENT_OPEN_BYTES = 2 * 1024 * 1024;
+/** How run output is stored, in runs.output_format: as text, or sealed with the deployment's encryption key and base64 encoded. */
+const OUTPUT_TEXT = 0;
+const OUTPUT_SEALED = 1;
 /** How often a webhook delivery is tried before it is dropped; GitHub's Redeliver can bring it back. */
 const EVENT_ATTEMPTS = 8;
 /** How often starting a run's workflow is tried before the run fails. */
@@ -349,6 +370,8 @@ export interface RunRow {
   log_url: string | null;
   summary: string | null;
   output: string | null;
+  /** OUTPUT_TEXT or OUTPUT_SEALED; the column is added by migration, so a row read before it may lack it. */
+  output_format: number;
   error: string | null;
   actor: string;
   created_at: number;
@@ -363,6 +386,8 @@ export interface RunRow {
    * failed. While the run is waiting, deadline is when it is tried again.
    */
   dispatch_tries: number;
+  /** The token of a run that reported, which may only repeat its report for REPORT_GRACE, in case the answer was lost. */
+  reported_token: string | null;
   /**
    * For a run handed to GitHub Actions, until when a workflow that an attempt started may claim it: the claim time
    * after the latest attempt was sent. Unlike deadline, it does not change while the run waits to be tried again or
@@ -504,7 +529,8 @@ function permanentFailure(err: unknown): boolean {
 
 const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
 
-export function runView(r: RunRow) {
+/** A run as the API shows it. Sealed output is left out unless it is given, opened, as output. */
+export function runView(r: RunRow, output: string | null = r.output_format === OUTPUT_SEALED ? null : r.output) {
   const p = JSON.parse(r.project_json) as Project;
   return {
     id: r.id,
@@ -520,7 +546,7 @@ export function runView(r: RunRow) {
     sha: r.sha,
     tx_id: r.tx_id,
     summary: r.summary ? (JSON.parse(r.summary) as PlanSummary) : null,
-    output: r.output,
+    output,
     error: r.error,
     log_url: r.log_url,
     actor: r.actor,
@@ -535,6 +561,8 @@ export class Orchestrator {
   private app: { app: GitHubApp; key: CryptoKey; exp: number } | null = null;
   /** When the alarm this object last set goes off; null when unknown. */
   private armed: number | null = null;
+  /** Whether sealing stored text output stopped for time with output left; the alarm goes on with it. */
+  private sealPending = false;
   /** The columns of runs that lists read: all but the output. */
   private listColumns: string | null = null;
   private tokens = new Map<number, { token: string; exp: number }>();
@@ -545,7 +573,65 @@ export class Orchestrator {
     private readonly env: Env,
     private readonly tenant: () => string,
     private readonly audit: (actor: string, action: string, target: string, detail: string) => void,
-  ) {}
+  ) {
+    this.sealer = new Sealer(env.TOFUGRAPH_ENCRYPTION_KEY);
+  }
+
+  private readonly sealer: Sealer;
+
+  private async sealOutput(text: string): Promise<{ output: string; format: number }> {
+    return this.sealer.enabled ? { output: base64(await this.sealer.sealText(text)), format: OUTPUT_SEALED } : { output: text, format: OUTPUT_TEXT };
+  }
+
+  /** A run's output, opened if it is sealed. */
+  private async openOutput(r: RunRow): Promise<string | null> {
+    if (r.output === null || r.output_format !== OUTPUT_SEALED) return r.output;
+    try {
+      return await this.sealer.openText(fromBase64(r.output));
+    } catch (e) {
+      console.error("opening run output", r.id, e);
+      return "(the output could not be decrypted)";
+    }
+  }
+
+  /** A run's view with its output readable. */
+  async openRunView(r: RunRow): Promise<ReturnType<typeof runView>> {
+    return runView(r, await this.openOutput(r));
+  }
+
+  /**
+   * Seals output stored as text before the deployment had an encryption key, a batch at a time, for at most
+   * budget milliseconds and at most SEAL_ROWS runs or SEAL_BYTES of output, since a Worker's clock does not move
+   * while it only computes; an alarm soon after goes on with the rest.
+   */
+  async sealTextOutputs(budget = 5_000): Promise<void> {
+    if (!this.sealer.enabled) return;
+    const end = Date.now() + budget;
+    let rowsDone = 0;
+    let bytesDone = 0;
+    for (;;) {
+      const rows = this.sql
+        .exec<{ id: string; output: string }>(`SELECT id, output FROM runs WHERE output_format = ${OUTPUT_TEXT} AND output IS NOT NULL LIMIT 50`)
+        .toArray();
+      if (!rows.length) {
+        this.sealPending = false;
+        return;
+      }
+      for (const row of rows) {
+        const o = await this.sealOutput(row.output);
+        // Unless a report replaced the output meanwhile.
+        this.sql.exec(`UPDATE runs SET output = ?, output_format = ? WHERE id = ? AND output_format = ${OUTPUT_TEXT} AND output = ?`, o.output, o.format, row.id, row.output);
+        rowsDone++;
+        bytesDone += row.output.length;
+      }
+      if (Date.now() > end || rowsDone >= SEAL_ROWS || bytesDone >= SEAL_BYTES) {
+        // The alarm goes on with the rest.
+        this.sealPending = true;
+        this.armAlarm();
+        return;
+      }
+    }
+  }
 
   /** Runs one piece of work at a time, so GitHub calls cannot interleave with other changes. */
   private serialize<T>(fn: () => Promise<T>): Promise<T> {
@@ -556,9 +642,25 @@ export class Orchestrator {
 
   // ---- central config ------------------------------------------------------
 
+  /**
+   * The tenant's settings. Settings that no longer parse stop pull request runs until an admin sets them again;
+   * they never fall back to the defaults, which may allow more.
+   */
   central(): CentralConfig {
+    const r = this.storedCentral();
+    if ("error" in r) throw new HttpError(409, r.error);
+    return r.config;
+  }
+
+  /** The tenant's settings, or why the stored ones cannot be read, with what is stored so an admin can fix it. */
+  storedCentral(): { config: CentralConfig } | { error: string; stored: string } {
     const r = this.sql.exec<{ data: string }>("SELECT data FROM orch_config WHERE id = 1").toArray()[0];
-    return parseCentral(r ? JSON.parse(r.data) : null);
+    if (!r) return { config: parseCentral(null) };
+    try {
+      return { config: parseCentral(JSON.parse(r.data), true) };
+    } catch (e) {
+      return { error: `the tenant's pull request settings cannot be read (${(e as Error).message}); an admin can set them again with tofugraph config set`, stored: r.data };
+    }
   }
 
   /**
@@ -979,7 +1081,7 @@ export class Orchestrator {
       if (allowed === null && !only) {
         throw new ConfigError(`project ${p.name}: the tenant's repo_states setting must name the states ${repo} may use, or its repos setting must name ${repo} alone`);
       }
-      if (allowed && !allowed.some((g) => globRegex(g).test(p.state))) {
+      if (allowed && !allowed.some((g) => pathGlob(g).test(p.state))) {
         throw new ConfigError(`project ${p.name}: state ${p.state} is not one of the states the tenant's repo_states setting allows for ${repo}`);
       }
     }
@@ -1366,6 +1468,8 @@ export class Orchestrator {
     const gh = await this.gh(installation);
     const pr = await gh.json<PullPayload & { mergeable: boolean | null }>("GET", `/repos/${repo.full_name}/pulls/${number}`);
     if (pr.state !== "open") return;
+    // Commands on pull requests from forks are ignored before anything is read or planned for them.
+    if (pr.head.repo?.full_name !== repo.full_name) return;
     // An apply comment approves the head it was first read at: an attempt tried again after a push does not apply
     // the new head, which no one approved by this comment. The head is kept apart from the delivery, for as long as
     // deliveries are remembered, so that the same delivery sent again once its attempts ran out does not either.
@@ -1396,7 +1500,7 @@ export class Orchestrator {
     const afresh = reopened || this.deliveryMoved();
     if ((fresh || afresh || unread) && !(await headRefresh(afresh))) return;
     let pull = this.pull(repo.full_name, number);
-    if (!pull) return;
+    if (!pull || pull.fork) return;
     // The App, its installation or the repository may have changed since the pull request was recorded:
     // what this comment starts goes through the installation that sent it.
     // The default branch is not taken from the event, which may be older than what was recorded: it is read
@@ -1405,8 +1509,11 @@ export class Orchestrator {
       Object.assign(pull, { installation_id: installation, repo_id: repo.id });
       this.savePull(pull);
     }
+    const perm = await this.permission(gh, pull.repo, user);
+    const writer = perm === "admin" || perm === "write";
     if ("error" in parsed) {
-      pull.note = `@${user}: ${parsed.error}.\n\n${HELP}`;
+      // What a comment says is shown back only to people who can write to the repository.
+      pull.note = writer ? `@${user}: ${parsed.error}.\n\n${HELP}` : `@${user}: Tofugraph commands need write access to the repository.`;
       this.savePull(pull);
       await this.publish(pull);
       return;
@@ -1418,15 +1525,13 @@ export class Orchestrator {
       await this.publish(pull);
       return;
     }
-    if (pull.fork) return;
     const refuse = async (why: string) => {
       const to = pull!;
       to.note = `@${user}: \`tofugraph ${cmd.name}\` refused: ${why}`;
       this.savePull(to);
       await this.publish(to);
     };
-    const perm = await this.permission(gh, pull.repo, user);
-    if (perm !== "admin" && perm !== "write") return refuse("it needs write access to the repository.");
+    if (!writer) return refuse("it needs write access to the repository.");
     if (cmd.name === "plan" || cmd.name === "apply") {
       // The default branch's settings, and through them how this pull request applies, may have changed since
       // they were read, even while the commenter's access was: a plan or apply goes by them as they are now.
@@ -1541,7 +1646,7 @@ export class Orchestrator {
   private select(cfg: RepoConfig, pull: PullRow, cmd: Command): { projects: Project[] } | { error: string } {
     if (cmd.projects.length) {
       const unknown = cmd.projects.filter((n) => !cfg.projects.some((p) => p.name === n));
-      if (unknown.length) return { error: `unknown project ${unknown.join(", ")}.` };
+      if (unknown.length) return { error: `unknown project ${unknown.map((n) => "`" + n.replace(/`/g, "").slice(0, 100) + "`").join(", ")}.` };
       return { projects: cfg.projects.filter((p) => cmd.projects.includes(p.name)) };
     }
     const names = new Set(JSON.parse(pull.projects) as string[]);
@@ -1603,7 +1708,7 @@ export class Orchestrator {
         MAX_CHECKS / 100,
       );
       // A review that was not read may request changes.
-      if (reviews.length >= MAX_CHECKS) return [...out, `The pull request has more than ${MAX_CHECKS} reviews, more than Tofugraph reads.`];
+      if (reviews.length >= MAX_CHECKS) return [...out, `The pull request has at least ${MAX_CHECKS} reviews, as many as Tofugraph reads, so one it did not read may change the outcome.`];
       const latest = new Map<string, (typeof reviews)[number]>();
       for (const r of reviews) if (r.user && ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(r.state)) latest.set(r.user.login, r);
       // An approval counts only for the commit it was given on: what is applied is the head.
@@ -1651,16 +1756,18 @@ export class Orchestrator {
     this.sql.exec("INSERT OR IGNORE INTO run_states (state) VALUES (?)", r.state ?? (JSON.parse(r.project_json) as Project).state);
     this.sql.exec(
       `INSERT INTO runs (id, repo, number, project, project_json, command, executor, status, sha, tx_id, token_hash, deadline, gh_run_id, agent, idle_at, log_url,
-         summary, output, error, actor, created_at, started_at, finished_at, plan_sha256, state, dispatch_tries, protocol, policy, gate_tries, installation, delivery, claim_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         summary, output, error, actor, created_at, started_at, finished_at, plan_sha256, state, dispatch_tries, reported_token, output_format, protocol, policy, gate_tries,
+         installation, delivery, claim_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET status = excluded.status, tx_id = excluded.tx_id, token_hash = excluded.token_hash, deadline = excluded.deadline,
          gh_run_id = excluded.gh_run_id, agent = excluded.agent, idle_at = excluded.idle_at, log_url = excluded.log_url, summary = excluded.summary, output = excluded.output, error = excluded.error,
-         started_at = excluded.started_at, finished_at = excluded.finished_at, plan_sha256 = excluded.plan_sha256, dispatch_tries = excluded.dispatch_tries, protocol = excluded.protocol,
-         gate_tries = excluded.gate_tries, installation = excluded.installation, claim_by = excluded.claim_by`,
+         started_at = excluded.started_at, finished_at = excluded.finished_at, plan_sha256 = excluded.plan_sha256, dispatch_tries = excluded.dispatch_tries,
+         reported_token = excluded.reported_token, output_format = excluded.output_format, protocol = excluded.protocol, gate_tries = excluded.gate_tries,
+         installation = excluded.installation, claim_by = excluded.claim_by`,
       r.id, r.repo, r.number, r.project, r.project_json, r.command, r.executor, r.status, r.sha, r.tx_id, r.token_hash, r.deadline, r.gh_run_id,
       r.agent, r.idle_at ?? null, r.log_url, r.summary, r.output, r.error, r.actor, r.created_at, r.started_at, r.finished_at, r.plan_sha256 ?? null,
-      r.state ?? (JSON.parse(r.project_json) as Project).state, r.dispatch_tries ?? 0, r.protocol ?? null, r.policy ?? null, r.gate_tries ?? 0, r.installation ?? null,
-      r.delivery ?? null, r.claim_by ?? null,
+      r.state ?? (JSON.parse(r.project_json) as Project).state, r.dispatch_tries ?? 0, r.reported_token ?? null, r.output_format ?? OUTPUT_TEXT, r.protocol ?? null, r.policy ?? null,
+      r.gate_tries ?? 0, r.installation ?? null, r.delivery ?? null, r.claim_by ?? null,
     );
     // Plans wait for the pull request's applies without a deadline. Once the last apply ends, however it ends, they
     // are due at once, in the same step: should this object stop before it dispatches them, the alarm does.
@@ -1674,7 +1781,8 @@ export class Orchestrator {
   }
 
   /** The latest plan and apply run of each shown project at the head commit. */
-  private views(pull: PullRow): ProjectView[] {
+  /** The pull request's projects at its head commit, each with its latest plan run and the apply of that plan. */
+  private projectRuns(pull: PullRow): { p: Project; plan: RunRow | null; apply: RunRow | null }[] {
     const cfg = this.config(pull);
     if (!cfg) return [];
     const names = new Set(JSON.parse(pull.projects) as string[]);
@@ -1686,8 +1794,40 @@ export class Orchestrator {
         const plan = mine.filter((r) => r.command === "plan").pop() ?? null;
         // An apply belongs to the plan it applies, so a newer plan hides it.
         const apply = mine.filter((r) => r.command === "apply" && plan && r.tx_id === plan.tx_id).pop() ?? null;
-        return { name: p.name, dir: p.dir, state: p.state, workspace: p.workspace, plan: plan && runView(plan), apply: apply && runView(apply) };
+        return { p, plan, apply };
       });
+  }
+
+  /** The projects' runs, without sealed output. */
+  private views(pull: PullRow): ProjectView[] {
+    return this.projectRuns(pull).map(({ p, plan, apply }) => ({ name: p.name, dir: p.dir, state: p.state, workspace: p.workspace, plan: plan && runView(plan), apply: apply && runView(apply) }));
+  }
+
+  /** The projects' runs, with their output opened. */
+  /**
+   * The pull request's projects with their runs, outputs opened for the comment. Outputs are opened one at a time,
+   * up to COMMENT_OPEN_RUNS and COMMENT_OPEN_BYTES, which is more than the comment can show; leftOut counts the rest.
+   */
+  private async openViews(pull: PullRow): Promise<{ projects: ProjectView[]; leftOut: number }> {
+    let runs = 0;
+    let bytes = 0;
+    let leftOut = 0;
+    const open = async (r: RunRow | null) => {
+      if (!r) return r;
+      if (r.output === null || !["succeeded", "failed"].includes(r.status)) return runView(r);
+      if (runs >= COMMENT_OPEN_RUNS || bytes >= COMMENT_OPEN_BYTES) {
+        leftOut++;
+        return runView(r, null);
+      }
+      runs++;
+      bytes += r.output.length;
+      return this.openRunView(r);
+    };
+    const projects: ProjectView[] = [];
+    for (const { p, plan, apply } of this.projectRuns(pull)) {
+      projects.push({ name: p.name, dir: p.dir, state: p.state, workspace: p.workspace, plan: await open(plan), apply: await open(apply) });
+    }
+    return { projects, leftOut };
   }
 
   private stateRef(p: Project): StateRef {
@@ -1723,6 +1863,8 @@ export class Orchestrator {
       plan_sha256: null,
       state: p.state,
       dispatch_tries: 0,
+      reported_token: null,
+      output_format: OUTPUT_TEXT,
       gate_tries: 0,
       protocol: null,
       policy,
@@ -2752,7 +2894,13 @@ export class Orchestrator {
         hash, Date.now() - LATE_APPLY,
       )
       .toArray()[0];
-    if (!r || !r.tx_id) return null;
+    if (!r || !r.tx_id) {
+      // A run that already reported: its token may only send the report again, which answers with what was recorded.
+      const done = this.sql
+        .exec<RunRow>("SELECT * FROM runs WHERE reported_token = ? AND finished_at > ?", hash, Date.now() - REPORT_GRACE)
+        .toArray()[0];
+      return done ? { id: `run:${done.id}`, name: `run ${done.id} (reported)`, tenant: this.tenant(), role: "viewer", states: [], reportOnly: true } : null;
+    }
     const p = JSON.parse(r.project_json) as Project;
     return {
       id: `run:${r.id}`,
@@ -2762,10 +2910,11 @@ export class Orchestrator {
       states: [p.state],
       workspace: p.workspace,
       tx: r.tx_id,
-      // A run that stopped reporting may only finish an apply it started; the state object checks which. An apply run
-      // from before runners asked first never says whether it started, so the state object takes it as applying its own
-      // transaction once it uses it, also while it still reports.
-      ...(r.status === "failed" ? { recoveryOnly: true } : {}),
+      // A run that stopped reporting may only finish an apply it started; the state object checks which. So may an
+      // apply run whose runner is older than the server takes, claimed before the server was upgraded: it does not keep
+      // what the server needs of an apply. An apply run from before runners asked first never says whether it started,
+      // so the state object takes it as applying its own transaction once it uses it, also while it still reports.
+      ...(r.status === "failed" || (r.command === "apply" && r.protocol !== null && !compatible(r.protocol)) ? { recoveryOnly: true } : {}),
       ...(r.protocol === null && r.command === "apply" ? { legacyRun: true } : {}),
     };
   }
@@ -2836,10 +2985,14 @@ export class Orchestrator {
       }
       r.status = rep.ok ? "succeeded" : "failed";
       r.summary = rep.summary ? JSON.stringify(rep.summary) : null;
-      r.output = rep.output ? tail(String(rep.output), OUTPUT_MAX) : null;
+      const output = rep.output ? await this.sealOutput(tail(String(rep.output), OUTPUT_MAX)) : null;
+      r.output = output?.output ?? null;
+      r.output_format = output?.format ?? OUTPUT_TEXT;
       r.error = rep.error ? String(rep.error).slice(0, 4000) : null;
       if (rep.log_url) r.log_url = String(rep.log_url);
       r.finished_at = Date.now();
+      // The token stops working, except to repeat this report: a runner whose answer was lost tries again.
+      r.reported_token = r.token_hash;
       r.token_hash = null;
       r.deadline = null;
       if (r.command === "plan" && !rep.ok && r.tx_id) this.pendAbort(pull, r, r.tx_id, "the plan failed");
@@ -2947,7 +3100,7 @@ export class Orchestrator {
     const p = JSON.parse(r.project_json) as Project;
     if (r.command === "apply" && r.tx_id && r.started_at === null) r.error += this.neverStarted(r, p);
     else if (r.command === "apply" && r.tx_id) {
-      r.error += `. The apply may have changed resources, so transaction ${r.tx_id} on ${p.state}/${p.workspace} is kept open: check the job, then run tofugraph tx commit ${r.tx_id} or tofugraph tx abort ${r.tx_id} with --state ${this.tenant()}/${p.state}/${p.workspace}`;
+      r.error += `. The apply may have changed resources, so transaction ${r.tx_id} on ${p.state}/${p.workspace} is kept open: check the job, then run ${txCommand("commit", r.tx_id!, `--state ${this.tenant()}/${p.state}/${p.workspace}`)} or ${txCommand("abort", r.tx_id!, `--state ${this.tenant()}/${p.state}/${p.workspace}`)}`;
     }
     // The caller's copy of the pull request, when it has one, so that the comment this posts is the one the caller
     // updates after: a copy read here would post its own.
@@ -2971,7 +3124,7 @@ export class Orchestrator {
 
   /** What happens to the plan of an apply run that failed before its apply started. */
   private neverStarted(r: RunRow, p: Project): string {
-    const abort = `tofugraph tx abort ${r.tx_id} --state ${this.tenant()}/${p.state}/${p.workspace}`;
+    const abort = txCommand("abort", r.tx_id!, `--state ${this.tenant()}/${p.state}/${p.workspace}`);
     const open = this.pull(r.repo, r.number);
     return open && !this.frozenPlan(open, r.tx_id)
       ? `. The apply never started; the plan in transaction ${r.tx_id} cannot be applied, so drop it with ${abort}`
@@ -3000,9 +3153,10 @@ export class Orchestrator {
            AND (o.received_at < e.received_at OR (o.received_at = e.received_at AND o.rowid < e.rowid)))
          UNION ALL SELECT MIN(publish_at) AS t FROM pulls WHERE publish_at IS NOT NULL)`,
     ).one().t;
-    if (next === null) return null;
     const now = Date.now();
-    const at = Math.max(next, now + 1000);
+    const soonest = this.sealPending ? Math.min(next ?? now, now) : next;
+    if (soonest === null) return null;
+    const at = Math.max(soonest, now + 1000);
     // An earlier alarm that this object set is still to come; it sets the next one when it runs.
     if (this.armed !== null && this.armed > now && this.armed <= at) return null;
     this.armed = at;
@@ -3013,6 +3167,7 @@ export class Orchestrator {
 
   async alarm(): Promise<void> {
     this.armed = null;
+    await this.sealTextOutputs();
     await this.serialize(async () => {
       const now = Date.now();
       const due = this.sql
@@ -3118,7 +3273,7 @@ export class Orchestrator {
     const comment = !!(cfg || pull.config_error || pull.note || held.length || pull.comment_id);
     const withStatuses = !!(cfg || pull.config_error || held.length || posted);
     if (!comment && !withStatuses) return unknown;
-    const views = this.views(pull);
+    const { projects, leftOut } = await this.openViews(pull);
     const gh = await this.gh(pull.installation_id);
     // With apply on merge, a plan that a merge would not apply, because how the pull request applies changed since
     // it was planned, keeps the apply status pending: a required status must not let the merge through. A merge
@@ -3128,7 +3283,7 @@ export class Orchestrator {
     let replan: string[] = [];
     let unread = false;
     if (cfg?.apply === "on_merge") {
-      const planned = views.filter((v) => v.plan?.status === "succeeded" && planHasChanges(v.plan.summary) && !v.apply);
+      const planned = projects.filter((v) => v.plan?.status === "succeeded" && planHasChanges(v.plan.summary) && !v.apply);
       let effective: string | null = null;
       // A merge applies a plan only under both the settings recorded with the pull request and the default branch's.
       const recorded = await this.policyDigest(cfg);
@@ -3158,7 +3313,7 @@ export class Orchestrator {
     // Settings recorded at an earlier head, as when handling a push was cut short, or before the head they were read at
     // was recorded, do not say what this head changes.
     const stale = !!cfg && cfg.sha !== pull.head_sha;
-    const input: CommentInput = { sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects: views, note: pull.note, configError: pull.config_error, unread: stale, held, replan };
+    const input: CommentInput = { sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects, note: pull.note, configError: pull.config_error, unread: stale, held, leftOut, replan };
     let failed: unknown = null;
     if (comment) {
       try {
