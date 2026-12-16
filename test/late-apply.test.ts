@@ -358,6 +358,10 @@ describe("an apply that stops sending heartbeats", () => {
     expect((await stub.fetch(`http://state/api/transactions/${theirs}/plan`, { headers: as("run:old2", theirs) })).status).toBe(409);
     expect((await h.api<{ status: string }>("GET", T(theirs), h.adminKey)).body.status).toBe("open");
     expect((await h.api("POST", T(theirs, "/abort"), h.adminKey, { discard_state: true })).status).toBe(200);
+    // Nor is one that ended before its run used it: the run never started an apply there.
+    const ended = (await planned(22, "r22", "a22")).tx;
+    expect((await h.api("POST", T(ended, "/abort"), h.adminKey, {})).status).toBe(200);
+    expect((await stub.fetch(`http://state/api/transactions/${ended}`, { headers: as("run:old3", ended) })).status).toBe(409);
   });
 
   it("refuses runners older than the server, failing the run with what to do", async () => {
@@ -453,7 +457,8 @@ describe("an apply that stops sending heartbeats", () => {
     const pushed = (await planned(13, "r13", "a15", "terraform_data.d")).tx;
     const p = await applyJob(13);
     // Both applies failed two days before the upgrade, without state written; nothing woke the tenant since. The
-    // transaction of the first expires a moment after the upgrade, and the state object's alarm fires just after that.
+    // transaction of the first expires once the day the upgrade gives it is over, here a moment from now, and the
+    // state object's alarm fires just after that.
     const expiresAt = Date.now() + 4000;
     const alarmAt = BigInt(expiresAt + 100) * 1_000_000n;
     await h.restart((persist) => {
@@ -470,7 +475,7 @@ describe("an apply that stops sending heartbeats", () => {
             if (db.prepare("SELECT 1 FROM transactions WHERE id = ?").get(quiet)) {
               db.prepare("UPDATE transactions SET expires_at = ? WHERE id = ?").run(expiresAt, quiet);
               db.prepare("UPDATE transactions SET expires_at = ? WHERE id = ?").run(Date.now() + 3_600_000, pushed);
-              db.exec("ALTER TABLE transactions DROP COLUMN legacy_wait; ALTER TABLE transactions DROP COLUMN apply_started_at; ALTER TABLE transactions DROP COLUMN apply_started_by");
+              db.prepare("UPDATE transactions SET legacy_wait = 1, apply_started_at = NULL, apply_started_by = NULL WHERE id IN (?, ?)").run(quiet, pushed);
               db.prepare("UPDATE _cf_METADATA SET value = ? WHERE key = 1").run(alarmAt);
             }
           } catch {
@@ -510,6 +515,82 @@ describe("an apply that stops sending heartbeats", () => {
     await until("a plan of r13b", async () => (await h.runsOf(13)).some((r) => r.sha === "r13b" && r.command === "plan"));
     await until("the comment to list it", async () => h.gh.comment(13).includes(`transaction \`${pushed}\``));
     expect((await h.api<{ status: string }>("GET", T(pushed), h.adminKey)).body.status).toBe("open");
+  });
+
+  it("asks whether a run from before the upgrade may be applying a transaction before anyone commits or aborts it", async () => {
+    const { tx } = await planned(20, "r20", "a20", "terraform_data.e");
+    const run = await applyJob(20);
+    const other = (await planned(21, "r21", "a21", "terraform_data.f")).tx;
+    const second = await applyJob(21);
+    // The run failed just before the upgrade, without state written, and nothing has settled its transaction since.
+    await h.restart((persist) => {
+      const root = join(persist, "do");
+      for (const dir of readdirSync(root).filter((d) => d.endsWith("TenantDO") || d.endsWith("StateDO"))) {
+        for (const f of readdirSync(join(root, dir)).filter((x) => x.endsWith(".sqlite"))) {
+          const db = new DatabaseSync(join(root, dir, f));
+          try {
+            if (db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'runs'").get()) {
+              db.prepare("UPDATE runs SET status = 'failed', finished_at = ?, deadline = NULL, token_hash = NULL WHERE id IN (?, ?)").run(Date.now(), run.id, second.id);
+              db.exec("ALTER TABLE runs DROP COLUMN protocol");
+            }
+            if (db.prepare("SELECT 1 FROM transactions WHERE id = ?").get(tx)) {
+              db.exec("ALTER TABLE transactions DROP COLUMN legacy_wait; ALTER TABLE transactions DROP COLUMN apply_started_at; ALTER TABLE transactions DROP COLUMN apply_started_by");
+            }
+          } catch {
+            // Not a database with these tables.
+          } finally {
+            db.close();
+          }
+        }
+      }
+    });
+    // A commit with no state, or an abort that keeps nothing, would drop what the run may have changed: the state object
+    // asks the tenant first, and the run is taken as applying it.
+    const commit = await h.api<{ applied: string }>("POST", T(tx, "/commit"), h.adminKey, {});
+    expect(commit.status, JSON.stringify(commit.body)).toBe(409);
+    expect(commit.body.applied).toBe("apply");
+    expect((await h.api("POST", T(other, "/abort"), h.adminKey, {})).status).toBe(409);
+    expect((await h.api<{ status: string; apply_started_by: string }>("GET", T(tx), h.adminKey)).body).toMatchObject({ status: "open", apply_started_by: `run:${run.id}` });
+    expect((await h.api<{ status: string; apply_started_by: string }>("GET", T(other), h.adminKey)).body).toMatchObject({ status: "open", apply_started_by: `run:${second.id}` });
+    await until("the comment to list it", async () => h.gh.comment(20).includes(`transaction \`${tx}\``));
+    expect((await h.api("POST", T(tx, "/abort"), h.adminKey, { discard_state: true })).status).toBe(200);
+  });
+
+  it("gives a transaction from before the upgrade a day to show that an apply wrote to it, also with no run behind it", async () => {
+    // A transaction of a laptop apply from before runners asked first: no run of the tenant stands for it.
+    const tx = (await h.api<{ id: string }>("POST", `${S}/transactions`, h.adminKey, {})).body.id;
+    const expiresAt = Date.now() + 2000;
+    const alarmAt = BigInt(expiresAt + 100) * 1_000_000n;
+    await h.restart((persist) => {
+      const root = join(persist, "do");
+      for (const dir of readdirSync(root).filter((d) => d.endsWith("StateDO"))) {
+        for (const f of readdirSync(join(root, dir)).filter((x) => x.endsWith(".sqlite"))) {
+          const db = new DatabaseSync(join(root, dir, f));
+          try {
+            if (!db.prepare("SELECT 1 FROM transactions WHERE id = ?").get(tx)) continue;
+            db.prepare("UPDATE transactions SET expires_at = ? WHERE id = ?").run(expiresAt, tx);
+            db.exec("ALTER TABLE transactions DROP COLUMN legacy_wait; ALTER TABLE transactions DROP COLUMN apply_started_at; ALTER TABLE transactions DROP COLUMN apply_started_by");
+            db.prepare("UPDATE _cf_METADATA SET value = ? WHERE key = 1").run(alarmAt);
+          } catch {
+            // Not a database with these tables.
+          } finally {
+            db.close();
+          }
+        }
+      }
+      const db = new DatabaseSync(join(root, "tofugraph-StateDO", "metadata.sqlite"));
+      try {
+        db.prepare("UPDATE _cf_ALARM SET scheduled_time = ?").run(alarmAt);
+      } finally {
+        db.close();
+      }
+    });
+    // Its apply may not have written its first state yet: it does not expire when it was to, but a day after the upgrade.
+    const view = async () => (await h.api<{ status: string; expires_at: string }>("GET", T(tx), h.adminKey)).body;
+    expect(Date.parse((await view()).expires_at)).toBeGreaterThan(Date.now() + 23 * 3_600_000);
+    await new Promise((r) => setTimeout(r, 4000));
+    expect((await view()).status).toBe("open");
+    expect((await h.api("POST", T(tx, "/abort"), h.adminKey, {})).status).toBe(200);
   });
 
   it("releases a plan from before plans were frozen when another project of the pull request is applied on merge", async () => {

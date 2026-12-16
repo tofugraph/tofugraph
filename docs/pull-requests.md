@@ -235,7 +235,9 @@ apply requirements:
   repository. An approval of an earlier commit does not count, so a push
   after the approval needs a new one.
 - `mergeable`: no merge conflicts. It is read from GitHub again just
-  before the apply starts, and conflicts found then refuse the apply.
+  before the apply starts, and the apply is refused if GitHub found
+  conflicts then, or, before a workflow or agent claims the run, is still
+  working them out.
 - `checks`: every other commit status and check run of the head commit
   passed, and at least one has reported. Tofugraph's own statuses,
   `tofugraph/plan` and `tofugraph/apply`, are left out, so a repository
@@ -278,7 +280,11 @@ per project and each plan's output, and two commit statuses:
 status to keep unapplied plans from being merged. With `apply: on_merge`,
 `tofugraph/apply` stays pending while a plan would not be applied on merge,
 for example because the default branch changed how the pull request
-applies since it was planned; comment `tofugraph plan` to plan again. A
+applies since it was planned, or the tenant no longer lets the repository
+use the plan's state; comment `tofugraph plan` to plan again. Each time the
+statuses are updated, the default branch's `.tofugraph.yml` is read again
+for this; while it cannot be read, the status stays pending and it is read
+again later. A
 pull request that had statuses keeps getting them on every new head, also
 one that removes `.tofugraph.yml`: with no projects, both pass.
 
