@@ -41,7 +41,8 @@ export function checksProblem(statuses: CommitStatus[], runs: CheckRun[], bot: s
     return `The head commit has more than ${MAX_CHECKS} statuses or check runs, more than Tofugraph reads.`;
   }
   const own = (s: CommitStatus) => OWN_STATUSES.includes(s.context) && s.creator?.login.toLowerCase() === bot.toLowerCase();
-  const others = latestStatuses(statuses).filter((s) => !own(s));
+  // The App's own statuses are left out before taking the latest of each context, so a newer one cannot hide another producer's status of that name.
+  const others = latestStatuses(statuses.filter((s) => !own(s)));
   if (!others.length && !runs.length) return "No checks have reported on the head commit yet.";
   const bad = others.filter((s) => s.state !== "success").map((s) => s.context);
   for (const r of runs) {

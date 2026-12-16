@@ -84,6 +84,7 @@ export interface Run {
   status: string;
   error: string | null;
   sha: string;
+  tx_id: string | null;
 }
 
 export class Harness {

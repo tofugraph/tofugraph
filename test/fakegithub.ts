@@ -51,7 +51,8 @@ export class FakeGitHub {
   readonly repo: FakeRepo = { full_name: "acme/infra", id: 100, default_branch: "main" };
   /** The installation's repositories, by full name. .tofugraph.yml on another repository's default branch is configs["<owner/name>:main"]. */
   repos = new Map<string, FakeRepo>([[this.repo.full_name, this.repo]]);
-  readonly installation = 7;
+  /** The installation that webhooks come from. */
+  installation = 7;
   /** The account of each installation of the App. */
   installations = new Map<number, { login: string; type: "User" | "Organization" }>([[7, { login: "acme", type: "Organization" }]]);
   readonly clientId = "Iv1.fake";
@@ -83,6 +84,8 @@ export class FakeGitHub {
   comments = new Map<number, { id: number; issue: number; body: string }>();
   dispatches: Dispatch[] = [];
   onDispatch: (d: Dispatch) => void = () => undefined;
+  /** Runs before each request is answered, so that a test can change things while the server waits for GitHub. */
+  onRequest: (method: string, path: string) => Promise<void> | void = () => undefined;
   private nextComment = 1000;
   private nextRun = 5000;
   requests: string[] = [];
@@ -92,11 +95,10 @@ export class FakeGitHub {
       let body = "";
       req.on("data", (c: Buffer) => (body += c));
       req.on("end", () => {
-        try {
-          this.handle(req, res, body);
-        } catch (e) {
-          res.writeHead(500).end(String(e));
-        }
+        void Promise.resolve()
+          .then(() => this.onRequest(req.method ?? "GET", new URL(req.url ?? "/", this.url).pathname))
+          .then(() => this.handle(req, res, body))
+          .catch((e) => res.writeHead(500).end(String(e)));
       });
     });
     await new Promise<void>((r) => this.server.listen(0, "127.0.0.1", r));

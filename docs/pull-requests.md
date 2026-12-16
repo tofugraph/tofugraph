@@ -146,20 +146,31 @@ projects:
   A plan applies, by comment or on merge, only while these are unchanged;
   otherwise it must be planned again. An apply run starts only while they
   are the ones its apply was approved under, so a requirement or apply
-  team added after the approval stops it.
-- On merge, the file is also read at the commit the merge made: it must
-  still say `apply: on_merge`, and its requirements are added to those
-  read before the merge. This catches a change to the default branch
-  that the server did not see while the pull request was open.
+  team added after the approval stops it. When a runner claims an apply,
+  the default branch's file is read again for this. A change to the
+  tenant's settings while a comment or merge is checked refuses it, even
+  if the settings were changed back.
+- On merge, the file is also read at the commit the merge made, and on the
+  default branch as it is now, whatever branch the pull request was merged
+  into: each must still say `apply: on_merge` with the runner the plans ran
+  on, and their requirements are added to those read before the merge.
+  This catches a change to the default branch that the server did not see
+  while the pull request was open.
 - The `checks` requirement reads every commit status and check run of the
   head commit, up to 1,000 of each, and fails when there are more. Only
   statuses named `tofugraph/plan` and `tofugraph/apply` that the App set
-  itself are left out.
+  itself are left out, before the newest status of each name is taken, so
+  a newer one the App set cannot hide another producer's.
 - When it applies, a pull request's projects must still be on states that
   `states` and `repo_states` allow. Each run is checked against `repos`,
   `states` and `repo_states` again when it is dispatched and when a runner
   claims it. Deliveries that arrive late cannot move a pull request back to
-  an older commit: the pull request is read from GitHub as it is now.
+  an older commit: the pull request is read from GitHub as it is now. A
+  late reopen does not discard plans made since the pull request was
+  reopened, a late close of a pull request that was reopened and merged
+  since is taken for the merge, and each close or merge is handled once.
+  An apply is refused if the pull request's head moved while it was
+  checked.
 - A repository without `.tofugraph.yml` is ignored.
 
 ## Commands
@@ -271,6 +282,9 @@ The workflow has `id-token: write`. The runner asks GitHub for an OIDC token
 whose audience is the server's URL and claims its run with it. The server
 checks the token's signature and issuer, that its repository is the pull
 request's repository, and that it comes from the configured workflow file.
+A run is claimed only while the GitHub App and the installation it was
+dispatched under are still the tenant's, and while the tenant allows its
+runner. A comment starts its runs through the installation that sent it.
 A run can be claimed once. The claim returns a run token (`tgr_...`) that
 reaches only the run's own transaction on the project's state and
 workspace, with planner rights for a plan and applier rights for an apply,
