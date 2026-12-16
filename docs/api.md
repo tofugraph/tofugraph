@@ -130,7 +130,8 @@ request planned before plans were frozen must be planned again.
 commit since the transaction's base changed a planned instance, when the
 state was deleted since the transaction began (`"deleted": true`), even if
 it was written again since, when the state now has another lineage than
-the transaction's base, or when an apply of the transaction already
+the transaction's base (one that began on an empty state takes the new
+lineage instead), or when an apply of the transaction already
 started (`"applied"`), so a plan is applied once. Otherwise it marks the
 apply as started, records who started it (`apply_started_by`) and moves the
 expiry out. An applier or admin that writes state to a transaction marks

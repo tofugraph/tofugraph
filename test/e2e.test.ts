@@ -211,6 +211,24 @@ for (const { name, bin } of BINARIES) {
       expect(txs.body.transactions.filter((t) => t.kind === "native").map((t) => t.status).sort()).toEqual(["aborted", "committed", "committed"]);
     });
 
+    it("applies two plans made on an empty state, one after the other", async () => {
+      const state = `${name}-new`;
+      const cli = { TOFUGRAPH_URL: url, TOFUGRAPH_API_KEY: keys.applier!, TF_CMD: tf };
+      // Two branches of a new project, each adding a resource of its own.
+      const one = await workdir(tf, state);
+      const two = await workdir(tf, state);
+      writeFileSync(join(one.dir, "main.tf"), `terraform {\n  backend "http" {}\n}\nresource "terraform_data" "x" { input = "x" }\n`);
+      writeFileSync(join(two.dir, "main.tf"), `terraform {\n  backend "http" {}\n}\nresource "terraform_data" "y" { input = "y" }\n`);
+      const plan = ["plan", "--state", `acme/${state}`, "--out", "p.tfplan"];
+      ok(await run(process.execPath, [CLI, ...plan], one.dir, cli));
+      ok(await run(process.execPath, [CLI, ...plan], two.dir, cli));
+      ok(await run(process.execPath, [CLI, "apply", "p.tfplan"], one.dir, cli));
+      ok(await run(process.execPath, [CLI, "apply", "p.tfplan"], two.dir, cli));
+      const live = await fetch(`${url}/acme/${state}`, { headers: { authorization: `Bearer ${keys.applier!}` } });
+      const body = (await live.json()) as { resources: { name: string }[] };
+      expect(body.resources.map((r) => r.name).sort()).toEqual(["x", "y"]);
+    });
+
     it("plans and applies in one go, and refuses to apply a plan whose resources a newer direct write changed", async () => {
       const state = `${name}-tx2`;
       const cli = { TOFUGRAPH_URL: url, TOFUGRAPH_API_KEY: keys.applier!, TF_CMD: tf };
