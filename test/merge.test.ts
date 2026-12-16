@@ -255,6 +255,12 @@ describe.skipIf(!BIN)("states of more than one repository", () => {
     await until("app planned again", async () =>
       (await h.runsOf(n)).some((r) => r.command === "plan" && r.project === "app" && r.status === "succeeded" && (r as { actor?: string }).actor === "carol"),
     );
+    // A merge would not apply app2's plan: the apply status waits until it is planned again, so a required status
+    // does not let the merge through.
+    await until("the apply status waits for app2", async () =>
+      gh.latestStatuses(`m${n}`).some((x) => x.context === "tofugraph/apply" && x.state === "pending" && x.description === "1 must be planned again before merging"),
+    );
+    expect(gh.comment(n)).toContain("How this pull request applies changed since app2 was planned");
     gh.configs.set(`merge${n}`, TWO);
     Object.assign(gh.pulls.get(n)!, { state: "closed", merged: true, mergedBy: "dave", mergeCommit: `merge${n}` });
     await gh.webhook(h.url, "pull_request", gh.pullEvent("closed", n));

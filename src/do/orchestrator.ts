@@ -838,15 +838,32 @@ export class Orchestrator {
   private async closed(installation: number, repo: Repo, event: PullPayload): Promise<void> {
     const cur = this.pull(repo.full_name, event.number);
     if (!cur) return;
-    const tries = this.sql.exec<{ n: number }>("SELECT close_tries AS n FROM pulls WHERE repo = ? AND number = ?", cur.repo, cur.number).one().n + 1;
+    const row = this.sql.exec<{ n: number; at: number | null }>("SELECT close_tries AS n, close_at AS at FROM pulls WHERE repo = ? AND number = ?", cur.repo, cur.number).one();
+    // An attempt before this one that did not finish, for example because the object restarted while GitHub was
+    // asked, left its retry time. Until it is due, the retry is left to handle any close, since it reads the pull
+    // request as it is then; once due, the close goes on even if the pull request is recorded as closed.
+    if (row.at !== null && row.at > Date.now()) return;
+    const retry = row.at !== null;
+    const tries = row.n + 1;
     const at = tries > PUBLISH_TRIES ? null : Date.now() + Math.min(30 * MIN, MIN * 2 ** (tries - 1));
-    this.sql.exec("UPDATE pulls SET close_at = ?, close_tries = ? WHERE repo = ? AND number = ?", at, at === null ? 0 : tries, cur.repo, cur.number);
+    // The installation the event came through is kept with the retry: one linked again since is the one that works.
+    this.sql.exec(
+      "UPDATE pulls SET close_at = ?, close_tries = ?, installation_id = ?, repo_id = ? WHERE repo = ? AND number = ?",
+      at,
+      at === null ? 0 : tries,
+      installation,
+      repo.id,
+      cur.repo,
+      cur.number,
+    );
+    cur.installation_id = installation;
+    cur.repo_id = repo.id;
     this.armAlarm();
-    await this.closeNow(installation, repo, event, cur);
+    await this.closeNow(installation, repo, event, cur, retry, at === null);
     this.sql.exec("UPDATE pulls SET close_at = NULL, close_tries = 0 WHERE repo = ? AND number = ?", cur.repo, cur.number);
   }
 
-  private async closeNow(installation: number, repo: Repo, event: PullPayload, cur: PullRow): Promise<void> {
+  private async closeNow(installation: number, repo: Repo, event: PullPayload, cur: PullRow, retry: boolean, last: boolean): Promise<void> {
     // As for a comment, a merge applies only if the tenant's settings did not change at all while it was checked.
     const generation = this.settingsGeneration;
     // Deliveries can arrive late and out of order. The pull request is taken as it is now: a late delivery of the
@@ -855,7 +872,8 @@ export class Orchestrator {
     const pr = await (await this.gh(installation)).json<PullPayload>("GET", `/repos/${repo.full_name}/pulls/${event.number}`);
     if (pr.state === "open" && !pr.merged) return;
     // Each close is handled once: a second delivery for a merge already handled must not apply or discard again.
-    if (cur.state === (pr.merged ? "merged" : "closed")) return;
+    // A retry goes on, since the attempt before it may have stopped before it finished.
+    if (!retry && cur.state === (pr.merged ? "merged" : "closed")) return;
     const { pull } = this.upsertPull(installation, repo, pr);
     const cfg = this.config(pull);
     if (pr.merged && cfg?.apply === "on_merge") {
@@ -916,11 +934,15 @@ export class Orchestrator {
             why = ["the tenant's settings changed while the merge was checked."];
           }
         } catch (e) {
-          // Whatever could not be checked is not applied.
+          // The close is tried again while it can be (see closed); after that, what could not be checked is not applied.
+          if (!last && !(e instanceof GitHubError && [400, 404, 410, 422].includes(e.status))) throw e;
           why = [`checking whether it may apply failed: ${(e as Error).message}`];
         }
         if (!why.length && ready.length) {
           pull.note = notes.join("\n\n") || null;
+          // The settings were just read again and checked, from the default branch and the tenant: an error left from
+          // an earlier read is over, and must not hide what the merge applies.
+          pull.config_error = null;
           this.audit(`github:${merger}`, "pull.apply", `${pull.repo}#${pull.number}`, `on merge: ${ready.map((v) => v.name).join(", ")}`);
           // The plans that are not applied end with the pull request, so that their reservations do not block other plans.
           const applying = new Set(ready.map((v) => v.name));
@@ -933,7 +955,11 @@ export class Orchestrator {
         pull.note = why.length ? [...notes, `Nothing was applied on merge: ${why.join(" ")}`].join("\n\n") : notes.join("\n\n") || null;
       }
     }
-    await this.discardPlans(pull, null, pr.merged ? "the pull request was merged" : "the pull request was closed");
+    // The applies of a repository that applies on merge are the merge's own: a merge tried again after it started
+    // them keeps them, with the plans they apply.
+    const started = pr.merged && cfg?.apply === "on_merge" ? new Set(this.runs(pull).filter((r) => r.command === "apply" && r.status !== "cancelled").map((r) => r.project)) : null;
+    const discard = started?.size ? new Set(this.runs(pull).filter((r) => r.command === "plan" && !started.has(r.project)).map((r) => r.project)) : null;
+    await this.discardPlans(pull, discard, pr.merged ? "the pull request was merged" : "the pull request was closed");
     this.savePull(pull);
     await this.publish(pull);
   }
@@ -1065,8 +1091,10 @@ export class Orchestrator {
     const failed = await this.requirements(gh, pull, cfg, pr.mergeable);
     if (failed.length) return refuse(failed.join(" "));
     // The pull request can change while GitHub is asked: what was checked must be its head, and it must still be open.
-    const live = await gh.json<PullPayload>("GET", `/repos/${pull.repo}/pulls/${pull.number}`);
+    const live = await gh.json<PullPayload & { mergeable: boolean | null }>("GET", `/repos/${pull.repo}/pulls/${pull.number}`);
     if (live.state !== "open" || live.merged || live.head.sha !== pull.head_sha) return refuse("the pull request changed while the apply was checked; comment again.");
+    // Conflicts GitHub found meanwhile, for example after the base branch moved, refuse it as they would have before.
+    if (new Set([...cfg.require, ...this.central().require]).has("mergeable") && live.mergeable === false) return refuse("The pull request has merge conflicts.");
     // So can the tenant's settings, even and back: what was checked must be what applies.
     if (this.settingsGeneration !== generation || (await this.policyDigest(cfg)) !== policy) {
       return refuse("the tenant's settings changed while the apply was checked; comment again.");
@@ -2352,7 +2380,18 @@ export class Orchestrator {
     const comment = !!(cfg || pull.config_error || pull.note || held.length || pull.comment_id);
     const withStatuses = !!(cfg || pull.config_error || held.length || posted);
     if (!comment && !withStatuses) return unknown;
-    const input: CommentInput = { sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects: this.views(pull), note: pull.note, configError: pull.config_error, held };
+    const views = this.views(pull);
+    // With apply on merge, a plan that a merge would not apply, because how the pull request applies changed since
+    // it was planned, keeps the apply status pending: a required status must not let the merge through.
+    let replan: string[] = [];
+    if (cfg?.apply === "on_merge") {
+      const policy = await this.policyDigest(cfg);
+      replan = views
+        .filter((v) => v.plan?.status === "succeeded" && v.plan.summary?.instances && !v.apply)
+        .filter((v) => !policy || !this.frozenPlan(pull, v.plan!.tx_id) || this.planPolicy(pull, v.plan!.tx_id) !== policy)
+        .map((v) => v.name);
+    }
+    const input: CommentInput = { sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects: views, note: pull.note, configError: pull.config_error, held, replan };
     const gh = await this.gh(pull.installation_id);
     let failed: unknown = null;
     if (comment) {

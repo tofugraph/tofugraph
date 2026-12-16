@@ -216,7 +216,9 @@ apply requirements:
   change request, both counted only from reviewers with write access to the
   repository. An approval of an earlier commit does not count, so a push
   after the approval needs a new one.
-- `mergeable`: no merge conflicts.
+- `mergeable`: no merge conflicts. A comment apply reads the pull request
+  once more just before it starts, and is refused if GitHub found conflicts
+  meanwhile.
 - `checks`: every other commit status and check run passed. Tofugraph's own
   statuses are left out.
 
@@ -241,14 +243,22 @@ Comments on pull requests from forks are ignored.
   Otherwise the comment says why nothing was applied, and the plans are
   discarded, as they are when a pull request is closed. A close or merge
   that cannot be handled, for example while GitHub does not answer, is
-  tried again after 1, 2, 4 and up to 30 minutes, 10 times in all.
+  tried again after 1, 2, 4 and up to 30 minutes, 10 times in all, through
+  the installation its latest delivery came through. A merge tried again
+  goes on where it stopped: the applies it already started are kept, and
+  while GitHub does not answer its checks, the plans are kept too, until
+  the last try. Once a merge's checks pass, an earlier error reading
+  `.tofugraph.yml` is no longer shown.
 
 The pull request has one comment that Tofugraph keeps editing, with a row
 per project and each plan's output, and two commit statuses:
 `tofugraph/plan` and `tofugraph/apply`. Make `tofugraph/apply` a required
-status to keep unapplied plans from being merged. A pull request that had
-statuses keeps getting them on every new head, also one that removes
-`.tofugraph.yml`: with no projects, both pass.
+status to keep unapplied plans from being merged. With `apply: on_merge`,
+`tofugraph/apply` stays pending while a plan would not be applied on merge,
+for example because the default branch changed how the pull request
+applies since it was planned; comment `tofugraph plan` to plan again. A
+pull request that had statuses keeps getting them on every new head, also
+one that removes `.tofugraph.yml`: with no projects, both pass.
 
 ## Runs and timeouts
 

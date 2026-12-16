@@ -66,6 +66,11 @@ export interface CommentInput {
   note: string | null;
   configError: string | null;
   held?: HeldTx[];
+  /**
+   * Projects with changes whose plan a merge would not apply, because how the pull request applies changed since
+   * they were planned, or they were planned before plans were frozen: they must be planned again.
+   */
+  replan?: string[];
 }
 
 /** Cuts text to at most max characters, keeping the end and starting at a line boundary. */
@@ -117,7 +122,7 @@ export function hasChanges(p: ProjectView): boolean {
   return p.plan?.status === "succeeded" && !!p.plan.summary?.instances;
 }
 
-export function applyCell(p: ProjectView, mode: ApplyMode): string {
+export function applyCell(p: ProjectView, mode: ApplyMode, replan = false): string {
   const r = p.apply;
   if (r) {
     switch (r.status) {
@@ -135,7 +140,8 @@ export function applyCell(p: ProjectView, mode: ApplyMode): string {
     }
   }
   if (!hasChanges(p)) return "";
-  return mode === "on_merge" ? "applies on merge" : "waiting for `tofugraph apply`";
+  if (mode === "on_merge") return replan ? "**plan again**" : "applies on merge";
+  return "waiting for `tofugraph apply`";
 }
 
 function link(text: string, url: string | null): string {
@@ -212,7 +218,7 @@ export function renderComment(c: CommentInput): string {
   lines.push(`Commit ${c.sha.slice(0, 7)}`, "", "| Project | State | Plan | Apply |", "| --- | --- | --- | --- |");
   for (const p of c.projects) {
     const plan = link(planCell(p.plan), p.plan?.log_url ?? null);
-    const apply = link(applyCell(p, c.apply), p.apply?.log_url ?? null);
+    const apply = link(applyCell(p, c.apply, !!c.replan?.includes(p.name)), p.apply?.log_url ?? null);
     lines.push(`| ${p.name} | ${p.state}/${p.workspace} | ${plan} | ${apply} |`);
   }
   const details: { title: string; body: string }[] = [];
@@ -227,6 +233,9 @@ export function renderComment(c: CommentInput): string {
   const pending = c.projects.filter((p) => hasChanges(p) && !p.apply);
   if (pending.length && c.apply === "before_merge") {
     footer.push("", "Comment `tofugraph apply` to apply these plans, or `tofugraph help` for more.");
+  }
+  if (c.replan?.length && c.apply === "on_merge") {
+    footer.push("", `How this pull request applies changed since ${c.replan.join(", ")} ${c.replan.length === 1 ? "was" : "were"} planned, so a merge would not apply ${c.replan.length === 1 ? "that plan" : "those plans"}. Comment \`tofugraph plan\` to plan again before merging.`);
   }
   // The outputs share what is left of the comment's budget; those that would get too little are left out.
   let room = Math.min(COMMENT_BUDGET, COMMENT_MAX - 1000 - lines.join("\n").length - footer.join("\n").length);
@@ -278,6 +287,7 @@ export function statuses(c: CommentInput): Record<"tofugraph/plan" | "tofugraph/
     if (failed) apply = { state: "failure", description: `${failed} of ${changed.length} applies failed` };
     else if (applied === changed.length) apply = { state: "success", description: `${applied} applied` };
     else if (running) apply = { state: "pending", description: `applying ${running} of ${changed.length}` };
+    else if (c.apply === "on_merge" && c.replan?.length) apply = { state: "pending", description: `${c.replan.length} must be planned again before merging` };
     else if (c.apply === "on_merge") apply = { state: "success", description: `${changed.length - applied} apply on merge` };
     else apply = { state: "pending", description: `${changed.length - applied} waiting for tofugraph apply` };
   }
