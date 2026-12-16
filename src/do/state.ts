@@ -26,7 +26,7 @@ import {
 } from "../lib/tfstate";
 import { base64, gunzip, gzip, md5Base64, randomId, Sealer, sha256Hex } from "../lib/crypto";
 import { drainRefused, error, HttpError, intParam, json } from "../lib/http";
-import { refString, type StateRef } from "../lib/names";
+import { refString, txCommand, type StateRef } from "../lib/names";
 import { allows, isRole, type Role } from "../lib/roles";
 import { backendMethods, backendPermission, stateRoute, validTxId, type BackendOp, type StateOp } from "../lib/access";
 import { Glob, globError } from "../lib/glob";
@@ -1254,7 +1254,7 @@ export class StateDO extends DurableObject<Env> {
           this.log(
             t,
             "warn",
-            `the apply could not save its state (${up.size} bytes, sha256 ${up.sha256}), so it is kept with the transaction: read it with tofugraph tx state ${id} --unsaved`,
+            `the apply could not save its state (${up.size} bytes, sha256 ${up.sha256}), so it is kept with the transaction: read it with ${txCommand("state", id, "--unsaved")}`,
           );
           this.putTx(t);
           this.sql.exec("UPDATE transactions SET state_ticket = ? WHERE id = ?", ticket, id);
@@ -1347,21 +1347,21 @@ export class StateDO extends DurableObject<Env> {
     if (this.hasUnsaved(id)) {
       return new HttpError(
         409,
-        `the apply of transaction ${id} could not save its state, which is kept with the transaction (tofugraph tx state ${id} --unsaved); committing now would record an older state. Write the full state to the transaction first, or discard it with tofugraph tx abort ${id} --discard-state`,
+        `the apply of transaction ${id} could not save its state, which is kept with the transaction (${txCommand("state", id, "--unsaved")}); committing now would record an older state. Write the full state to the transaction first, or discard it with ${txCommand("abort", id, "--discard-state")}`,
         { applied: "state" },
       );
     }
     if (t.refused_at !== null && t.refused_at !== undefined) {
       return new HttpError(
         409,
-        `the server refused a state the apply of transaction ${id} wrote, at ${new Date(t.refused_at).toISOString()}, so the transaction holds an older state than the apply made; committing now would record it. Write the full state to the transaction first, or discard it with tofugraph tx abort ${id} --discard-state`,
+        `the server refused a state the apply of transaction ${id} wrote, at ${new Date(t.refused_at).toISOString()}, so the transaction holds an older state than the apply made; committing now would record it. Write the full state to the transaction first, or discard it with ${txCommand("abort", id, "--discard-state")}`,
         { applied: "state" },
       );
     }
     if ((t.write_pending ?? 0) > (t.state_ticket ?? 0)) {
       return new HttpError(
         409,
-        `a state the apply of transaction ${id} was writing did not reach the server whole, or the server failed while it read it, so the transaction may hold an older state than the apply made; committing now could record it. Write the full state to the transaction first, or discard it with tofugraph tx abort ${id} --discard-state`,
+        `a state the apply of transaction ${id} was writing did not reach the server whole, or the server failed while it read it, so the transaction may hold an older state than the apply made; committing now could record it. Write the full state to the transaction first, or discard it with ${txCommand("abort", id, "--discard-state")}`,
         { applied: "state" },
       );
     }
@@ -1481,7 +1481,7 @@ export class StateDO extends DurableObject<Env> {
         if (now.apply_started_at !== null) {
           throw new HttpError(
             409,
-            `the apply of transaction ${id} started but wrote no state, so resources it changed may not be recorded; check what exists, then discard it with tofugraph tx abort ${id} --discard-state`,
+            `the apply of transaction ${id} started but wrote no state, so resources it changed may not be recorded; check what exists, then discard it with ${txCommand("abort", id, "--discard-state")}`,
             { applied: "apply" },
           );
         }
@@ -1585,7 +1585,7 @@ export class StateDO extends DurableObject<Env> {
     if (size > max) {
       throw new HttpError(
         413,
-        `committing transaction ${id} would make the state ${size} bytes, larger than the ${max} bytes the server takes; the transaction stays open: raise TOFUGRAPH_MAX_STATE_BYTES and commit it, or discard it with tofugraph tx abort ${id} --discard-state`,
+        `committing transaction ${id} would make the state ${size} bytes, larger than the ${max} bytes the server takes; the transaction stays open: raise TOFUGRAPH_MAX_STATE_BYTES and commit it, or discard it with ${txCommand("abort", id, "--discard-state")}`,
         { applied: "state" },
       );
     }
@@ -1638,7 +1638,7 @@ export class StateDO extends DurableObject<Env> {
       const applied = this.appliedPart(t);
       if (applied && !discard) {
         const what = applied === "state" ? "holds state written by an apply" : "was being applied";
-        throw new HttpError(409, `transaction ${id} ${what}, so the resources it changed may exist; commit it with tofugraph tx commit ${id}, or discard it with tofugraph tx abort ${id} --discard-state`, {
+        throw new HttpError(409, `transaction ${id} ${what}, so the resources it changed may exist; commit it with ${txCommand("commit", id)}, or discard it with ${txCommand("abort", id, "--discard-state")}`, {
           applied,
         });
       }
@@ -1647,7 +1647,7 @@ export class StateDO extends DurableObject<Env> {
       t.aborted_at = Date.now();
       t.attention = null;
       this.log(t, applied ? "warn" : "info", reason);
-      if (applied) this.log(t, "warn", `what the apply left was discarded; the state stays readable for ${DISCARDED_STATE_DAYS} days with tofugraph tx state ${id}`);
+      if (applied) this.log(t, "warn", `what the apply left was discarded; the state stays readable for ${DISCARDED_STATE_DAYS} days with ${txCommand("state", id)}`);
       this.sql.exec("DELETE FROM reservations WHERE tx_id = ?", id);
       this.sql.exec("DELETE FROM tx_plan WHERE tx_id = ?", id);
       this.putTx(t);
@@ -1731,7 +1731,7 @@ export class StateDO extends DurableObject<Env> {
       this.mayUse(t, c, false);
       // An apply runs once: a second one could change resources again and overwrite the first one's state.
       if (t.apply_started_at !== null) {
-        throw new HttpError(409, `an apply of transaction ${id} already started; commit it with tofugraph tx commit ${id}, or discard it with tofugraph tx abort ${id} --discard-state`, {
+        throw new HttpError(409, `an apply of transaction ${id} already started; commit it with ${txCommand("commit", id)}, or discard it with ${txCommand("abort", id, "--discard-state")}`, {
           applied: this.appliedPart(t),
         });
       }

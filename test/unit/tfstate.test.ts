@@ -28,6 +28,17 @@ describe("parseState", () => {
     const dup = { ...res("a", {}), instances: [{ attributes: {} }, { attributes: {} }] };
     expect(() => parseState(state([dup]))).toThrow(StateError);
   });
+
+  it("rejects a number written as 1e2 where an object belongs", () => {
+    // Such a number is kept as its source text, in an object; it must not pass for an instance, resource or output.
+    const empty = state([{ ...res("a", {}), instances: [] }]);
+    expect(() => parseState(empty.replace('"instances":[]', '"instances":[1e2]'))).toThrow("resource terraform_data.a: instance 0 is not an object");
+    expect(() => parseState(state([]).replace('"resources":[]', '"resources":[1e2]'))).toThrow("resource 0 is not an object");
+    expect(() => parseState(state([]).replace('"outputs":{}', '"outputs":1e2'))).toThrow("outputs must be an object");
+    expect(() => parseState(state([]).replace('"outputs":{}', '"outputs":{"o":1e2}'))).toThrow('output "o" is not an object');
+    // As a value, it is kept as written.
+    expect(encodeState(parseState(state([res("a", { n: 1 })]).replace('"n":1', '"n":1e2')))).toContain('"n": 1e2');
+  });
 });
 
 describe("instance keys", () => {

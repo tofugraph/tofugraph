@@ -8,7 +8,7 @@ import type { Env } from "../env";
 import { base64, fromBase64, randomId, randomSecret, Sealer, sha256Hex } from "../lib/crypto";
 import { appJwt, GitHub, GitHubError, githubUrls, importPrivateKey, type ActionsClaims } from "../lib/github";
 import { HttpError } from "../lib/http";
-import { globMatch, type StateRef } from "../lib/names";
+import { globMatch, txCommand, type StateRef } from "../lib/names";
 import { pathGlob } from "../lib/glob";
 import type { Principal } from "../lib/roles";
 import { HELP, parseCommand, type Command } from "../lib/orch/commands";
@@ -2835,7 +2835,7 @@ export class Orchestrator {
     const p = JSON.parse(r.project_json) as Project;
     if (r.command === "apply" && r.tx_id && r.started_at === null) r.error += this.neverStarted(r, p);
     else if (r.command === "apply" && r.tx_id) {
-      r.error += `. The apply may have changed resources, so transaction ${r.tx_id} on ${p.state}/${p.workspace} is kept open: check the job, then run tofugraph tx commit ${r.tx_id} or tofugraph tx abort ${r.tx_id} with --state ${this.tenant()}/${p.state}/${p.workspace}`;
+      r.error += `. The apply may have changed resources, so transaction ${r.tx_id} on ${p.state}/${p.workspace} is kept open: check the job, then run ${txCommand("commit", r.tx_id!, `--state ${this.tenant()}/${p.state}/${p.workspace}`)} or ${txCommand("abort", r.tx_id!, `--state ${this.tenant()}/${p.state}/${p.workspace}`)}`;
     }
     const pull = this.pull(r.repo, r.number)!;
     // Held first, with the change, so that it is listed whatever happens below.
@@ -2856,7 +2856,7 @@ export class Orchestrator {
 
   /** What happens to the plan of an apply run that failed before its apply started. */
   private neverStarted(r: RunRow, p: Project): string {
-    const abort = `tofugraph tx abort ${r.tx_id} --state ${this.tenant()}/${p.state}/${p.workspace}`;
+    const abort = txCommand("abort", r.tx_id!, `--state ${this.tenant()}/${p.state}/${p.workspace}`);
     const open = this.pull(r.repo, r.number);
     return open && !this.frozenPlan(open, r.tx_id)
       ? `. The apply never started; the plan in transaction ${r.tx_id} cannot be applied, so drop it with ${abort}`

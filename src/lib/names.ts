@@ -27,6 +27,17 @@ export function refString(r: StateRef): string {
   return `${r.tenant}/${r.state}/${r.workspace}`;
 }
 
+/**
+ * The command line of a tofugraph tx subcommand for transaction id, with options after the id and positional
+ * arguments that follow it in after. An id made before ids stopped starting with "-" would be read as an option:
+ * it goes last, after "--", with the options before it.
+ */
+export function txCommand(sub: string, id: string, options = "", after = ""): string {
+  const opts = options ? ` ${options}` : "";
+  const rest = after ? ` ${after}` : "";
+  return id.startsWith("-") ? `tofugraph tx ${sub}${opts} -- ${id}${rest}` : `tofugraph tx ${sub} ${id}${rest}${opts}`;
+}
+
 /** Parses tenant/state[/workspace]. */
 export function parseRef(s: string): StateRef | null {
   const p = s.split("/");

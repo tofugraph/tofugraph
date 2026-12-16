@@ -19,7 +19,7 @@ const key = Buffer.alloc(32, 5).toString("base64");
 async function reportOutput(d: Dispatch, output: string): Promise<string> {
   const oidc = (await (await fetch(`${h.gh.url}/oidc-token?audience=${encodeURIComponent(h.url)}`)).json()) as { value: string };
   const id = d.inputs.run!.split("/")[1]!;
-  const r = await fetch(`${h.url}/api/v1/tenants/acme/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${oidc.value}` }, body: JSON.stringify({ protocol: 2 }) });
+  const r = await fetch(`${h.url}/api/v1/tenants/acme/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${oidc.value}` }, body: JSON.stringify({ protocol: 3 }) });
   expect(r.status).toBe(201);
   const { token } = (await r.json()) as { token: string };
   const rep = await h.api<{ status: string }>("POST", `/api/v1/tenants/acme/runs/${id}/report`, token, { ok: false, error: "planned to fail", output });

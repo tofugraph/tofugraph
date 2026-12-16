@@ -1,6 +1,7 @@
 // The sticky pull request comment and commit statuses.
 
 import type { ApplyMode } from "./config";
+import { txCommand } from "../names";
 
 export const COMMENT_MARKER = "<!-- tofugraph -->";
 /** GitHub's limit is 65,536 characters; leave room for the table and notes. */
@@ -193,7 +194,7 @@ function heldLines(held: HeldTx[]): string[] {
     const ref = `${h.tenant}/${h.state}/${h.workspace}`;
     lines.push(
       `- ${h.project} (${h.state}/${h.workspace}), transaction \`${h.tx_id}\`: ${inlineCode(h.why, 400)}. ` +
-        `Commit: \`tofugraph tx commit ${h.tx_id} --state ${ref}\`. Discard: \`tofugraph tx abort ${h.tx_id} --state ${ref} --discard-state\`.`,
+        `Commit: \`${txCommand("commit", h.tx_id, `--state ${ref}`)}\`. Discard: \`${txCommand("abort", h.tx_id, `--state ${ref} --discard-state`)}\`.`,
     );
   }
   const more = held.length - MAX_HELD_SHOWN;

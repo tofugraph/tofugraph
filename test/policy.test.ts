@@ -22,7 +22,7 @@ const ON_MERGE = TOFUGRAPH_YML + "apply: on_merge\n";
 async function claimAs(d: Dispatch, ref = "main"): Promise<{ id: string; res: Response }> {
   const oidc = (await (await fetch(`${gh.url}/oidc-token?audience=${encodeURIComponent(h.url)}&ref=${ref}`)).json()) as { value: string };
   const id = d.inputs.run!.split("/")[1]!;
-  const res = await fetch(`${h.url}/api/v1/tenants/acme/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${oidc.value}` }, body: JSON.stringify({ protocol: 2 }) });
+  const res = await fetch(`${h.url}/api/v1/tenants/acme/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${oidc.value}` }, body: JSON.stringify({ protocol: 3 }) });
   return { id, res };
 }
 

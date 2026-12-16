@@ -85,9 +85,13 @@ the directory, since it may be the only copy of a state an earlier apply
 wrote: move it somewhere safe first. It also holds the directory while it
 applies, in the file `.tofugraph-apply.lock`, and refuses to start while
 another apply holds it, since one apply would send the `errored.tfstate`
-of the other to its own transaction. A hold left by a process on the same
-machine that is no longer running is taken over; delete the file if no
-apply is running on another machine that shares the directory. It applies a saved plan only at the
+of the other to its own transaction. The hold names the apply's process
+and, while it runs, the OpenTofu or Terraform process it started. A hold
+left on the same machine by processes that are no longer running is taken
+over, by one apply only when several find it at once; delete the file if
+no apply is running on another machine that shares the directory. It
+applies a copy of the saved plan that it reads once, so the plan it checks
+is the plan it applies even if the file is replaced meanwhile. It applies a saved plan only at the
 state the plan was made for: the backend addresses in the plan must be that
 state's (for the default workspace, either `/TENANT/STATE` or
 `/TENANT/STATE/default`), and the apply is pointed at them whatever
@@ -95,7 +99,9 @@ state's (for the default workspace, either `/TENANT/STATE` or
 plan only in the transaction it was planned in: `tofugraph plan` records
 the plan file's SHA-256 with the intent, and the server refuses to start an
 apply of another file, for example one whose plan names no backend address
-because the addresses came from the environment.
+because the addresses came from the environment. When the server refuses
+to start an apply, `tofugraph apply` without a plan file aborts the
+transaction it planned in, so that its reservations do not stay.
 
 A runner that applied and committed but could not report the result to the
 server exits with code 4. The agent then reports nothing either, since a

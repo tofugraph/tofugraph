@@ -8,13 +8,13 @@
 // same time.
 
 import { spawn } from "node:child_process";
-import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { sealRecovery } from "../lib/recovery";
-import { DEFAULT_WORKSPACE, type StateRef, refString } from "../lib/names";
+import { DEFAULT_WORKSPACE, type StateRef, refString, txCommand } from "../lib/names";
 import { ApiError, type Client, type Connection, UsageError, apiStatePath, backendAddress, backendConfig, statePath } from "./client";
 import { checkPlanBackend } from "./planfile";
 
@@ -88,7 +88,8 @@ export class Runner {
   private readonly client: Client;
   private readonly state: StateRef;
   /** The working directory this runner holds for an apply, while planAndApply plans and applies in it. */
-  private locked: string | null = null;
+  /** The hold on the working directory while this runner applies in it, and the directory. */
+  private held: { dir: string; hold: DirHold } | null = null;
 
   /**
    * With pin, as for a pull request run, the run always uses the state's own addresses on this server: they override
@@ -165,6 +166,10 @@ export class Runner {
     return new Promise((resolve, reject) => {
       const piped = capture || !!tee;
       const child = spawn(this.bin, args, { env: this.env(txId, process.env, pinned), stdio: ["inherit", piped ? "pipe" : "inherit", tee ? "pipe" : "inherit"] });
+      // While the directory is held, the hold names the binary's process too: if this process ends first, the
+      // binary may go on applying, and the directory is not taken over while it runs.
+      const hold = this.held?.hold;
+      hold?.child(child.pid);
       const chunks: Buffer[] = [];
       child.stdout?.on("data", (c: Buffer) => {
         if (capture) chunks.push(c);
@@ -177,8 +182,12 @@ export class Runner {
         process.stderr.write(c);
         tee?.(c.toString("utf8"));
       });
-      child.on("error", reject);
+      child.on("error", (e) => {
+        hold?.child(undefined);
+        reject(e);
+      });
       child.on("close", (code) => {
+        hold?.child(undefined);
         if (code !== null && ok.includes(code)) resolve({ code, out: Buffer.concat(chunks).toString("utf8") });
         else reject(new Error(`${args[0]} exited with status ${code}`));
       });
@@ -235,42 +244,53 @@ export class Runner {
    */
   async apply(planPath: string, txId: string, extra: string[], tee?: (s: string) => void, starting?: () => void): Promise<Tx> {
     // One apply at a time in a working directory: an apply takes the errored.tfstate it finds there for its own.
-    if (this.locked === process.cwd()) return this.applyLocked(planPath, txId, extra, tee, starting);
-    const release = lockApplyDir(txId);
+    if (this.held?.dir === process.cwd()) return this.applyLocked(planPath, txId, extra, tee, starting);
+    const hold = lockApplyDir(txId);
+    this.held = { dir: process.cwd(), hold };
     try {
       return await this.applyLocked(planPath, txId, extra, tee, starting);
     } finally {
-      release();
+      this.held = null;
+      hold.release();
     }
   }
 
   private async applyLocked(planPath: string, txId: string, extra: string[], tee?: (s: string) => void, starting?: () => void): Promise<Tx> {
-    // A saved plan carries its own backend addresses, which apply uses instead of the working directory's, and the
-    // key goes to them. Whoever made the plan, it must name this state, and an address it leaves out comes from the
-    // environment, which apply sets to this state's addresses whatever it held before.
-    let planSha: string;
-    try {
-      const plan = readFileSync(planPath);
-      checkPlanBackend(plan, this.acceptedAddresses(), this.addresses());
-      planSha = createHash("sha256").update(plan).digest("hex");
-    } catch (e) {
-      throw new Error(`${(e as Error).message}; nothing was applied`);
-    }
-    noErroredState();
-    let recoveryKey: string | null = null;
-    // From here on the server may take the transaction as being applied.
-    starting?.();
-    try {
-      recoveryKey = (await this.client.json<Tx & { recovery_key?: string }>("POST", this.txPath(txId, "/applying"), { plan_sha256: planSha })).recovery_key ?? null;
-    } catch (e) {
-      if (e instanceof ApiError && (e.status === 409 || e.status === 404)) throw new Error(`the plan can no longer be applied; nothing was changed:\n${e.message}`);
-      throw e;
-    }
+    // The plan is applied from a copy that only this process writes: whatever replaces the file meanwhile, for
+    // example another plan into the same path, the bytes that are checked and hashed are the bytes applied.
+    const copyDir = mkdtempSync(join(tmpdir(), "tofugraph-apply-"));
     let applyErr: unknown = null;
+    let recoveryKey: string | null = null;
     try {
-      await this.exec(txId, ["apply", "-input=false", ...(tee ? ["-no-color"] : []), ...extra, planPath], false, tee, [0], true);
-    } catch (e) {
-      applyErr = e;
+      const copy = join(copyDir, "plan.tfplan");
+      let planSha: string;
+      try {
+        const plan = readFileSync(planPath);
+        writeFileSync(copy, plan, { flag: "wx", mode: 0o600 });
+        // A saved plan carries its own backend addresses, which apply uses instead of the working directory's, and
+        // the key goes to them. Whoever made the plan, it must name this state, and an address it leaves out comes
+        // from the environment, which apply sets to this state's addresses whatever it held before.
+        checkPlanBackend(plan, this.acceptedAddresses(), this.addresses());
+        planSha = createHash("sha256").update(plan).digest("hex");
+      } catch (e) {
+        throw new Error(`${(e as Error).message}; nothing was applied`);
+      }
+      noErroredState();
+      // From here on the server may take the transaction as being applied.
+      starting?.();
+      try {
+        recoveryKey = (await this.client.json<Tx & { recovery_key?: string }>("POST", this.txPath(txId, "/applying"), { plan_sha256: planSha })).recovery_key ?? null;
+      } catch (e) {
+        if (e instanceof ApiError && (e.status === 409 || e.status === 404)) throw new ApplyRefusedError(`the plan can no longer be applied; nothing was changed:\n${e.message}`);
+        throw e;
+      }
+      try {
+        await this.exec(txId, ["apply", "-input=false", ...(tee ? ["-no-color"] : []), ...extra, copy], false, tee, [0], true);
+      } catch (e) {
+        applyErr = e;
+      }
+    } finally {
+      rmSync(copyDir, { recursive: true, force: true });
     }
     // When the server refuses the state, for example because it is larger than the server takes, OpenTofu and
     // Terraform write it to errored.tfstate in the working directory instead. Committing now would record an older
@@ -302,14 +322,14 @@ export class Runner {
 
   /** What a transaction whose commit failed holds, as the server says, and how to finish it. */
   private async recovery(txId: string): Promise<string> {
-    const finish = `tofugraph tx commit ${txId}, or tofugraph tx abort ${txId} --discard-state`;
+    const finish = `${txCommand("commit", txId)}, or ${txCommand("abort", txId, "--discard-state")}`;
     try {
       const t = await this.client.json<Tx & { applied?: string | null }>("GET", this.txPath(txId));
       if (t.status !== "open") return `Transaction ${txId} is ${t.status}.`;
-      if (t.applied === "state") return `The applied state is kept in the transaction until it is committed or discarded: ${finish}. Download it with: tofugraph tx state ${txId}`;
+      if (t.applied === "state") return `The applied state is kept in the transaction until it is committed or discarded: ${finish}. Download it with: ${txCommand("state", txId)}`;
       return `The apply wrote no state to transaction ${txId}, so resources it changed may not be recorded: check what exists, then ${finish}.`;
     } catch {
-      return `Whatever state the apply wrote is kept in transaction ${txId} until it is committed or discarded: ${finish}. tofugraph tx show ${txId} tells whether it holds state.`;
+      return `Whatever state the apply wrote is kept in transaction ${txId} until it is committed or discarded: ${finish}. ${txCommand("show", txId)} tells whether it holds state.`;
     }
   }
 
@@ -319,7 +339,7 @@ export class Runner {
    */
   private async keepUnsaved(txId: string, why: string, recoveryKey: string | null): Promise<never> {
     const file = resolve(ERRORED_STATE);
-    const next = `Once the server can take the whole state, write it to the transaction and run tofugraph tx commit ${txId}; or discard the transaction with tofugraph tx abort ${txId} --discard-state after moving what it created elsewhere.`;
+    const next = `Once the server can take the whole state, write it to the transaction and run ${txCommand("commit", txId)}; or discard the transaction with ${txCommand("abort", txId, "--discard-state")} after moving what it created elsewhere.`;
     let data: Uint8Array<ArrayBuffer>;
     try {
       data = readFileSync(file);
@@ -343,7 +363,7 @@ export class Runner {
       const failed = `apply failed (${why}), and the server did not take the state it wrote (${data.length} bytes), nor keep it with transaction ${txId}: ${(e as Error).message}.`;
       if (copy) {
         throw new UnsavedStateError(
-          `${failed} It is in ${file}, and encrypted in ${copy}, which the workflow keeps as the artifact ${RECOVERY_ARTIFACT}. Download that artifact and decrypt the copy with tofugraph tx recover ${txId} <file> --state ${refString(this.state)}. Transaction ${txId} stays open. ${next}`,
+          `${failed} It is in ${file}, and encrypted in ${copy}, which the workflow keeps as the artifact ${RECOVERY_ARTIFACT}. Download that artifact and decrypt the copy with ${txCommand("recover", txId, `--state ${refString(this.state)}`, "<file>")}. Transaction ${txId} stays open. ${next}`,
           file,
         );
       }
@@ -359,7 +379,7 @@ export class Runner {
       }
     }
     throw new Error(
-      `apply failed (${why}), and the server did not take the state it wrote (${data.length} bytes). The state is kept with transaction ${txId}, which stays open: read it with tofugraph tx state ${txId} --unsaved. It is also in ${file}. ${next}`,
+      `apply failed (${why}), and the server did not take the state it wrote (${data.length} bytes). The state is kept with transaction ${txId}, which stays open: read it with ${txCommand("state", txId, "--unsaved")}. It is also in ${file}. ${next}`,
     );
   }
 
@@ -441,8 +461,8 @@ export class Runner {
   async planAndApply(extra: string[], autoApprove: boolean): Promise<void> {
     // Checked before the plan as well as before the apply, so that a refusal leaves no reservations behind; the
     // working directory is held from before the plan for the same reason.
-    const release = lockApplyDir(null);
-    this.locked = process.cwd();
+    const hold = lockApplyDir(null);
+    this.held = { dir: process.cwd(), hold };
     let dir: string | null = null;
     try {
       noErroredState();
@@ -467,16 +487,17 @@ export class Runner {
       try {
         await this.apply(planPath, tx.id, [], undefined, () => (started = true));
       } catch (e) {
-        // Refused before the server could take it as being applied: the plan file goes with this directory, so its
-        // transaction and reservations go too. After that point the server keeps a transaction that may stand for
-        // changed resources, whatever is asked.
-        if (!started) await this.abort(tx.id);
+        // Refused before the server could take it as being applied, or by the server when asked to start it: the
+        // plan file goes with this directory, so its transaction and reservations go too. Otherwise the server may
+        // have taken it as being applied, and keeps a transaction that may stand for changed resources, whatever
+        // is asked.
+        if (!started || e instanceof ApplyRefusedError) await this.abort(tx.id);
         throw e;
       }
     } finally {
       if (dir) rmSync(dir, { recursive: true, force: true });
-      this.locked = null;
-      release();
+      this.held = null;
+      hold.release();
     }
   }
 }
@@ -489,41 +510,76 @@ function fileSha256(path: string): string {
 /** The file that holds a working directory for one apply; see lockApplyDir. */
 export const APPLY_LOCK = ".tofugraph-apply.lock";
 
+/** A hold on a working directory for one apply (see lockApplyDir). */
+export interface DirHold {
+  /** Gives the directory back. */
+  release(): void;
+  /** Names the process of the binary the apply runs, or none once it ended, in the hold. */
+  child(pid: number | undefined): void;
+}
+
 /**
- * Holds the working directory for one apply, and returns what gives it back. OpenTofu and Terraform write a state
- * that the backend refused to errored.tfstate there, and an apply sends the one it finds to its own transaction: two
- * applies at once in one directory could send one's state to the other's transaction. A hold left by a process on
- * this machine that is no longer running is taken over.
+ * Holds the working directory for one apply, and returns the hold. OpenTofu and Terraform write a state that the
+ * backend refused to errored.tfstate there, and an apply sends the one it finds to its own transaction: two applies
+ * at once in one directory could send one's state to the other's transaction. A hold left by a process on this
+ * machine that is no longer running, and whose binary is not running either, is taken over.
  */
-export function lockApplyDir(txId: string | null): () => void {
+export function lockApplyDir(txId: string | null): DirHold {
   const file = resolve(APPLY_LOCK);
   const host = hostname();
-  const mine = { pid: process.pid, host, tx: txId, token: randomUUID(), at: new Date().toISOString() };
+  const mine: { pid: number; host: string; tx: string | null; token: string; at: string; child?: number } = {
+    pid: process.pid,
+    host,
+    tx: txId,
+    token: randomUUID(),
+    at: new Date().toISOString(),
+  };
+  const owned = () => {
+    try {
+      return (JSON.parse(readFileSync(file, "utf8")) as { token?: string }).token === mine.token;
+    } catch {
+      return false;
+    }
+  };
   for (let tries = 0; ; tries++) {
     try {
       writeFileSync(file, JSON.stringify(mine) + "\n", { flag: "wx", mode: 0o600 });
-      return () => {
-        try {
-          if ((JSON.parse(readFileSync(file, "utf8")) as { token?: string }).token === mine.token) unlinkSync(file);
-        } catch {
-          /* already gone */
-        }
+      return {
+        release: () => {
+          try {
+            if (owned()) unlinkSync(file);
+          } catch {
+            /* already gone */
+          }
+        },
+        child: (pid) => {
+          if (pid === undefined) delete mine.child;
+          else mine.child = pid;
+          // Replaced whole, so that a reader never sees it half written.
+          const next = `${file}.${mine.token}`;
+          try {
+            if (!owned()) return;
+            writeFileSync(next, JSON.stringify(mine) + "\n", { mode: 0o600 });
+            renameSync(next, file);
+          } catch {
+            /* the hold still names this process */
+          }
+        },
       };
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw new Error(`could not hold ${process.cwd()} for the apply (${file}): ${(e as Error).message}; nothing was applied`);
     }
-    let other: { pid?: unknown; host?: unknown; tx?: unknown } = {};
+    let raw = "";
+    let other: { pid?: unknown; host?: unknown; tx?: unknown; child?: unknown } = {};
     try {
-      other = JSON.parse(readFileSync(file, "utf8")) as typeof other;
+      raw = readFileSync(file, "utf8");
+      other = JSON.parse(raw) as typeof other;
     } catch {
       /* still being written, or unreadable: taken as held */
     }
-    if (tries === 0 && other.host === host && typeof other.pid === "number" && !running(other.pid)) {
-      try {
-        unlinkSync(file);
-      } catch {
-        /* another process took it over first */
-      }
+    const ended = (pid: unknown) => pid === undefined || (typeof pid === "number" && !running(pid));
+    if (tries === 0 && raw && other.host === host && typeof other.pid === "number" && ended(other.pid) && ended(other.child)) {
+      takeOverStale(file, raw);
       continue;
     }
     const who = [typeof other.tx === "string" ? `of transaction ${other.tx}` : "", typeof other.pid === "number" ? `(process ${other.pid}${typeof other.host === "string" && other.host !== host ? ` on ${other.host}` : ""})` : ""]
@@ -532,6 +588,31 @@ export function lockApplyDir(txId: string | null): () => void {
     throw new UsageError(
       `another tofugraph apply${who ? ` ${who}` : ""} is running in ${process.cwd()}, and an apply takes the ${ERRORED_STATE} it finds there for its own. Wait for it to end, or delete ${file} if no apply is running; nothing was applied`,
     );
+  }
+}
+
+/**
+ * Removes the hold in file if it still reads raw, which was found to be left by processes that ended. Two applies
+ * may find the same hold at once: only the one that creates the guard file named after that hold removes it, and
+ * only while the file still holds it, so that one cannot remove the hold the other took meanwhile.
+ */
+export function takeOverStale(file: string, raw: string): void {
+  const guard = `${file}.takeover-${createHash("sha256").update(raw).digest("hex").slice(0, 16)}`;
+  try {
+    writeFileSync(guard, "", { flag: "wx", mode: 0o600 });
+  } catch {
+    return; // another apply is taking it over
+  }
+  try {
+    if (readFileSync(file, "utf8") === raw) unlinkSync(file);
+  } catch {
+    /* gone already */
+  } finally {
+    try {
+      unlinkSync(guard);
+    } catch {
+      /* gone already */
+    }
   }
 }
 
@@ -574,6 +655,9 @@ export const REPORT_LOST_EXIT = 4;
 
 /** A run that finished, but whose result the server did not get. */
 export class ReportLostError extends Error {}
+
+/** The server refused to start an apply: it did not take the transaction as being applied. */
+export class ApplyRefusedError extends Error {}
 
 /** An apply's state that only a local file holds. */
 export class UnsavedStateError extends Error {

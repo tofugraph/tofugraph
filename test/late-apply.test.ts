@@ -36,7 +36,7 @@ async function claimAs(d: Dispatch, body: unknown): Promise<{ id: string; ghRun:
 }
 
 async function claim(d: Dispatch): Promise<Claimed> {
-  const { id, ghRun, res } = await claimAs(d, { protocol: 2 });
+  const { id, ghRun, res } = await claimAs(d, { protocol: 3 });
   expect(res.status).toBe(201);
   return { id, ghRun, ...((await res.json()) as Omit<Claimed, "id" | "ghRun">) };
 }
@@ -365,7 +365,7 @@ describe("an apply that stops sending heartbeats", () => {
     h.gh.pulls.set(3, { number: 3, sha: "r3", ref: "pr3", files: ["infra/app/main.tf"], mergeable: true, reviews: [] });
     const seen = h.gh.dispatches.length;
     await h.gh.webhook(h.url, "pull_request", h.gh.pullEvent("opened", 3));
-    const old = await claimAs(await until("the plan's dispatch", async () => h.gh.dispatches[seen]), {});
+    const old = await claimAs(await until("the plan's dispatch", async () => h.gh.dispatches[seen]), { protocol: 2 });
     expect(old.res.status).toBe(426);
     const r = await runOf(3, old.id);
     expect(r.status).toBe("failed");

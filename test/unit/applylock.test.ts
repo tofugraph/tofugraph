@@ -2,14 +2,15 @@
 // errored.tfstate there, and an apply sends the one it finds to its own transaction.
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Client } from "../../src/cli/client";
-import { APPLY_LOCK, Runner } from "../../src/cli/run";
+import { APPLY_LOCK, lockApplyDir, Runner, takeOverStale } from "../../src/cli/run";
 
-const runner = () => new Runner({ client: new Client("http://127.0.0.1:1", "tg_acme_x"), state: { tenant: "acme", state: "app", workspace: "default" } }, "/bin/false", () => undefined);
+const runner = (bin = "/bin/false") => new Runner({ client: new Client("http://127.0.0.1:1", "tg_acme_x"), state: { tenant: "acme", state: "app", workspace: "default" } }, bin, () => undefined);
 const hold = (by: object) => writeFileSync(APPLY_LOCK, JSON.stringify(by) + "\n");
 
 describe("the working directory of an apply", () => {
@@ -46,5 +47,45 @@ describe("the working directory of an apply", () => {
     // So is the one-shot apply's, which holds it from before its plan.
     await expect(runner().planAndApply([], true)).rejects.toThrow();
     expect(existsSync(APPLY_LOCK)).toBe(false);
+  });
+
+  it("is not taken over while the binary that an ended apply ran still runs", async () => {
+    const ended = spawnSync(process.execPath, ["-e", "process.exit(0)"]).pid!;
+    hold({ pid: ended, host: hostname(), tx: "GONE", child: process.pid });
+    await expect(runner().apply(join(dir, "p.tfplan"), "MINE", [])).rejects.toThrow(/another tofugraph apply of transaction GONE/);
+    expect(JSON.parse(readFileSync(APPLY_LOCK, "utf8")).tx).toBe("GONE");
+  });
+
+  it("names the binary's process in the hold while it runs", async () => {
+    // The binary records its process id and the hold as it finds it.
+    writeFileSync("bin.sh", `#!/bin/sh\necho $$ > pid.txt\ncat ${APPLY_LOCK} > seen.json\n`);
+    chmodSync("bin.sh", 0o755);
+    const r = runner(resolve("bin.sh"));
+    const hold = lockApplyDir("MINE");
+    (r as unknown as { held: unknown }).held = { dir: process.cwd(), hold };
+    await r.run("MINE", ["apply"]);
+    expect(JSON.parse(readFileSync("seen.json", "utf8"))).toMatchObject({ tx: "MINE", pid: process.pid, child: Number(readFileSync("pid.txt", "utf8").trim()) });
+    // Once it ended, the hold no longer names it.
+    expect(JSON.parse(readFileSync(APPLY_LOCK, "utf8")).child).toBeUndefined();
+    hold.release();
+    expect(existsSync(APPLY_LOCK)).toBe(false);
+  });
+
+  it("is taken over by one apply only, when two find the same hold left behind", () => {
+    const ended = spawnSync(process.execPath, ["-e", "process.exit(0)"]).pid!;
+    hold({ pid: ended, host: hostname(), tx: "GONE" });
+    const left = readFileSync(APPLY_LOCK, "utf8");
+    // One apply takes it over; another, which read the same hold before, goes on to take it over too.
+    const first = lockApplyDir("FIRST");
+    takeOverStale(resolve(APPLY_LOCK), left);
+    expect(JSON.parse(readFileSync(APPLY_LOCK, "utf8")).tx).toBe("FIRST");
+    first.release();
+    // While one takes over a hold, another leaves it to that one.
+    hold({ pid: ended, host: hostname(), tx: "GONE AGAIN" });
+    const again = readFileSync(APPLY_LOCK, "utf8");
+    const guard = `${resolve(APPLY_LOCK)}.takeover-${createHash("sha256").update(again).digest("hex").slice(0, 16)}`;
+    writeFileSync(guard, "");
+    takeOverStale(resolve(APPLY_LOCK), again);
+    expect(JSON.parse(readFileSync(APPLY_LOCK, "utf8")).tx).toBe("GONE AGAIN");
   });
 });

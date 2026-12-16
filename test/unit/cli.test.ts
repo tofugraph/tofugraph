@@ -13,6 +13,7 @@ import { planSummary, sendReport } from "../../src/cli/runner";
 import { ApiError } from "../../src/cli/client";
 import { planCell, planHasChanges } from "../../src/lib/orch/render";
 import { MIGRATIONS } from "../../src/manifest";
+import { txCommand } from "../../src/lib/names";
 
 describe("state names", () => {
   it("parses names and backend addresses", () => {
@@ -281,6 +282,15 @@ describe("ids that start with -", () => {
       expect(paths).toEqual(["/api/v1/states/acme/net/default/transactions/-AbCdEfGhIjKlMnO/commit"]);
       // Other mistakes get no such hint.
       expect((await cli("tx", "commit", "t1", "--nope")).stderr).not.toContain("goes last");
+      // The commands printed for such an id work as printed.
+      for (const line of [txCommand("commit", "-AbCdEfGhIjKlMnO", "--state acme/net"), txCommand("abort", "-AbCdEfGhIjKlMnO", "--state acme/net --discard-state")]) {
+        const r = await cli(...line.split(" ").slice(1));
+        expect(r.status, `${line}: ${r.stderr}`).toBe(0);
+      }
+      expect(paths.slice(-2)).toEqual(["/api/v1/states/acme/net/default/transactions/-AbCdEfGhIjKlMnO/commit", "/api/v1/states/acme/net/default/transactions/-AbCdEfGhIjKlMnO/abort"]);
+      expect(txCommand("recover", "-AbCdEfGhIjKlMnO", "--state acme/net", "<file>")).toBe("tofugraph tx recover --state acme/net -- -AbCdEfGhIjKlMnO <file>");
+      // Other ids are printed as before.
+      expect(txCommand("recover", "AbCdEfGhIjKlMnO", "--state acme/net", "<file>")).toBe("tofugraph tx recover AbCdEfGhIjKlMnO <file> --state acme/net");
     } finally {
       server.close();
       rmSync(dir, { recursive: true, force: true });

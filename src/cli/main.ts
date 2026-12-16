@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { Command, Option } from "commander";
-import { refString } from "../lib/names";
+import { refString, txCommand } from "../lib/names";
 import { openRecovery } from "../lib/recovery";
 import { ApiError, type Connection, UsageError, apiStatePath, connect, statePath, tenantOf } from "./client";
 import { deploy } from "./deploy";
@@ -445,7 +445,7 @@ tx.command("recover")
     // The state may hold secrets; it is never written over another file.
     writeFileSync(o.out, state, { mode: 0o600, flag: "wx" });
     err(
-      `Wrote the state of transaction ${id} to ${o.out}. Write it to the transaction, for example with a backend address that uses the password KEY#${id}, then run tofugraph tx commit ${id}.`,
+      `Wrote the state of transaction ${id} to ${o.out}. Write it to the transaction, for example with a backend address that uses the password KEY#${id}, then run ${txCommand("commit", id)}.`,
     );
   });
 

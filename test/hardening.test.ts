@@ -8,6 +8,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { PassThrough } from "node:stream";
 import { join } from "node:path";
 import type { Miniflare } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -439,6 +440,75 @@ describe.skipIf(!BIN)("pull request runs", () => {
       process.chdir(cwd);
       process.env = env;
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("applies the plan it checked, even when the file is replaced before the apply starts", { timeout: 90_000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tofugraph-swap-"));
+    const cwd = process.cwd();
+    const env = { ...process.env };
+    try {
+      process.env.CHECKPOINT_DISABLE = "1";
+      delete process.env.TF_HTTP_ADDRESS;
+      delete process.env.TF_HTTP_LOCK_ADDRESS;
+      delete process.env.TF_HTTP_UNLOCK_ADDRESS;
+      writeFileSync(join(dir, "main.tf"), `terraform {\n  backend "http" {}\n}\nresource "terraform_data" "a" {\n  input = "checked"\n}\n`);
+      process.chdir(dir);
+      const runner = new Runner({ client: new Client(url, ROOT_KEY), state: { tenant: "acme", state: "swapped", workspace: "default" } }, BIN!, () => undefined);
+      const tx = (await call("POST", "/api/v1/states/acme/swapped/default/transactions", ROOT_KEY, {})).json.id as string;
+      await runner.init(tx, () => undefined);
+      const file = join(dir, "p.tfplan");
+      await runner.plan(file, [], tx, () => undefined);
+      // Once checked, the file is replaced, as another plan into the same path would.
+      await runner.apply(file, tx, [], () => undefined, () => writeFileSync(file, "not the plan that was checked"));
+      expect((await call("GET", `/api/v1/states/acme/swapped/default/transactions/${tx}`)).json.status).toBe("committed");
+      expect((await call("GET", "/acme/swapped")).json.resources[0].instances[0].attributes.input).toEqual({ type: "string", value: "checked" });
+    } finally {
+      process.chdir(cwd);
+      process.env = env;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("ends the transaction of a one-shot apply that the server refuses to start", { timeout: 90_000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tofugraph-refused-"));
+    const cwd = process.cwd();
+    const env = { ...process.env };
+    const stdin = Object.getOwnPropertyDescriptor(process, "stdin")!;
+    const answer = new PassThrough();
+    try {
+      process.env.CHECKPOINT_DISABLE = "1";
+      delete process.env.TF_HTTP_ADDRESS;
+      delete process.env.TF_HTTP_LOCK_ADDRESS;
+      delete process.env.TF_HTTP_UNLOCK_ADDRESS;
+      writeFileSync(join(dir, "main.tf"), `terraform {\n  backend "http" {}\n}\nresource "terraform_data" "a" {\n  input = "x"\n}\n`);
+      process.chdir(dir);
+      let tx = "";
+      const runner = new Runner({ client: new Client(url, ROOT_KEY), state: { tenant: "acme", state: "refused", workspace: "default" } }, BIN!, (line) => {
+        tx ||= /transaction (\S+) reserves/.exec(line)?.[1] ?? "";
+      });
+      const first = (await call("POST", "/api/v1/states/acme/refused/default/transactions", ROOT_KEY, {})).json.id as string;
+      await runner.init(first, () => undefined);
+      expect((await call("POST", `/api/v1/states/acme/refused/default/transactions/${first}/abort`, ROOT_KEY, {})).status).toBe(200);
+      // The apply asks before it applies; the answer is given once the resource it plans to change was changed
+      // meanwhile, so that the server refuses to start applying it.
+      Object.defineProperty(process, "stdin", { value: answer, configurable: true });
+      const done = runner.planAndApply([], false).then(
+        () => null,
+        (e: Error) => e,
+      );
+      await until("the plan", async () => tx, 60_000);
+      const w = await fetch(`${url}/acme/refused`, { method: "POST", headers: { authorization: `Basic ${btoa(`x:${ROOT_KEY}`)}` }, body: JSON.stringify(stateFile(1, { a: "y" })) });
+      expect(w.status).toBe(200);
+      answer.write("yes\n");
+      expect((await done)?.message).toMatch(/the plan can no longer be applied; nothing was changed/);
+      // Its reservations go with it.
+      expect((await call("GET", `/api/v1/states/acme/refused/default/transactions/${tx}`)).json.status).toBe("aborted");
+    } finally {
+      Object.defineProperty(process, "stdin", stdin);
+      process.chdir(cwd);
+      process.env = env;
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

@@ -87,21 +87,25 @@ export function parseState(text: string): State {
   if (typeof s.lineage !== "string" || s.lineage === "") throw new StateError("missing lineage");
   if (typeof s.serial !== "number" || s.serial < 0) throw new StateError("serial must be a non-negative number");
   if (s.outputs === undefined || s.outputs === null) s.outputs = {};
-  if (typeof s.outputs !== "object" || Array.isArray(s.outputs)) throw new StateError("outputs must be an object");
+  // A number written so that it is kept as its source text, such as 1e2, is an object to JavaScript: it is not one here.
+  if (typeof s.outputs !== "object" || Array.isArray(s.outputs) || isRawJSON(s.outputs)) throw new StateError("outputs must be an object");
+  for (const [name, o] of Object.entries(s.outputs as JsonObject)) {
+    if (o === null || typeof o !== "object" || Array.isArray(o) || isRawJSON(o)) throw new StateError(`output ${JSON.stringify(name)} is not an object`);
+  }
   if (s.resources === undefined || s.resources === null) s.resources = [];
   if (!Array.isArray(s.resources)) throw new StateError("resources must be a list");
   if (typeof s.terraform_version !== "string") s.terraform_version = String(s.terraform_version ?? "");
   const state = s as unknown as State;
   const seen = new Set<string>();
   state.resources.forEach((r, i) => {
-    if (r === null || typeof r !== "object") throw new StateError(`resource ${i} is not an object`);
+    if (r === null || typeof r !== "object" || Array.isArray(r) || isRawJSON(r)) throw new StateError(`resource ${i} is not an object`);
     if (r.mode !== "managed" && r.mode !== "data") {
       throw new StateError(`resource ${resourceAddress(r)}: invalid mode ${JSON.stringify(r.mode)}`);
     }
     if (!r.type || !r.name) throw new StateError(`resource ${i}: missing type or name`);
     if (!Array.isArray(r.instances)) r.instances = [];
     r.instances.forEach((inst, j) => {
-      if (inst === null || typeof inst !== "object" || Array.isArray(inst)) throw new StateError(`resource ${resourceAddress(r)}: instance ${j} is not an object`);
+      if (inst === null || typeof inst !== "object" || Array.isArray(inst) || isRawJSON(inst)) throw new StateError(`resource ${resourceAddress(r)}: instance ${j} is not an object`);
     });
     for (const inst of r.instances) {
       const k = instanceKey(r, inst);
