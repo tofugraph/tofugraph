@@ -78,6 +78,7 @@ export interface Run {
   id: string;
   number: number;
   command: string;
+  project: string;
   executor: string;
   agent: string | null;
   status: string;

@@ -761,6 +761,10 @@ export class Orchestrator {
         }
         if (!why.length) {
           this.audit(`github:${merger}`, "pull.apply", `${pull.repo}#${pull.number}`, `on merge: ${ready.map((v) => v.name).join(", ")}`);
+          // The plans that are not applied end with the pull request, so that their reservations do not block other plans.
+          const applying = new Set(ready.map((v) => v.name));
+          const skipped = new Set(this.runs(pull).filter((r) => r.command === "plan" && !applying.has(r.project)).map((r) => r.project));
+          if (skipped.size) await this.discardPlans(pull, skipped, "the pull request was merged");
           await this.startApplies(pull, ready.map((v) => v.name), merger!, policy!);
           await this.publish(pull);
           return;
