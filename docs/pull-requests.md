@@ -279,7 +279,13 @@ times per heartbeat timeout, at most every two minutes, as the claim says.
 An apply that stopped sending heartbeats after it started its apply may
 still be running, so its token keeps working for its own transaction for
 24 hours after the run failed, or until GitHub reports that the job's
-workflow run completed, successfully or not.
+workflow run completed, successfully or not, even if the settings no longer
+name its repository or workflow file. For that time the token can only
+finish the apply its run started: the state server refuses it for anything
+else, such as starting the apply, if the run had not started it. An apply
+run from a runner older than the server's run protocol may have been
+applying without saying so first; when it stops reporting, its transaction
+is recorded as started and kept until someone commits or discards it.
 
 ## Self-hosted agents
 

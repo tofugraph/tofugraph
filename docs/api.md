@@ -84,7 +84,7 @@ It cannot create agent keys.
 | `POST /states/{t}/{s}/{w}/transactions/{id}/commit` | applier | commit; committing a committed transaction again returns it unchanged |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/abort` `{reason, discard_state}` | owner or applier | abort; see below |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/freeze` `{plan_sha256, intent_sha256}` | admin | freeze the plan and intent; the orchestrator calls this when a plan run reports |
-| `POST /states/{t}/{s}/{w}/transactions/{id}/fence` `{principal}` | admin | say whether run `principal` (`run:ID`) started the apply, and if no apply started, stop that run from starting one; the orchestrator calls this when an apply run stops reporting |
+| `POST /states/{t}/{s}/{w}/transactions/{id}/fence` `{principal, legacy}` | admin | say whether run `principal` (`run:ID`) started the apply, and if no apply started, stop that run from starting one; with `legacy: true` (a run from a runner that does not call `applying` first), record the apply as started by that run instead; the orchestrator calls this when an apply run stops reporting |
 | `GET, PUT /tenants/{t}/orchestration` | viewer, admin | the tenant's pull request settings |
 | `GET /tenants/{t}/github` | admin | the GitHub App and the tenant's installations |
 | `POST /tenants/{t}/github/install` `{account}` | admin | a link that installs the App on a GitHub account for the tenant |
@@ -128,7 +128,9 @@ apply as started, records who started it (`apply_started_by`) and moves the
 expiry out. An applier or admin that writes state to a transaction marks
 its apply as started too. A run token writes state only to an apply it
 started itself. A run that `fence` stopped cannot start the apply either
-way.
+way. The token of an apply run that stopped reporting may use only a
+transaction whose apply that run started (`apply_started_by`); anything
+else gets 409.
 
 A transaction that holds state written by an apply, or whose apply
 started, may stand for resources that now exist. `abort` refuses it with

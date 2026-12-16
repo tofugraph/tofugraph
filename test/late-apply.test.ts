@@ -178,8 +178,11 @@ describe("an apply that stops sending heartbeats", () => {
     expect(h.gh.dispatches.length).toBe(seen);
     expect((await h.runsOf(1)).filter((r) => r.command === "apply")).toHaveLength(1);
 
-    // Once GitHub says the job ended, the token stops working.
+    // Once GitHub says the job ended, the token stops working, even if the settings no longer name its workflow file or repository.
+    const settings = (await h.api<{ config: Record<string, unknown> }>("GET", "/api/v1/tenants/acme/orchestration", h.adminKey)).body.config;
+    expect((await h.api("PUT", "/api/v1/tenants/acme/orchestration", h.adminKey, { repos: ["acme/elsewhere"], workflow: "renamed.yml" })).status).toBe(200);
     await completed(apply, "failure");
+    expect((await h.api("PUT", "/api/v1/tenants/acme/orchestration", h.adminKey, settings)).status).toBe(200);
     expect((await h.api("GET", T(tx), apply.token)).status).toBe(401);
     expect((await backend("POST", `${apply.token}#${tx}`, stateFile(4, "late"))).status).toBe(401);
     expect((await h.api("POST", `/api/v1/tenants/acme/runs/${apply.id}/report`, apply.token, { ok: true })).status).toBe(401);
@@ -232,6 +235,61 @@ describe("an apply that stops sending heartbeats", () => {
     expect(said.body.status).toBe("failed");
     expect((await runOf(2, third.id)).error).toContain(`the run reported success, but transaction ${tx} was discarded`);
     await until("a failed apply status", async () => h.gh.latestStatuses("r2").some((s) => s.context === "tofugraph/apply" && s.state === "failure"));
+  });
+
+  it("keeps the transaction listed when someone else started its apply before the run timed out", async () => {
+    const { tx } = await planned(5, "r5", "a6");
+    const run = await applyJob(5);
+    // An applier starts the apply by hand and writes state; the run never starts it, and stops reporting.
+    expect((await h.api("POST", T(tx, "/applying"), h.adminKey, {})).status).toBe(200);
+    expect((await backend("POST", `${h.adminKey}#${tx}`, stateFile(2, "a6"))).status).toBe(200);
+    const failed = await until("the apply to time out", async () => {
+      const r = await runOf(5, run.id);
+      return r.status === "failed" && r;
+    });
+    expect(failed.error).toContain("the runner stopped sending heartbeats");
+    // The run can no longer use the transaction, but the transaction may hold changed resources, so it stays listed.
+    expect((await h.api("GET", T(tx), run.token)).status).toBe(401);
+    await until("the comment to list the transaction", async () => h.gh.comment(5).includes(`transaction \`${tx}\``));
+    expect(h.gh.comment(5)).toContain("**Needs attention:**");
+    expect((await h.api("POST", T(tx, "/abort"), h.adminKey, { discard_state: true })).status).toBe(200);
+  });
+
+  it("lets the token of a run that stopped reporting finish only an apply it started", async () => {
+    const { tx } = await planned(6, "r6", "a7");
+    const state = await h.mf.getDurableObjectNamespace("STATE");
+    const stub = state.get(state.idFromName("acme/app/default"));
+    const as = (principal: string, recoveryOnly: boolean) => ({
+      "x-tg-ref": JSON.stringify({ tenant: "acme", state: "app", workspace: "default" }),
+      "x-tg-actor": principal,
+      "x-tg-principal": principal,
+      "x-tg-role": "applier",
+      "x-tg-bound-tx": tx,
+      ...(recoveryOnly ? { "x-tg-recovery-only": "1" } : {}),
+    });
+    const start = (principal: string, recoveryOnly: boolean) =>
+      stub.fetch(`http://state/api/transactions/${tx}/applying`, { method: "POST", headers: as(principal, recoveryOnly), body: "{}" });
+    const refused = await start("run:quiet", true);
+    expect(refused.status).toBe(409);
+    expect(await refused.text()).toContain("stopped reporting before it started the apply");
+    expect((await start("run:quiet", false)).status).toBe(200);
+    // Once it started the apply, it may still read and finish it.
+    const read = await stub.fetch(`http://state/api/transactions/${tx}/plan`, { headers: as("run:quiet", true) });
+    expect(read.status).toBe(200);
+    expect(await read.text()).toBe("PLAN 6");
+    expect((await stub.fetch(`http://state/api/transactions/${tx}/plan`, { headers: as("run:other", true) })).status).toBe(409);
+    expect((await h.api("POST", T(tx, "/abort"), h.adminKey, { discard_state: true })).status).toBe(200);
+  });
+
+  it("records the apply of a run from before runners asked first as started", async () => {
+    const { tx } = await planned(7, "r7", "a8");
+    const fenced = await h.api<{ status: string; applied: string | null; started_by_run: boolean }>("POST", T(tx, "/fence"), h.adminKey, { principal: "run:legacy", legacy: true });
+    expect(fenced.body, JSON.stringify(fenced.body)).toEqual({ status: "open", applied: "apply", started_by_run: true });
+    const t = await h.api<{ attention: string; frozen: boolean }>("GET", T(tx), h.adminKey);
+    expect(t.body.attention).toContain("from before the server was upgraded");
+    // It is not aborted unless someone means to discard what it may have changed.
+    expect((await h.api("POST", T(tx, "/abort"), h.adminKey, {})).status).toBe(409);
+    expect((await h.api("POST", T(tx, "/abort"), h.adminKey, { discard_state: true })).status).toBe(200);
   });
 
   it("refuses runners older than the server, failing the run with what to do", async () => {
