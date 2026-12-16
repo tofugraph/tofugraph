@@ -118,7 +118,13 @@ The plan file's transaction is recorded next to it in
 also records the plan's digest. When another plan is saved to the same
 file while `tofugraph apply FILE` reads it, the apply stops without
 changing anything, and it removes the `.tofugraph.json` file only while
-that file still names the transaction it applied. A
+that file still names the transaction it applied. While a plan and its
+`.tofugraph.json` file are moved into place, or that file is removed, the
+path is held in `FILE.tofugraph.lock`, so that two plans saved to one path
+move their files one plan at a time. The hold lasts only as long as the
+moves; another `tofugraph plan` waits up to ten seconds for it, and a hold
+left on the same machine by a process that is no longer running is taken
+over. A
 transaction can also hold the plan file itself (`PUT
 .../transactions/{id}/plan`), which is how pull request runs pass plans
 from the plan job to the apply job. It is deleted when the transaction

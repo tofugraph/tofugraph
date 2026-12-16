@@ -2,12 +2,13 @@
 // to its transaction: another plan into the same path meanwhile cannot pair its file with this plan's changes.
 
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Client } from "../../src/cli/client";
-import { dropSidecar, publishPlan, readPlanFile, Runner, sidecar } from "../../src/cli/run";
+import { dropSidecar, planHold, publishPlan, readPlanFile, Runner, sidecar } from "../../src/cli/run";
 
 describe("a plan saved to a path that another plan also writes", () => {
   const cwd = process.cwd();
@@ -89,6 +90,48 @@ describe("a saved plan whose path another plan is saved to", () => {
       ["own/plan.tfplan.tofugraph.json", "shared.tfplan.tofugraph.json"],
       ["own/plan.tfplan", "shared.tfplan"],
     ]);
+    // The path was held while both moved, and is not held after.
+    expect(existsSync(planHold("shared.tfplan"))).toBe(false);
+  });
+
+  /** Makes plan x in a directory of its own, with its sidecar, and returns its path. */
+  const made = (x: string) => {
+    mkdirSync(x);
+    save(join(x, "plan.tfplan"), x, { tx_id: x.toUpperCase(), plan_sha256: sha(x) });
+    return join(x, "plan.tfplan");
+  };
+
+  it("is saved whole before another plan saved to the same path moves either of its files", () => {
+    const a = made("a");
+    const b = made("b");
+    let during: unknown = null;
+    publishPlan(a, "shared.tfplan", (from, to) => {
+      renameSync(from, to);
+      // Between the moves of A's two files, B is saved to the same path: it waits for A, here only briefly.
+      if (during === null) during = (() => {
+        try {
+          publishPlan(b, "shared.tfplan", renameSync, 50);
+          return "saved";
+        } catch (e) {
+          return (e as Error).message;
+        }
+      })();
+    });
+    expect(during).toMatch(/another tofugraph process holds .*shared\.tfplan .*shared\.tfplan\.tofugraph\.lock/);
+    expect(readFileSync("shared.tfplan", "utf8")).toBe("a");
+    expect(readPlanFile("shared.tfplan")).toMatchObject({ tx_id: "A", plan_sha256: sha("a") });
+    // Once A is in place, B is saved whole after it.
+    publishPlan(b, "shared.tfplan");
+    expect(readFileSync("shared.tfplan", "utf8")).toBe("b");
+    expect(readPlanFile("shared.tfplan")).toMatchObject({ tx_id: "B", plan_sha256: sha("b") });
+  });
+
+  it("takes over a hold on its path left by a process that is no longer running", () => {
+    const ended = spawnSync("true").pid!;
+    writeFileSync(planHold("shared.tfplan"), JSON.stringify({ pid: ended, host: hostname(), token: "t" }));
+    publishPlan(made("a"), "shared.tfplan", renameSync, 50);
+    expect(readPlanFile("shared.tfplan").tx_id).toBe("A");
+    expect(existsSync(planHold("shared.tfplan"))).toBe(false);
   });
 
   it("is not applied when another plan was saved there after its sidecar was read", async () => {
@@ -124,5 +167,16 @@ describe("a saved plan whose path another plan is saved to", () => {
     // Nothing is left aside, and a sidecar already gone is no error.
     dropSidecar(resolve("shared.tfplan"), "B");
     expect(readdirSync(".")).toEqual(["shared.tfplan"]);
+  });
+
+  it("removes its sidecar only while no other process holds the path", () => {
+    save("shared.tfplan", "b", { tx_id: "B", plan_sha256: sha("b") });
+    // Another process, still running, is saving a plan there: the sidecar is left as it is.
+    writeFileSync(planHold(resolve("shared.tfplan")), JSON.stringify({ pid: process.pid, host: hostname(), token: "t" }));
+    dropSidecar(resolve("shared.tfplan"), "B", 50);
+    expect(readPlanFile("shared.tfplan").tx_id).toBe("B");
+    rmSync(planHold(resolve("shared.tfplan")));
+    dropSidecar(resolve("shared.tfplan"), "B", 50);
+    expect(existsSync(sidecar("shared.tfplan"))).toBe(false);
   });
 });

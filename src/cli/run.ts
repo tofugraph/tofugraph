@@ -8,7 +8,7 @@
 // same time.
 
 import { spawn } from "node:child_process";
-import { accessSync, constants, copyFileSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -721,10 +721,70 @@ export function exitCode(e: unknown): number {
   return e instanceof UnsavedStateError ? KEEP_DIR_EXIT : e instanceof ReportLostError ? REPORT_LOST_EXIT : 1;
 }
 
-/** Moves a plan made in a directory of its own, and its sidecar, to planPath: the sidecar first (see checkSaved). */
-export function publishPlan(own: string, planPath: string, move: (from: string, to: string) => void = renameSync): void {
-  move(sidecar(own), sidecar(planPath));
-  move(own, planPath);
+/** The file that holds a plan's path while a plan is moved into place there or a sidecar removed from it; see holdPlanPath. */
+export const planHold = (plan: string) => plan + ".tofugraph.lock";
+
+/**
+ * Runs fn while this process holds planPath, so that one tofugraph process at a time moves a plan and its sidecar
+ * into place there, or removes the sidecar there: each plan saved to the path moves both of its files before another
+ * moves either, and a sidecar is removed only while it is still the applied plan's. fn only moves or removes files,
+ * so a hold is short: another process waits up to waitMs for it. A hold left by a process on this machine that is no
+ * longer running is taken over. Returns undefined, without running fn, when the path stays held.
+ */
+export function holdPlanPath<T>(planPath: string, fn: () => T, waitMs = 10_000): { done: T } | undefined {
+  const file = planHold(planPath);
+  const host = hostname();
+  const mine = JSON.stringify({ pid: process.pid, host, token: randomUUID() }) + "\n";
+  const until = Date.now() + waitMs;
+  for (;;) {
+    try {
+      writeFileSync(file, mine, { flag: "wx", mode: 0o600 });
+      break;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw new Error(`could not hold ${planPath} (${file}): ${(e as Error).message}`);
+    }
+    let raw = "";
+    let other: { pid?: unknown; host?: unknown } = {};
+    try {
+      raw = readFileSync(file, "utf8");
+      other = JSON.parse(raw) as typeof other;
+    } catch {
+      /* still being written, or unreadable: taken as held */
+    }
+    if (raw && other.host === host && typeof other.pid === "number" && !running(other.pid)) {
+      takeOverStale(file, raw);
+      continue;
+    }
+    if (Date.now() >= until) return undefined;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  }
+  try {
+    return { done: fn() };
+  } finally {
+    try {
+      if (readFileSync(file, "utf8") === mine) unlinkSync(file);
+    } catch {
+      /* gone already */
+    }
+  }
+}
+
+/**
+ * Moves a plan made in a directory of its own, and its sidecar, to planPath, holding the path (see holdPlanPath): the
+ * sidecar first (see checkSaved).
+ */
+export function publishPlan(own: string, planPath: string, move: (from: string, to: string) => void = renameSync, waitMs?: number): void {
+  const held = holdPlanPath(
+    planPath,
+    () => {
+      move(sidecar(own), sidecar(planPath));
+      move(own, planPath);
+    },
+    waitMs,
+  );
+  if (!held) {
+    throw new Error(`another tofugraph process holds ${planPath} (${planHold(planPath)}); delete that file if no tofugraph process is running`);
+  }
 }
 
 /**
@@ -743,41 +803,25 @@ export function checkSaved(planPath: string, txId: string, planSha: string): voi
 
 /**
  * Removes the sidecar of planPath once the plan of transaction txId is applied, but only while it is that plan's:
- * another plan saved to the same path meanwhile keeps its own. The sidecar is moved aside first, so that what is
- * checked is what is removed, and another plan's is put back unless a still newer one took its place meanwhile.
+ * another plan saved to the same path meanwhile keeps its own. The path is held while the sidecar is read and removed
+ * (see holdPlanPath), so that no plan is saved there in between. A sidecar that cannot be removed now stays: it names
+ * a transaction that was committed, which cannot be applied again.
  */
-export function dropSidecar(planPath: string, txId: string): void {
+export function dropSidecar(planPath: string, txId: string, waitMs?: number): void {
   const file = sidecar(planPath);
-  const aside = `${file}.${randomUUID()}`;
-  try {
-    renameSync(file, aside);
-  } catch {
-    return; // already gone
-  }
-  try {
-    let tx: unknown;
-    try {
-      tx = (JSON.parse(readFileSync(aside, "utf8")) as Partial<PlanFile>).tx_id;
-    } catch {
-      tx = undefined;
-    }
-    if (tx === txId) return;
-    try {
-      linkSync(aside, file);
-    } catch (e) {
-      // A newer plan's sidecar is there now; where hard links are not supported, it is copied back, also only
-      // when there is none.
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") {
-        try {
-          copyFileSync(aside, file, constants.COPYFILE_EXCL);
-        } catch {
-          /* a newer plan's is there */
-        }
+  holdPlanPath(
+    planPath,
+    () => {
+      let tx: unknown;
+      try {
+        tx = (JSON.parse(readFileSync(file, "utf8")) as Partial<PlanFile>).tx_id;
+      } catch {
+        return; // gone already, or not a sidecar tofugraph wrote
       }
-    }
-  } finally {
-    rmSync(aside, { force: true });
-  }
+      if (tx === txId) rmSync(file, { force: true });
+    },
+    waitMs,
+  );
 }
 
 /** Reads the sidecar of a saved plan. */

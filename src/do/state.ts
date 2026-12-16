@@ -1886,11 +1886,12 @@ export class StateDO extends DurableObject<Env> {
         return new Response(req.method === "HEAD" ? null : data, { headers: { "content-type": "application/json" } });
       }
       case "put": {
+        // Numbered as it arrives, before its body is read, so that a state sent earlier never replaces one sent later:
+        // also one that the run asked about below writes while this write waits for the answer.
+        const ticket = this.ticket(txId);
         // Writing state starts the apply for an applier: a run from before the upgrade that may be applying it is asked
         // about first, so that the write does not take that run's apply.
         await this.settleLegacy(txId, c);
-        // Numbered as it arrives, before its body is read, so that a state sent earlier never replaces one sent later.
-        const ticket = this.ticket(txId);
         this.beginWrite(txId, c, ticket);
         // OpenTofu and Terraform keep a refused state in errored.tfstate; the transaction must not pass for holding it.
         // The refusal is recorded as soon as it is known, before the rest of the body is read and dropped.
