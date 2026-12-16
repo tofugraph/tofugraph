@@ -102,6 +102,12 @@ export function migrateOrchestration(sql: SqlStorage): Set<string> {
       DISPATCH_TRIES, Date.now() + CLAIM_TIMEOUT, Date.now() + CLAIM_TIMEOUT,
     );
   }
+  // A build that kept the head an apply comment was first read at on its delivery's queued event: the heads of the
+  // deliveries still queued are kept as every head is now, so that an attempt after the upgrade applies no other.
+  if (sql.exec<{ name: string }>("PRAGMA table_info(events)").toArray().some((c) => c.name === "head")) {
+    sql.exec("INSERT OR IGNORE INTO comment_heads (delivery, head, at) SELECT delivery, head, received_at FROM events WHERE head IS NOT NULL");
+    sql.exec("UPDATE events SET head = NULL WHERE head IS NOT NULL");
+  }
   // The state a run is on, so that runs can be listed by state without reading each run.
   sql.exec("UPDATE runs SET state = json_extract(project_json, '$.state') WHERE state IS NULL");
   sql.exec("CREATE INDEX IF NOT EXISTS runs_by_state ON runs (state, created_at)");
@@ -323,6 +329,11 @@ interface PullPayload {
   merge_commit_sha?: string | null;
   head: { sha: string; ref: string; repo: { full_name: string } | null };
   base: { ref: string; repo: { full_name: string; id: number } };
+  /**
+   * Set on a close that the server before the queue of deliveries was trying again (see adoptPendingCloses): its head
+   * is the one recorded when it was queued, which says nothing about the head that was closed.
+   */
+  adopted?: boolean;
 }
 
 interface Repo {
@@ -1075,7 +1086,9 @@ export class Orchestrator {
       pr = await (await this.gh(installation)).json<PullPayload>("GET", `/repos/${repo.full_name}/pulls/${event.number}`);
     } catch (e) {
       if (!last && !permanentFailure(e)) throw e;
-      if (event.head?.sha !== cur.head_sha) return;
+      // An adopted close is taken only as GitHub says the pull request is now: the pull request may have been
+      // reopened since it was closed, at the same head or with another pushed.
+      if (event.adopted || event.head?.sha !== cur.head_sha) return;
     }
     if (pr.state === "open" && !pr.merged) return;
     // A merged pull request stays merged: a close that says otherwise is older than the merge.
@@ -1159,7 +1172,9 @@ export class Orchestrator {
           this.audit(`github:${merger}`, "pull.apply", `${pull.repo}#${pull.number}`, `on merge: ${ready.map((v) => v.name).join(", ")}`);
           // The plans that are not applied end with the pull request, so that their reservations do not block other
           // plans: also an older plan of a project applied now, for example one whose own apply failed before it started.
-          await this.discardPlans(pull, null, "the pull request was merged", false, new Set(ready.map((v) => v.plan!.tx_id!)));
+          // A merge tried again may have started applies before it stopped, also a server before this one that started
+          // them one by one: they are kept, with the plans they apply.
+          await this.discardPlans(pull, null, "the pull request was merged", retry, new Set(ready.map((v) => v.plan!.tx_id!)));
           await this.startApplies(pull, ready.map((v) => v.name), merger!, effective!);
           this.closeHandled(pull);
           await this.publish(pull);
@@ -2146,6 +2161,7 @@ export class Orchestrator {
           merge_commit_sha: null,
           head: { sha: p.head_sha, ref: "", repo: null },
           base: { ref: p.base_ref, repo: { full_name: p.repo, id: p.repo_id } },
+          adopted: true,
         },
       };
       this.sql.exec(

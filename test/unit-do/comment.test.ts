@@ -3,7 +3,8 @@
 
 import { describe, expect, it } from "vitest";
 import { parseCommand } from "../../src/lib/orch/commands";
-import { addPull, json, orchDb } from "./orchdb";
+import { migrateOrchestration } from "../../src/do/orchestrator";
+import { addPull, json, orchDb, sqlStorage } from "./orchdb";
 
 const project = (name: string) => ({ name, dir: `infra/${name}`, state: name, workspace: "default", when_modified: ["**/*.tf"], autoplan: true, var_files: [] });
 const settings = { apply: "before_merge", runner: "actions", require: [], base_require: [], policy: 1, projects: [project("app"), project("db")] };
@@ -45,5 +46,22 @@ describe("the head an apply comment was first read at", () => {
     t.db.prepare("DELETE FROM events").run();
     await t.o.drainEvents();
     expect(kept()).toEqual([]);
+  });
+});
+
+describe("the head an apply comment was first read at, as an earlier build kept it", () => {
+  it("is kept for its delivery after the upgrade", () => {
+    const t = orchDb(() => json({ error: "unexpected" }, 500));
+    // That build kept it on the delivery's queued event.
+    t.db.exec("ALTER TABLE events ADD COLUMN head TEXT");
+    t.db
+      .prepare("INSERT INTO events (delivery, key, name, payload, attempts, next_at, received_at, head) VALUES ('d1', 'pr:acme/infra#6', 'issue_comment', '{}', 1, ?, ?, 'A')")
+      .run(Date.now() + 60_000, 1000);
+    migrateOrchestration(sqlStorage(t.db));
+    expect(t.db.prepare("SELECT delivery, head, at FROM comment_heads").all()).toEqual([{ delivery: "d1", head: "A", at: 1000 }]);
+    // Once.
+    t.db.prepare("UPDATE comment_heads SET head = 'kept'").run();
+    migrateOrchestration(sqlStorage(t.db));
+    expect(t.db.prepare("SELECT head FROM comment_heads").all()).toEqual([{ head: "kept" }]);
   });
 });
