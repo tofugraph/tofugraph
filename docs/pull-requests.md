@@ -140,15 +140,19 @@ projects:
   merged into the default branch. Projects are read from the head. While
   the file on the default branch is invalid, nothing is planned or applied.
 - A `tofugraph plan` or `tofugraph apply` comment reads the default
-  branch's file again. Each plan records the settings it was planned
-  under: the runner, apply mode and requirements from the default branch,
-  and the tenant's `require`, `apply_teams`, `apply_modes` and `runners`.
+  branch's file again once the commenter's access was checked. Each plan
+  records the settings it was planned under: the runner, apply mode and
+  requirements from the default branch, and the tenant's `require`,
+  `apply_teams`, `apply_modes` and `runners`. A requirement the default
+  branch drops changes them too, even when the head still names it.
   A plan applies, by comment or on merge, only while these are unchanged;
   otherwise it must be planned again. An apply run starts only while they
   are the ones its apply was approved under, so a requirement or apply
   team added after the approval stops it. When a runner claims an apply,
-  the default branch's file is read again for this, and the person's write
-  access, the apply teams and the requirements are checked again. A change to the
+  the default branch's file is read again for this, on the branch the
+  claim checked the workflow on, and the person's write access, the apply
+  teams and the requirements are checked again. The claim is refused if
+  that branch is no longer the default once the file is read. A change to the
   tenant's settings while a comment or merge is checked refuses it, even
   if the settings were changed back.
 - On merge, the file is also read at the commit the merge made, and on the
@@ -177,11 +181,16 @@ projects:
   An apply is refused if the pull request's head moved while it was
   checked, and a comment is dropped if the head moves while the comment
   reads the settings of a new head. A late event for the current head
-  keeps a project planned by name listed.
+  keeps a project planned by name listed, and so does a time when the
+  settings cannot be read.
 - Workflows are started on, and claimed from, the default branch as GitHub
   names it when the run starts and when it is claimed, not as a webhook
   named it. A claim checks the App, its installation and the tenant's
-  settings again last, just before it issues the run's token.
+  settings again last, just before it issues the run's token; a change to
+  the tenant's settings from when the claim began, the workflow file
+  among them, refuses it. A run is bound to the App as the server's root
+  holds it when the run is dispatched, so a run dispatched right after the
+  App was replaced is claimed under the new App.
 - A repository without `.tofugraph.yml` is ignored.
 
 ## Commands
@@ -270,15 +279,20 @@ transaction is open.
 An apply that stops reporting before it told the server that its apply
 started cannot start it any more: the server settles that with the state
 object at once, so nothing is listed, its token stops working, and
-`tofugraph apply` can try again. Applies that were running when the server
-was upgraded to this check are recorded as started in the state object,
-even if their job ended before the server got to them, and are listed
-until someone commits or discards their transaction.
+`tofugraph apply` can try again. Applies that were running, or had failed
+within the last day, when the server was upgraded to this check are
+recorded as started in the state object, even if their job ended before
+the server got to them, and are listed until someone commits or discards
+their transaction. Of several attempts to apply the same transaction, only
+the last is taken as applying it; the tokens of the earlier ones stop
+working.
 
 A new push, `tofugraph unlock` or closing the pull request discards the
 plan of a listed transaction only once the server knows that nothing was
 applied in it: the transaction is aborted then, which frees what it
-reserved.
+reserved. When aborting the transaction of a discarded plan fails, the
+server tries again each time it updates the pull request, until the state
+object takes it.
 
 A plan that reports no changes must reserve none; its transaction is then
 closed. A plan whose transaction reserves changes fails instead.

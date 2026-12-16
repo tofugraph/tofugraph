@@ -1,6 +1,7 @@
 // What an upgrade does to transactions written before applies were marked:
 // one that holds state may hold what an apply wrote, so it is kept for a
-// person instead of being aborted when it expires. The test writes such a
+// person instead of being aborted when it expires; one without state may be
+// in an apply that has not written yet, so it is kept for a day. The test writes such a
 // transaction, removes the column the server marks applies in from the
 // stopped server's SQLite file, and starts the server again.
 
@@ -81,11 +82,16 @@ describe("an upgrade", () => {
     const refused = await call("POST", `${S}/transactions/${held}/abort`, applier, {});
     expect(refused.status).toBe(409);
     expect(refused.json.applied).toBe("state");
-    // One without state is left as it was, and expires as usual.
-    expect((await call("GET", `${S}/transactions/${plain}`, applier)).json.apply_started_at).toBeNull();
-    for (let i = 0; i < 100 && (await call("GET", `${S}/transactions/${plain}`, applier)).json.status === "open"; i++) await new Promise((r) => setTimeout(r, 200));
-    expect((await call("GET", `${S}/transactions/${plain}`, applier)).json.status).toBe("aborted");
+    // One without state may be in an apply that has not written its first state yet: it does not expire before the
+    // token of a run from before the upgrade stops working, a day later.
+    const p = (await call("GET", `${S}/transactions/${plain}`, applier)).json;
+    expect(p.apply_started_at).toBeNull();
+    expect(Date.parse(p.expires_at)).toBeGreaterThan(Date.now() + 23 * 3_600_000);
+    await new Promise((r) => setTimeout(r, 3000));
+    expect((await call("GET", `${S}/transactions/${plain}`, applier)).json.status).toBe("open");
     expect((await call("GET", `${S}/transactions/${held}`, applier)).json.status).toBe("open");
+    // Anyone who may abort it still can.
+    expect((await call("POST", `${S}/transactions/${plain}/abort`, applier, {})).status).toBe(200);
     // The run that wrote it, from before runners asked first, is taken as the one applying it: its token may write
     // the state its apply ends with.
     const fenced = await call("POST", `${S}/transactions/${run}/fence`, ROOT_KEY, { principal: "run:old", legacy: true });

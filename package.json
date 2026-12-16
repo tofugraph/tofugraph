@@ -16,7 +16,7 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
-    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.cli.json",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.cli.json && tsc -p tsconfig.do-tests.json",
     "test": "vitest run",
     "dev": "node scripts/build.mjs && tsx scripts/dev.ts"
   },

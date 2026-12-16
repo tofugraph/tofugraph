@@ -162,6 +162,12 @@ const ADDED_COLUMNS: [string, string, string][] = [
   ["transactions", "fenced", "TEXT NOT NULL DEFAULT '[]'"],
 ];
 
+/**
+ * How long after the upgrade that started tracking applies a transaction from before it is kept from expiring: the
+ * longest a pull request run's token may still be used.
+ */
+const LEGACY_GRACE = 24 * 60 * 60 * 1000;
+
 /** Largest saved plan file a transaction can hold. */
 export const MAX_PLAN_BYTES = 64 * 1024 * 1024;
 const LABEL = /^[\x20-\x7e]{1,200}$/;
@@ -213,6 +219,13 @@ export class StateDO extends DurableObject<Env> {
           `UPDATE transactions SET apply_started_at = created_at, frozen = 1, expires_at = NULL, attention = ?
              WHERE status = 'open' AND id IN (SELECT tx_id FROM tx_state)`,
           "holds state written before this server kept track of applies; check what it holds, then commit it or discard it",
+        );
+        // One without state may be in an apply that has not written its first state yet, which nothing tells this
+        // server about: it does not expire before the run's token stops working, so that the tenant can say whether
+        // the run is applying first.
+        this.sql.exec(
+          "UPDATE transactions SET expires_at = MAX(expires_at, ?) WHERE status = 'open' AND expires_at IS NOT NULL AND id NOT IN (SELECT tx_id FROM tx_state)",
+          Date.now() + LEGACY_GRACE,
         );
       }
       // Deletes made before generations were counted. A transaction that began before the last one belongs to no

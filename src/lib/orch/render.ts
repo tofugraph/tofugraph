@@ -67,6 +67,8 @@ export interface HeldTx {
   why: string;
   /** Why its plan was discarded while it was held: the transaction is aborted once the hold is dropped with nothing applied. */
   discard?: string;
+  /** Only waiting to be aborted, because an abort failed: not shown on the pull request. */
+  aborting?: boolean;
 }
 
 export interface CommentInput {
