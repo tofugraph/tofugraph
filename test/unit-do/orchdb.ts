@@ -3,6 +3,7 @@
 
 import { DatabaseSync } from "node:sqlite";
 import { migrateOrchestration, ORCH_SCHEMA, Orchestrator } from "../../src/do/orchestrator";
+import type { Env } from "../../src/env";
 
 /** The SqlStorage API the orchestrator uses, over node:sqlite. */
 export function sqlStorage(db: DatabaseSync): SqlStorage {
@@ -38,7 +39,7 @@ export function orchDb(handle: StateHandler): OrchDb {
   const sql = sqlStorage(db);
   for (const s of ORCH_SCHEMA.split(";").map((x) => x.trim()).filter(Boolean)) sql.exec(s);
   migrateOrchestration(sql);
-  const t: OrchDb = { db, calls: [], handle } as OrchDb;
+  const t = { db, calls: [], handle } as unknown as OrchDb;
   const ctx = {
     storage: { setAlarm: async () => undefined, getAlarm: async () => null, transactionSync: <T>(f: () => T) => f() },
     waitUntil: () => undefined,
