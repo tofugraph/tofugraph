@@ -3,7 +3,8 @@
 // helpers to make commits, play GitHub Actions jobs and wait for runs.
 
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Miniflare } from "miniflare";
@@ -151,10 +152,28 @@ export class Harness {
     return dir;
   }
 
-  /** Plays the GitHub Actions job: runs tofugraph runner in the commit's checkout. */
+  private runnerFile: Promise<string> | null = null;
+
+  /** Downloads the runner from the server once, as the workflow does, and checks that it is the one the build made. */
+  runner(): Promise<string> {
+    this.runnerFile ??= (async () => {
+      const res = await fetch(`${this.url}/api/v1/runner.js`);
+      expect(res.status).toBe(200);
+      const body = new Uint8Array(await res.arrayBuffer());
+      const sha = createHash("sha256").update(body).digest("hex");
+      expect(sha).toBe(createHash("sha256").update(readFileSync(resolve("dist/runner.js"))).digest("hex"));
+      expect(res.headers.get("x-tofugraph-sha256")).toBe(sha);
+      const file = join(mkdtempSync(join(tmpdir(), "tofugraph-runner-")), "tofugraph-runner.mjs");
+      writeFileSync(file, body);
+      return file;
+    })();
+    return this.runnerFile;
+  }
+
+  /** Plays the GitHub Actions job: runs the runner downloaded from the server in the commit's checkout. */
   async actionsJob(d: Dispatch): Promise<void> {
     const dir = this.checkouts.get(d.inputs.sha!)!;
-    const r = await run(process.execPath, [CLI, "runner"], dir, {
+    const r = await run(process.execPath, [await this.runner()], dir, {
       TOFUGRAPH_URL: this.url,
       TOFUGRAPH_RUN: d.inputs.run!,
       ACTIONS_ID_TOKEN_REQUEST_URL: `${this.gh.url}/oidc-token?workflow=${d.workflow}&ref=${encodeURIComponent(d.ref)}`,

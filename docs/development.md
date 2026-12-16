@@ -2,7 +2,7 @@
 
 ```sh
 npm install
-npm run build       # dist/worker.js and dist/cli.js
+npm run build       # dist/runner.js, dist/worker.js and dist/cli.js
 npm run typecheck
 npm test            # unit tests, then end-to-end tests
 npm run dev         # a local server on http://127.0.0.1:8787

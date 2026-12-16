@@ -1,8 +1,9 @@
 # HTTP API
 
 All endpoints are under `/api/v1` and take an API key as
-`Authorization: Bearer <key>` (or as the password of Basic authentication).
-Responses are JSON. Errors look like `{"error": "..."}`, and conflicts add a
+`Authorization: Bearer <key>` (or as the password of Basic authentication),
+except `GET /runner.js`, which needs none; the run claim also takes a
+GitHub Actions OIDC token. Responses are JSON, except the runner. Errors look like `{"error": "..."}`, and conflicts add a
 `conflicts` list of `{address, tx_id, reason, label}`, where `label` is the
 other transaction's label when it has one.
 
@@ -11,8 +12,8 @@ path is checked as the URL parser leaves it, after it has resolved `.` and
 `..` segments: a path with any other segment, including an encoded `/`,
 `\`, `?` or `#`, or with malformed percent-encoding, gets 400. A path must
 match an endpoint below exactly; a longer or shorter one gets 404. One
-trailing slash is allowed, except on the run claim and the agent
-endpoints. `GET /states/{t}/{s}/{w}/meta` is the same as
+trailing slash is allowed, except on the run claim, the runner and the
+agent endpoints. `GET /states/{t}/{s}/{w}/meta` is the same as
 `GET /states/{t}/{s}/{w}`.
 
 ## Keys and roles
@@ -80,6 +81,7 @@ a minute, because lookups are cached.
 | `POST /tenants/{t}/github/install` `{account}` | admin | a link that installs the App on a GitHub account for the tenant |
 | `GET /tenants/{t}/github/workflow` | admin | the workflow file for repositories |
 | `GET /tenants/{t}/runs[?repo=&pr=&limit=]`, `GET /tenants/{t}/runs/{id}` | viewer | pull request runs, newest first |
+| `GET, HEAD /runner.js` | none | the runner that pull request jobs run with `node`, as JavaScript with its dependencies bundled; the `x-tofugraph-sha256` header gives its SHA-256 and `x-tofugraph-version` the server version |
 | `POST /tenants/{t}/runs/{id}/claim` `{protocol, log_url}` | GitHub OIDC token or agent key | claim a run; returns a run token, how often to send heartbeats (`heartbeat_seconds`), and for an agent a read-only GitHub token and tarball URL for the run's commit; a runner whose `protocol` is older than the server's gets 426 |
 | `GET /agent/runs` | agent key | the runs waiting for this agent |
 | `GET /agent/connect` | agent key | a WebSocket on which the server sends `{"type": "runs", "runs": [...]}` as runs are queued; send `ping` to keep it open |

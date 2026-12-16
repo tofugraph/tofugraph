@@ -1,9 +1,27 @@
-// Builds dist/worker.js (the Worker) and dist/cli.js (the command line tool).
+// Builds dist/runner.js (the runner that pull request jobs download from the
+// server), dist/worker.js (the Worker, which serves the runner) and
+// dist/cli.js (the command line tool).
 import { build } from "esbuild";
+import { createHash } from "node:crypto";
 import { chmod, readFile } from "node:fs/promises";
 
 const { version } = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
 const define = { __VERSION__: JSON.stringify(version) };
+
+// The runner has its dependencies bundled, so a job needs only node.
+await build({
+  entryPoints: ["src/cli/runner-bin.ts"],
+  outfile: "dist/runner.js",
+  bundle: true,
+  format: "esm",
+  platform: "node",
+  target: "node22",
+  minify: true,
+  legalComments: "none",
+  define,
+});
+const runner = await readFile("dist/runner.js", "utf8");
+const runnerSha256 = createHash("sha256").update(runner).digest("hex");
 
 await build({
   entryPoints: ["src/index.ts"],
@@ -18,7 +36,7 @@ await build({
   minify: true,
   sourcemap: false,
   legalComments: "none",
-  define,
+  define: { ...define, __RUNNER_JS__: JSON.stringify(runner), __RUNNER_SHA256__: JSON.stringify(runnerSha256) },
 });
 
 await build({

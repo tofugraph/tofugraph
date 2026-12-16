@@ -49,10 +49,21 @@ Both run the same code, and a run is claimed by exactly one of them.
    tofugraph github workflow --tenant acme > .github/workflows/tofugraph.yml
    ```
 
-   Add steps that log in to your cloud before the `tofugraph runner` step.
-   The file pins the version of the runner. After upgrading the server,
-   write the file again, since the server refuses runners older than itself
-   and fails their runs with a message that says so; upgrade agents too.
+   Add steps that log in to your cloud before the step that runs the
+   runner. The job downloads the runner from your server and runs it only
+   if its SHA-256 matches the one in the file, which is the runner of the
+   server version that printed it; it checks the file again right before
+   running it.
+
+   After upgrading the server, print the workflow again, copy your login
+   steps into it, and commit it. Until then, jobs stop at the download
+   because the server's runner no longer matches; the server also refuses
+   runners older than itself. Upgrade self-hosted agents with the server
+   too. A workflow printed by an
+   earlier version that runs `npx tofugraph@...` must be replaced: no
+   package of that name is published by this project, so whoever
+   registers it would run code in your jobs.
+
    The workflow always runs from the default branch, whatever the pull
    request's base, and the server accepts claims only from that workflow
    file on that branch. So a pull request cannot change what its own plan

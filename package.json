@@ -1,6 +1,7 @@
 {
   "name": "tofugraph",
   "version": "0.1.0",
+  "private": true,
   "description": "A state server for OpenTofu and Terraform that runs on Cloudflare Workers.",
   "license": "MIT",
   "type": "module",
