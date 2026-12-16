@@ -1315,6 +1315,10 @@ export class StateDO extends DurableObject<Env> {
       }
       case "tx.get": {
         const t = this.getTx(id);
+        // A run that stopped reporting may read only the apply it started, as it may use only that one (see mayUse).
+        if (c.recoveryOnly && t.apply_started_by !== c.principal && !(c.legacyRun && c.boundTx === t.id && t.apply_started_by === null)) {
+          throw new HttpError(409, `the run stopped reporting before it started the apply of transaction ${t.id}, so it may no longer use it; nothing was applied`);
+        }
         // What an apply may have left in it, so that callers can tell whether it is safe to abort.
         return json({ ...txView(t), applied: t.status === "open" ? this.appliedPart(t) : null });
       }
