@@ -162,8 +162,19 @@ export class Runner {
     }
   }
 
-  /** Applies a saved plan in its transaction and commits the transaction. */
+  /**
+   * Applies a saved plan in its transaction and commits the transaction.
+   * Before anything changes, the server checks that the plan can still be
+   * committed and marks the transaction as being applied, so it is kept
+   * until someone commits or discards it, whatever happens to this process.
+   */
   async apply(planPath: string, txId: string, extra: string[], tee?: (s: string) => void): Promise<Tx> {
+    try {
+      await this.client.json<Tx>("POST", this.txPath(txId, "/applying"));
+    } catch (e) {
+      if (e instanceof ApiError && (e.status === 409 || e.status === 404)) throw new Error(`the plan can no longer be applied; nothing was changed:\n${e.message}`);
+      throw e;
+    }
     let applyErr: unknown = null;
     try {
       await this.run(txId, ["apply", "-input=false", ...(tee ? ["-no-color"] : []), ...extra, planPath], false, tee);
@@ -173,12 +184,13 @@ export class Runner {
     // Commit even when apply failed part way: the state it wrote describes what now exists.
     let tx: Tx;
     try {
-      tx = await this.client.json<Tx>("POST", this.txPath(txId, "/commit"));
+      tx = await this.commit(txId);
     } catch (e) {
-      if (e instanceof ApiError && e.status === 409) {
-        throw new Error(`could not commit transaction ${txId}:\n${e.message}\nThe applied state is kept in the transaction; download it with: tofugraph tx state ${txId}`);
-      }
-      throw new Error(`committing transaction ${txId}: ${(e as Error).message}`);
+      // An apply that wrote no state left nothing to commit; the server's message says what to check.
+      if (e instanceof ApiError && e.status === 409 && e.applied === "apply") throw new Error(`could not commit transaction ${txId}:\n${e.message}`);
+      const what = await this.recovery(txId);
+      if (e instanceof ApiError && e.status === 409) throw new Error(`could not commit transaction ${txId}:\n${e.message}\n${what}`);
+      throw new Error(`committing transaction ${txId}: ${(e as Error).message}\n${what}`);
     }
     for (const l of tx.log) if (l.level === "warn") this.log(`tofugraph: warning: ${l.message}`);
     if (tx.revision) this.log(`tofugraph: committed transaction ${txId} as revision ${tx.revision} (${tx.changes.length} instances changed).`);
@@ -190,6 +202,40 @@ export class Runner {
     }
     if (applyErr) throw new Error(`apply failed: ${(applyErr as Error).message}`);
     return tx;
+  }
+
+  /** What a transaction whose commit failed holds, as the server says, and how to finish it. */
+  private async recovery(txId: string): Promise<string> {
+    const finish = `tofugraph tx commit ${txId}, or tofugraph tx abort ${txId} --discard-state`;
+    try {
+      const t = await this.client.json<Tx & { applied?: string | null }>("GET", this.txPath(txId));
+      if (t.status !== "open") return `Transaction ${txId} is ${t.status}.`;
+      if (t.applied === "state") return `The applied state is kept in the transaction until it is committed or discarded: ${finish}. Download it with: tofugraph tx state ${txId}`;
+      return `The apply wrote no state to transaction ${txId}, so resources it changed may not be recorded: check what exists, then ${finish}.`;
+    } catch {
+      return `Whatever state the apply wrote is kept in transaction ${txId} until it is committed or discarded: ${finish}. tofugraph tx show ${txId} tells whether it holds state.`;
+    }
+  }
+
+  /**
+   * Commits a transaction. A held lock (423), a server error or a lost
+   * connection is retried for up to TOFUGRAPH_COMMIT_RETRY_SECONDS (600 by
+   * default), since the apply has already changed resources.
+   */
+  private async commit(txId: string): Promise<Tx> {
+    const s = Number(process.env.TOFUGRAPH_COMMIT_RETRY_SECONDS);
+    const deadline = Date.now() + (Number.isFinite(s) && s >= 0 ? s : 600) * 1000;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.client.json<Tx>("POST", this.txPath(txId, "/commit"));
+      } catch (e) {
+        const retry = !(e instanceof ApiError) || e.status === 423 || e.status >= 500;
+        const wait = Math.min(30_000, 1000 * 2 ** attempt);
+        if (!retry || Date.now() + wait > deadline) throw e;
+        this.log(`tofugraph: committing transaction ${txId} failed (${(e as Error).message.split("\n")[0]}); trying again in ${wait / 1000} s`);
+        await new Promise((r) => setTimeout(r, wait));
+      }
+    }
   }
 
   /** Runs "init" for a working directory whose state lives in transaction txId. */

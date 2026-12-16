@@ -5,6 +5,10 @@ import type { ApplyMode } from "./config";
 export const COMMENT_MARKER = "<!-- tofugraph -->";
 /** GitHub's limit is 65,536 characters; leave room for the table and notes. */
 const COMMENT_BUDGET = 60_000;
+/** GitHub refuses comments longer than this. */
+const COMMENT_MAX = 65_536;
+/** An output that would get fewer characters than this is left out instead. */
+const MIN_DETAIL = 500;
 
 export type RunStatus = "waiting" | "dispatched" | "running" | "succeeded" | "failed" | "cancelled";
 
@@ -37,12 +41,31 @@ export interface ProjectView {
   apply: RunView | null;
 }
 
+/**
+ * A transaction that an apply may have changed and that no one has
+ * committed or discarded: the resources it changed may exist without being
+ * in the state.
+ */
+export interface HeldTx {
+  tx_id: string;
+  project: string;
+  tenant: string;
+  state: string;
+  workspace: string;
+  why: string;
+  /** Why its plan was discarded while it was held: the transaction is aborted once the hold is dropped with nothing applied. */
+  discard?: string;
+  /** Only waiting to be aborted, because an abort failed: not shown on the pull request. */
+  aborting?: boolean;
+}
+
 export interface CommentInput {
   sha: string;
   apply: ApplyMode;
   projects: ProjectView[];
   note: string | null;
   configError: string | null;
+  held?: HeldTx[];
 }
 
 /** Cuts text to at most max characters, keeping the end and starting at a line boundary. */
@@ -56,8 +79,14 @@ export function tail(text: string, max: number): string {
   return `... (${text.length - t.length} characters cut)\n${t}`;
 }
 
+/** Breaks up runs of three backticks, which would end a code block, with a zero-width space. */
+function escapeFence(text: string): string {
+  return text.replace(/```/g, "`\u200b``");
+}
+
+/** A code block. The text is escaped before it is cut to size, so escaping does not make it longer; cutting can only join a new run at the start. */
 function fence(text: string): string {
-  return "```\n" + text.replace(/```/g, "`​``").replace(/\s+$/, "") + "\n```";
+  return "```\n" + escapeFence(text).replace(/\s+$/, "") + "\n```";
 }
 
 function summaryText(s: PlanSummary | null): string {
@@ -113,16 +142,72 @@ function link(text: string, url: string | null): string {
   return url ? `[${text}](${url})` : text;
 }
 
+/**
+ * Shows text that came from a run, such as an error, as inline code, so that
+ * it cannot add links, mentions or formatting to the comment.
+ */
+function inlineCode(text: string, max: number): string {
+  const t = text.replace(/`/g, "'").replace(/\s+/g, " ").trim().slice(0, max);
+  return t ? `\` ${t} \`` : "(no reason given)";
+}
+
+/** The most held transactions the comment lists; the rest are counted. */
+const MAX_HELD_SHOWN = 10;
+/** The longest note the comment shows. */
+const MAX_NOTE = 8_000;
+
+function heldLines(held: HeldTx[]): string[] {
+  if (!held.length) return [];
+  const lines = [
+    "**Needs attention:** an apply may have changed these transactions, so the resources they changed may exist without being in the state. Check the run, then commit the transaction, or discard it if the apply changed nothing:",
+    "",
+  ];
+  for (const h of held.slice(0, MAX_HELD_SHOWN)) {
+    const ref = `${h.tenant}/${h.state}/${h.workspace}`;
+    lines.push(
+      `- ${h.project} (${h.state}/${h.workspace}), transaction \`${h.tx_id}\`: ${inlineCode(h.why, 400)}. ` +
+        `Commit: \`tofugraph tx commit ${h.tx_id} --state ${ref}\`. Discard: \`tofugraph tx abort ${h.tx_id} --state ${ref} --discard-state\`.`,
+    );
+  }
+  const more = held.length - MAX_HELD_SHOWN;
+  if (more > 0) lines.push(`- and ${more} more ${more === 1 ? "transaction" : "transactions"}; list a state's open transactions with \`tofugraph tx list --status open --state TENANT/STATE/WORKSPACE\`.`);
+  lines.push("");
+  return lines;
+}
+
+/** Cuts a note at a line break so it stays under max characters. */
+function shortNote(note: string, max: number): string {
+  if (note.length <= max) return note;
+  const cut = note.lastIndexOf("\n", max - 40);
+  return `${note.slice(0, cut > 0 ? cut : max - 40)}\n\n(note cut to fit)`;
+}
+
+/**
+ * Joins the comment, keeping it within GitHub's limit. If it is too long, the body is cut at a line break and
+ * the closing lines, which say what was left out and what to do next, are kept whole.
+ */
+function fit(body: string[], closing: string[] = []): string {
+  const all = [...body, ...closing].join("\n");
+  if (all.length <= COMMENT_MAX) return all;
+  const end = ["", "(cut to fit GitHub's comment limit)", ...closing].join("\n");
+  const text = body.join("\n");
+  const room = COMMENT_MAX - end.length - 1;
+  const cut = text.lastIndexOf("\n", room);
+  return `${text.slice(0, cut > 0 ? cut : room)}\n${end}`;
+}
+
 export function renderComment(c: CommentInput): string {
   const lines = [COMMENT_MARKER, "### Tofugraph", ""];
-  if (c.note) lines.push(c.note, "");
+  lines.push(...heldLines(c.held ?? []));
+  if (c.note) lines.push(shortNote(c.note, MAX_NOTE), "");
   if (c.configError) {
-    lines.push(`The configuration could not be read: ${c.configError}`, "");
-    return lines.join("\n");
+    // The error can quote the pull request's own configuration file, so it is shown as code.
+    lines.push(`The configuration could not be read: ${inlineCode(c.configError, 2_000)}`, "");
+    return fit(lines);
   }
   if (!c.projects.length) {
     lines.push(`No project changed at ${c.sha.slice(0, 7)}. Comment \`tofugraph plan -p NAME\` to plan one anyway.`);
-    return lines.join("\n");
+    return fit(lines);
   }
   lines.push(`Commit ${c.sha.slice(0, 7)}`, "", "| Project | State | Plan | Apply |", "| --- | --- | --- | --- |");
   for (const p of c.projects) {
@@ -138,15 +223,27 @@ export function renderComment(c: CommentInput): string {
       if (text) details.push({ title: `${p.name}: ${r.command} ${r.status === "failed" ? "failed" : "output"}`, body: text });
     }
   }
-  const per = details.length ? Math.floor(COMMENT_BUDGET / details.length) - 200 : 0;
-  for (const d of details) {
-    lines.push("", `<details><summary>${d.title}</summary>`, "", fence(tail(d.body, Math.max(per, 500))), "", "</details>");
-  }
+  const footer: string[] = [];
   const pending = c.projects.filter((p) => hasChanges(p) && !p.apply);
   if (pending.length && c.apply === "before_merge") {
-    lines.push("", "Comment `tofugraph apply` to apply these plans, or `tofugraph help` for more.");
+    footer.push("", "Comment `tofugraph apply` to apply these plans, or `tofugraph help` for more.");
   }
-  return lines.join("\n");
+  // The outputs share what is left of the comment's budget; those that would get too little are left out.
+  let room = Math.min(COMMENT_BUDGET, COMMENT_MAX - 1000 - lines.join("\n").length - footer.join("\n").length);
+  let left = details.length;
+  for (const d of details) {
+    const wrap = `\n\n<details><summary>${d.title}</summary>\n\n\n\n</details>`.length + 20;
+    const share = Math.floor(room / left) - wrap;
+    if (share < MIN_DETAIL) break;
+    const block = ["", `<details><summary>${d.title}</summary>`, "", fence(tail(escapeFence(d.body), share)), "", "</details>"];
+    lines.push(...block);
+    room -= block.join("\n").length + 1;
+    left--;
+  }
+  const closing = left ? ["", `${left} more ${left === 1 ? "output was" : "outputs were"} left out to fit GitHub's comment limit; see the runs' logs.`] : [];
+  closing.push(...footer);
+  // Only a very long table can still be too long.
+  return fit(lines, closing);
 }
 
 export interface CommitStatus {
@@ -170,7 +267,9 @@ export function statuses(c: CommentInput): Record<"tofugraph/plan" | "tofugraph/
   }
   let apply: CommitStatus;
   const changed = c.projects.filter(hasChanges);
-  if (plan.state !== "success") apply = { state: "pending", description: "waiting for plans" };
+  const held = c.held?.length ?? 0;
+  if (held) apply = { state: "failure", description: `${held} transaction${held > 1 ? "s" : ""} from an apply need${held > 1 ? "" : "s"} attention` };
+  else if (plan.state !== "success") apply = { state: "pending", description: "waiting for plans" };
   else if (!changed.length) apply = { state: "success", description: "nothing to apply" };
   else {
     const applied = changed.filter((p) => p.apply?.status === "succeeded").length;

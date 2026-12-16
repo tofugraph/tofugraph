@@ -49,6 +49,8 @@ interface Meta {
   created_at: number;
   updated_at: number;
   retention: RetentionPolicy | null;
+  /** How many times the state was deleted. A transaction belongs to the generation it began in. */
+  generation?: number;
 }
 
 interface TxRow {
@@ -66,7 +68,42 @@ interface TxRow {
   expires_at: number | null;
   log: string;
   label: string | null;
+  /** The key id (or run:ID) that opened the transaction; null for transactions from before owners were kept. */
+  owner: string | null;
+  /** 1 once the plan was frozen for an apply: neither the plan nor the intent can change after that. */
+  frozen: number;
+  plan_sha256: string | null;
+  /** When an apply of the transaction started; from then on it is only aborted when someone discards it. */
+  apply_started_at: number | null;
+  /** Who started the apply: a key id, or run:ID for a run token. */
+  apply_started_by: string | null;
+  /** JSON list of the run tokens (run:ID) that may no longer start the apply: their runs timed out before they started it. */
+  fenced: string;
+  /** Why the transaction needs a person, for example an expiry while it held applied state. */
+  attention: string | null;
+  /** The state's generation when the transaction began; see Meta.generation. */
+  generation: number;
+  /**
+   * 1 for a transaction without state from before applies were marked: a run of the older server may be applying it
+   * without having said so, so it is not ended before the tenant says whether one is.
+   */
+  legacy_wait: number | null;
   [k: string]: SqlStorageValue;
+}
+
+/** Who is calling, as the Worker or the orchestrator says. */
+interface Caller {
+  /** A name for logs. */
+  actor: string;
+  /** The key id, "run:ID" for a run token, "root", or "tofugraph" for the orchestrator. */
+  principal: string;
+  role: Role;
+  /** For a run token, the one transaction it may use. */
+  boundTx: string | null;
+  /** For the token of an apply run that stopped reporting: it may only use a transaction whose apply it started. */
+  recoveryOnly: boolean;
+  /** For the token of an apply run from before runners asked first: it may be applying without having said so. */
+  legacyRun: boolean;
 }
 
 interface TxLog {
@@ -110,14 +147,34 @@ CREATE TABLE IF NOT EXISTS transactions (
 CREATE TABLE IF NOT EXISTS reservations (address TEXT PRIMARY KEY, tx_id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tx_state (tx_id TEXT NOT NULL, i INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (tx_id, i));
 CREATE TABLE IF NOT EXISTS tx_plan (tx_id TEXT NOT NULL, i INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (tx_id, i));
+CREATE TABLE IF NOT EXISTS tx_notify (tx_id TEXT PRIMARY KEY, ref TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL);
 `;
 
 /** Columns added after the first release, as [table, column, definition]. */
-const ADDED_COLUMNS: [string, string, string][] = [["transactions", "label", "TEXT"]];
+const ADDED_COLUMNS: [string, string, string][] = [
+  ["transactions", "label", "TEXT"],
+  ["transactions", "owner", "TEXT"],
+  ["transactions", "frozen", "INTEGER NOT NULL DEFAULT 0"],
+  ["transactions", "plan_sha256", "TEXT"],
+  ["transactions", "apply_started_at", "INTEGER"],
+  ["transactions", "attention", "TEXT"],
+  ["transactions", "generation", "INTEGER NOT NULL DEFAULT 0"],
+  ["transactions", "apply_started_by", "TEXT"],
+  ["transactions", "fenced", "TEXT NOT NULL DEFAULT '[]'"],
+  ["transactions", "legacy_wait", "INTEGER"],
+];
+
+/** How soon the tenant is asked again about a transaction from before applies were marked, when it could not answer. */
+const LEGACY_RETRY = 10 * 60 * 1000;
 
 /** Largest saved plan file a transaction can hold. */
 export const MAX_PLAN_BYTES = 64 * 1024 * 1024;
 const LABEL = /^[\x20-\x7e]{1,200}$/;
+const OWNER = /^[A-Za-z0-9:._-]{1,128}$/;
+/** How long the state of a transaction that was discarded after an apply stays readable. */
+export const DISCARDED_STATE_DAYS = 30;
+/** How many times the tenant is told about a resolved transaction before giving up. */
+const NOTIFY_TRIES = 30;
 
 export interface Prepared {
   text: string;
@@ -137,9 +194,31 @@ export class StateDO extends DurableObject<Env> {
     this.sealer = new Sealer(env.TOFUGRAPH_ENCRYPTION_KEY);
     ctx.blockConcurrencyWhile(async () => {
       for (const stmt of SCHEMA.split(";").map((s) => s.trim()).filter(Boolean)) this.sql.exec(stmt);
+      const added = new Set<string>();
       for (const [table, col, def] of ADDED_COLUMNS) {
         const cols = this.sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray();
-        if (!cols.some((c) => c.name === col)) this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
+        if (!cols.some((c) => c.name === col)) {
+          this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
+          added.add(`${table}.${col}`);
+        }
+      }
+      // Before applies were marked, an open transaction that holds state may hold what an apply wrote:
+      // it is kept for a person to commit or discard, never aborted on its own.
+      if (added.has("transactions.apply_started_at")) {
+        this.sql.exec(
+          `UPDATE transactions SET apply_started_at = created_at, frozen = 1, expires_at = NULL, attention = ?
+             WHERE status = 'open' AND id IN (SELECT tx_id FROM tx_state)`,
+          "holds state written before this server kept track of applies; check what it holds, then commit it or discard it",
+        );
+        // One without state may be in an apply that has not written its first state yet, which nothing tells this
+        // server about: it does not expire before the tenant says whether a run of the older server is applying it,
+        // however long that takes, nor before a full time-to-live from the upgrade has passed, since an apply from a
+        // laptop has no run the tenant could name and only its first state write would tell.
+        this.sql.exec("UPDATE transactions SET legacy_wait = 1 WHERE status = 'open' AND id NOT IN (SELECT tx_id FROM tx_state)");
+        this.sql.exec(
+          "UPDATE transactions SET expires_at = MAX(expires_at, ?) WHERE status = 'open' AND expires_at IS NOT NULL AND id NOT IN (SELECT tx_id FROM tx_state)",
+          Date.now() + this.txTtl(),
+        );
       }
     });
   }
@@ -177,17 +256,29 @@ export class StateDO extends DurableObject<Env> {
   override async fetch(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const ref = JSON.parse(req.headers.get("x-tg-ref") ?? "null") as StateRef;
-    const actor = req.headers.get("x-tg-actor") ?? "unknown";
     const role = req.headers.get("x-tg-role");
     try {
       if (!isRole(role)) return error(403, "the caller's role is missing");
+      const c: Caller = {
+        actor: req.headers.get("x-tg-actor") ?? "unknown",
+        principal: req.headers.get("x-tg-principal") ?? "",
+        role,
+        boundTx: req.headers.get("x-tg-bound-tx"),
+        recoveryOnly: req.headers.get("x-tg-recovery-only") === "1",
+        legacyRun: req.headers.get("x-tg-legacy-run") === "1",
+      };
       const [, area, ...rest] = url.pathname.split("/");
-      if (area === "backend" && rest.length === 1) return await this.backend(req, url, ref, actor, role, rest[0]!);
+      if (area === "backend" && rest.length === 1) return await this.backend(req, url, ref, c, rest[0]!);
       if (area === "api") {
         const route = stateRoute(req.method, rest, url.searchParams);
         if (!route) return error(404, "not found");
         if (!allows(role, route.perm)) return error(403, `role ${role} does not allow this`);
-        return await this.api(req, url, ref, actor, route.op, rest[1] ?? "");
+        const id = rest[1] ?? "";
+        // A run token may use only its own transaction.
+        if (c.boundTx !== null && !(route.op.startsWith("tx.") && route.op !== "tx.list" && route.op !== "tx.begin" && id === c.boundTx)) {
+          return error(403, "a run token can only use its own transaction");
+        }
+        return await this.api(req, url, ref, c, route.op, id);
       }
       return error(404, "not found");
     } catch (e) {
@@ -201,15 +292,17 @@ export class StateDO extends DurableObject<Env> {
 
   // ---- HTTP backend ----------------------------------------------------
 
-  private async backend(req: Request, url: URL, ref: StateRef, actor: string, role: Role, op: string): Promise<Response> {
+  private async backend(req: Request, url: URL, ref: StateRef, c: Caller, op: string): Promise<Response> {
     const txId = req.headers.get("x-tg-tx");
     // A present but invalid transaction id is refused, so it cannot fall back to the live state.
     if (txId !== null && !validTxId(txId)) return error(400, "invalid transaction id");
     const perm = backendPermission(op, txId !== null);
     if (!perm) return error(txId ? 405 : 404, txId ? "method not allowed in a transaction" : "not found");
     if (!backendMethods(op as BackendOp).includes(req.method)) return error(405, "method not allowed");
-    if (!allows(role, perm)) return error(403, `role ${role} does not allow this`);
-    if (txId) return this.txBackend(req, ref, op, txId);
+    if (!allows(c.role, perm)) return error(403, `role ${c.role} does not allow this`);
+    if (c.boundTx !== null && txId !== c.boundTx) return error(403, "a run token can only use its own transaction");
+    if (txId) return this.txBackend(req, op, txId, c);
+    const actor = c.actor;
     switch (op) {
       case "get":
         return this.getState(url, req.method === "HEAD");
@@ -295,7 +388,7 @@ export class StateDO extends DurableObject<Env> {
         id, m.revision, actor, now, now,
       );
       // A deleted state keeps its revision numbers so they never repeat.
-      this.putMeta({ ...m, deleted: true, resources: 0, instances: 0, updated_at: now, revision: m.revision });
+      this.putMeta({ ...m, deleted: true, resources: 0, instances: 0, updated_at: now, revision: m.revision, generation: (m.generation ?? 0) + 1 });
     });
     this.afterWrite();
     return new Response(null, { status: 200 });
@@ -472,6 +565,7 @@ export class StateDO extends DurableObject<Env> {
       created_at: m?.created_at ?? now,
       updated_at: now,
       retention: m?.retention ?? null,
+      generation: m?.generation ?? 0,
     });
     return changes;
   }
@@ -521,17 +615,30 @@ export class StateDO extends DurableObject<Env> {
       expires_at: null,
       log: "[]",
       label: null,
+      owner: null,
+      frozen: 0,
+      plan_sha256: null,
+      apply_started_at: null,
+      apply_started_by: null,
+      fenced: "[]",
+      attention: null,
+      generation: this.meta()?.generation ?? 0,
+      legacy_wait: null,
     };
   }
 
   private putTx(t: TxRow): void {
     this.sql.exec(
-      `INSERT INTO transactions (id, kind, status, base_revision, revision, changes, intent, actor, created_at, committed_at, aborted_at, expires_at, log, label)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO transactions (id, kind, status, base_revision, revision, changes, intent, actor, created_at, committed_at, aborted_at, expires_at, log, label,
+         owner, frozen, plan_sha256, apply_started_at, apply_started_by, fenced, attention, generation)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET status = excluded.status, base_revision = excluded.base_revision, revision = excluded.revision,
          changes = excluded.changes, intent = excluded.intent, actor = excluded.actor, committed_at = excluded.committed_at,
-         aborted_at = excluded.aborted_at, expires_at = excluded.expires_at, log = excluded.log`,
+         aborted_at = excluded.aborted_at, expires_at = excluded.expires_at, log = excluded.log, frozen = excluded.frozen,
+         plan_sha256 = excluded.plan_sha256, apply_started_at = excluded.apply_started_at, apply_started_by = excluded.apply_started_by,
+         fenced = excluded.fenced, attention = excluded.attention`,
       t.id, t.kind, t.status, t.base_revision, t.revision, t.changes, t.intent, t.actor, t.created_at, t.committed_at, t.aborted_at, t.expires_at, t.log, t.label,
+      t.owner, t.frozen, t.plan_sha256, t.apply_started_at, t.apply_started_by, t.fenced, t.attention, t.generation,
     );
   }
 
@@ -547,6 +654,127 @@ export class StateDO extends DurableObject<Env> {
     return t;
   }
 
+  /**
+   * Checks that the caller may use transaction t: the key that opened it,
+   * or anyone with the apply permission. A run token may use only its own
+   * transaction. Once the plan is frozen for an apply, changing the
+   * transaction needs the apply permission.
+   */
+  private mayUse(t: TxRow, c: Caller, change: boolean): void {
+    if (c.boundTx !== null && c.boundTx !== t.id) throw new HttpError(403, "a run token can only use its own transaction");
+    // An apply run from before runners asked first never says whether it started: using its own transaction counts as
+    // applying it, unless someone else started an apply there, so that it is neither committed without state nor
+    // aborted under the run, whether the run still reports or not.
+    if (c.legacyRun && c.boundTx === t.id && t.status === "open" && t.apply_started_by === null) this.adoptLegacy(t, c.principal);
+    // A run that stopped reporting may finish the apply it started, and nothing else: whether it started one is settled here, not by the orchestrator.
+    if (c.recoveryOnly && t.apply_started_by !== c.principal) {
+      throw new HttpError(409, `the run stopped reporting before it started the apply of transaction ${t.id}, so it may no longer use it; nothing was applied`);
+    }
+    if (allows(c.role, "apply")) return;
+    if (t.owner === null || t.owner !== c.principal) {
+      throw new HttpError(403, `transaction ${t.id} was opened by another key; only that key, an applier or an admin can use it`);
+    }
+    if (change && t.frozen) throw new HttpError(403, `transaction ${t.id} is frozen for its apply; only an applier or an admin can change it now`);
+  }
+
+  /** Refuses to change the plan or the intent of a frozen transaction, whoever asks. */
+  private notFrozen(t: TxRow): void {
+    if (t.frozen) throw new HttpError(409, `the plan of transaction ${t.id} is frozen for its apply and cannot change; plan again in a new transaction`);
+  }
+
+  /**
+   * What an apply may have left in a transaction: state written since its
+   * apply started, or a started apply. State a planner wrote before any
+   * apply does not count.
+   */
+  private appliedPart(t: TxRow): "state" | "apply" | null {
+    if (t.apply_started_at === null) return null;
+    return this.hasTxState(t.id) ? "state" : "apply";
+  }
+
+  private hasTxState(id: string): boolean {
+    return this.sql.exec("SELECT 1 FROM tx_state WHERE tx_id = ? LIMIT 1", id).toArray().length > 0;
+  }
+
+  /** Refuses a transaction that began before the state was last deleted. */
+  private sameGeneration(t: TxRow, what: string): void {
+    const m = this.meta();
+    if ((m?.generation ?? 0) !== t.generation || (this.head() === 0 && t.base_revision !== 0)) {
+      throw new HttpError(409, `the state was deleted after transaction ${t.id} began; ${what}`, { deleted: true });
+    }
+  }
+
+  /**
+   * Refuses a transaction whose state was replaced by one with another
+   * lineage after it began, or written for the first time: the state its
+   * apply would write could not be committed.
+   */
+  private sameLineage(t: TxRow): void {
+    const lineageAt = (n: number) => (n ? (this.sql.exec<{ lineage: string }>("SELECT lineage FROM revisions WHERE number = ?", n).toArray()[0]?.lineage ?? null) : null);
+    const base = lineageAt(t.base_revision);
+    const head = lineageAt(this.head());
+    if (base !== head) {
+      throw new HttpError(409, `the state was replaced after transaction ${t.id} began (lineage ${base ?? "none"}, now ${head ?? "none"}); nothing was applied, plan again`);
+    }
+  }
+
+  /** Refuses a run token whose run timed out before it started the apply. */
+  private notFenced(t: TxRow, c: Caller): void {
+    if ((JSON.parse(t.fenced ?? "[]") as string[]).includes(c.principal)) {
+      throw new HttpError(409, `the run timed out before it started the apply of transaction ${t.id}, so it may no longer start it; nothing was applied`);
+    }
+  }
+
+  /**
+   * Settles whether run principal started the apply of transaction id. If
+   * no apply started, the run may no longer start one, so the orchestrator
+   * can stop waiting for it. A run from before runners asked first (legacy)
+   * may be applying without the server knowing, so its apply is recorded
+   * as started instead: the transaction is then neither aborted nor
+   * expired until someone commits or discards it. Only the orchestrator
+   * calls this, as an admin.
+   */
+  private fenceTx(id: string, principal: unknown, legacy: boolean): { status: string; applied: "state" | "apply" | null; started_by_run: boolean } {
+    if (typeof principal !== "string" || !/^run:[A-Za-z0-9_-]{1,64}$/.test(principal)) throw new HttpError(400, "principal must be run:ID");
+    let out!: { status: string; applied: "state" | "apply" | null; started_by_run: boolean };
+    this.ctx.storage.transactionSync(() => {
+      const t = this.getTx(id);
+      if (legacy && t.status === "open" && t.apply_started_by === null) this.adoptLegacy(t, principal);
+      const startedByRun = t.apply_started_by === principal;
+      if (t.status === "open" && t.apply_started_at === null) {
+        const fenced = JSON.parse(t.fenced ?? "[]") as string[];
+        if (!fenced.includes(principal)) {
+          fenced.push(principal);
+          t.fenced = JSON.stringify(fenced);
+          this.log(t, "info", `${principal} timed out before it started the apply; it may no longer start it`);
+          this.putTx(t);
+        }
+      }
+      out = { status: t.status, applied: t.status === "open" ? this.appliedPart(t) : null, started_by_run: startedByRun };
+    });
+    return out;
+  }
+
+  /**
+   * Records apply run principal, from before runners asked first, as the one
+   * applying open transaction t, which it may be: also when the upgrade
+   * found state in t but could not tell who wrote it. The transaction is
+   * kept until someone commits or discards it.
+   */
+  private adoptLegacy(t: TxRow, principal: string): void {
+    t.apply_started_at ??= Date.now();
+    t.apply_started_by = principal;
+    t.frozen = 1;
+    t.attention ??= "an apply run from before the server was upgraded may have changed resources; commit it or discard it once it ended";
+    this.log(t, "warn", `${principal} was applying when the server was upgraded and may be changing resources; the transaction is kept until someone commits or discards it`);
+    this.putTx(t);
+  }
+
+  /** Moves the expiry of an open transaction out by the time-to-live, unless it has none. */
+  private extendExpiry(t: TxRow): void {
+    if (t.expires_at !== null) t.expires_at = Math.max(t.expires_at, Date.now() + this.txTtl());
+  }
+
   private log(t: TxRow, level: TxLog["level"], message: string): void {
     const l = JSON.parse(t.log) as TxLog[];
     l.push({ time: new Date().toISOString(), level, message });
@@ -558,12 +786,21 @@ export class StateDO extends DurableObject<Env> {
     return (Number.isFinite(h) && h > 0 ? h : 24) * 3_600_000;
   }
 
-  private beginTx(actor: string, label: unknown = null): TxRow {
+  /**
+   * Opens a transaction owned by the caller. An admin, which the
+   * orchestrator acts as, may name another owner: the run that will use it.
+   */
+  private beginTx(c: Caller, label: unknown = null, owner: unknown = null): TxRow {
     if (label !== null && label !== undefined && (typeof label !== "string" || !LABEL.test(label))) {
       throw new HttpError(400, "label must be 1 to 200 printable ASCII characters");
     }
-    const t = this.newTx("native", actor);
+    if (owner !== null && owner !== undefined) {
+      if (typeof owner !== "string" || !OWNER.test(owner)) throw new HttpError(400, "owner must be a key id");
+      if (!allows(c.role, "admin")) throw new HttpError(403, "only an admin can open a transaction for another key");
+    }
+    const t = this.newTx("native", c.actor);
     t.label = (label as string | null) ?? null;
+    t.owner = (owner as string | null) ?? c.principal;
     t.base_revision = this.head();
     t.expires_at = t.created_at + this.txTtl();
     this.log(t, "info", t.base_revision ? `opened on revision ${t.base_revision}` : "opened on an empty state");
@@ -578,11 +815,14 @@ export class StateDO extends DurableObject<Env> {
     return new Map(rows.map((r) => [r.address, r.last_tx]));
   }
 
-  private setIntent(id: string, keys: string[]): TxRow {
+  private setIntent(id: string, keys: string[], c: Caller): TxRow {
     if (!Array.isArray(keys) || keys.some((k) => typeof k !== "string")) throw new HttpError(400, "intent must be a list of instance addresses");
     let t!: TxRow;
     this.ctx.storage.transactionSync(() => {
       t = this.openTx(id);
+      this.mayUse(t, c, true);
+      this.notFrozen(t);
+      this.sameGeneration(t, "plan again in a new transaction");
       const committed = this.committedSince(t.base_revision);
       const conflicts: Conflict[] = [];
       const addrs = [...new Set(keys.map(keyAddress))].sort();
@@ -617,48 +857,92 @@ export class StateDO extends DurableObject<Env> {
   }
 
   /** Stores the saved plan file of an open transaction, replacing any earlier one. */
-  private async writeTxPlan(id: string, data: Uint8Array): Promise<TxRow> {
-    const t = this.openTx(id);
+  private async writeTxPlan(id: string, data: Uint8Array, c: Caller): Promise<TxRow> {
+    const first = this.openTx(id);
+    this.mayUse(first, c, true);
+    this.notFrozen(first);
     if (data.length === 0) throw new HttpError(400, "the plan file is empty");
     if (data.length > MAX_PLAN_BYTES) throw new HttpError(413, `plan files are limited to ${MAX_PLAN_BYTES} bytes`);
+    const sha = await sha256Hex(data);
     const parts: Uint8Array[] = [];
     for (let i = 0; i < data.length; i += CHUNK) parts.push(await this.sealer.seal(data.subarray(i, i + CHUNK)));
+    let t!: TxRow;
     this.ctx.storage.transactionSync(() => {
-      this.openTx(id);
+      // Read the row again: it may have changed during the awaits above.
+      t = this.openTx(id);
+      this.mayUse(t, c, true);
+      this.notFrozen(t);
       this.sql.exec("DELETE FROM tx_plan WHERE tx_id = ?", id);
       parts.forEach((p, i) => this.sql.exec("INSERT INTO tx_plan (tx_id, i, data) VALUES (?, ?, ?)", id, i, p));
-      this.log(t, "info", `plan file saved (${data.length} bytes)`);
+      t.plan_sha256 = sha;
+      this.log(t, "info", `plan file saved (${data.length} bytes, sha256 ${sha})`);
       this.putTx(t);
     });
     return t;
   }
 
-  private async readTxPlan(id: string): Promise<Uint8Array | null> {
-    this.openTx(id);
+  private async readTxPlan(id: string, c: Caller): Promise<Uint8Array | null> {
+    this.mayUse(this.openTx(id), c, false);
     const rows = this.sql.exec<{ data: ArrayBuffer }>("SELECT data FROM tx_plan WHERE tx_id = ? ORDER BY i", id).toArray();
     if (!rows.length) return null;
     return concat(await Promise.all(rows.map((r) => this.sealer.open(new Uint8Array(r.data)))));
   }
 
-  private async writeTxState(id: string, text: string): Promise<void> {
-    const t = this.openTx(id);
+  /**
+   * Writes the state a transaction holds. Each write moves the transaction's
+   * expiry out, since an apply is running. A write by an applier or an admin
+   * is an apply: it marks the apply as started if nothing did before, so
+   * the state is kept until someone commits or discards it. A planner may
+   * write only before an apply starts, and that state counts as no apply's.
+   */
+  private async writeTxState(id: string, text: string, c: Caller): Promise<void> {
+    this.mayUse(this.openTx(id), c, true);
     const s = parseState(text);
     const z = await gzip(new TextEncoder().encode(text));
     const parts: Uint8Array[] = [];
     for (let i = 0; i < z.length || i === 0; i += CHUNK) parts.push(await this.sealer.seal(z.subarray(i, i + CHUNK)));
     this.ctx.storage.transactionSync(() => {
-      this.openTx(id);
+      // Read the row again: it may have changed during the awaits above.
+      const t = this.openTx(id);
+      this.mayUse(t, c, true);
+      // A run token writes only the state of the apply it started, not of one someone else started.
+      if (c.boundTx !== null && t.apply_started_by && t.apply_started_by !== c.principal) {
+        throw new HttpError(409, `the apply of transaction ${id} was started by someone else; this run may not write its state`);
+      }
+      if (t.apply_started_at === null && allows(c.role, "apply")) {
+        this.notFenced(t, c);
+        t.apply_started_at = Date.now();
+        t.apply_started_by = c.principal;
+        t.frozen = 1;
+        this.log(t, "info", `apply started by ${c.actor}, who wrote state to the transaction`);
+      }
       this.sql.exec("DELETE FROM tx_state WHERE tx_id = ?", id);
       parts.forEach((p, i) => this.sql.exec("INSERT INTO tx_state (tx_id, i, data) VALUES (?, ?, ?)", id, i, p));
+      this.extendExpiry(t);
       this.log(t, "info", `state written (serial ${s.serial})`);
       this.putTx(t);
     });
   }
 
-  private async readTxState(id: string): Promise<Uint8Array | null> {
+  /**
+   * The state a transaction holds: what it wrote, else its base revision.
+   * A committed transaction's is the revision it committed. An aborted
+   * transaction's discarded state stays readable for DISCARDED_STATE_DAYS.
+   */
+  private async readTxState(id: string, c: Caller): Promise<Uint8Array | null> {
     const t = this.getTx(id);
+    this.mayUse(t, c, false);
     const rows = this.sql.exec<{ data: ArrayBuffer }>("SELECT data FROM tx_state WHERE tx_id = ? ORDER BY i", id).toArray();
     if (rows.length) return gunzip(concat(await Promise.all(rows.map((r) => this.sealer.open(new Uint8Array(r.data))))));
+    if (t.status === "committed") {
+      if (!t.revision) return t.base_revision ? this.readRevision(t.base_revision) : null;
+      const data = await this.readRevision(t.revision);
+      if (!data) throw new HttpError(410, `revision ${t.revision}, which transaction ${id} committed, was pruned`);
+      return data;
+    }
+    if (t.status === "aborted" && t.apply_started_at !== null) {
+      throw new HttpError(410, `transaction ${id} was discarded, and the state its apply wrote is gone: it is kept for ${DISCARDED_STATE_DAYS} days, if the apply wrote any`);
+    }
     if (!t.base_revision) return null;
     return this.readRevision(t.base_revision);
   }
@@ -674,25 +958,53 @@ export class StateDO extends DurableObject<Env> {
    *    version is kept and a warning is logged;
    *  - root outputs merge three ways.
    */
-  private async commitTx(ref: StateRef, id: string, actor: string): Promise<TxRow> {
+  private async commitTx(ref: StateRef, id: string, c: Caller): Promise<TxRow> {
+    const actor = c.actor;
+    const first = this.getTx(id);
+    this.mayUse(first, c, false);
+    // Committing again is not an error, so a commit whose answer was lost can be retried.
+    if (first.status === "committed") return first;
     const t = this.openTx(id);
-    if (this.currentLock()) throw new LockedError(this.currentLock()!.info);
+    this.sameGeneration(t, "nothing was committed");
+    // A run token commits only the apply it started: the state someone else's apply wrote is theirs to commit, and
+    // a commit before the apply started would end the transaction with its plan unapplied.
+    if (c.boundTx !== null && t.apply_started_by !== c.principal) {
+      throw new HttpError(
+        409,
+        t.apply_started_by
+          ? `the apply of transaction ${id} was started by someone else; this run may not commit it`
+          : `this run has not started the apply of transaction ${id}, so it may not commit it`,
+      );
+    }
     const pendingRaw = await this.readPendingTxState(id);
+    // Without state, nothing is written to the state, so a lock does not matter; with state, it is checked first.
+    if (pendingRaw && this.currentLock()) throw new LockedError(this.currentLock()!.info);
     if (!pendingRaw) {
       this.ctx.storage.transactionSync(() => {
-        t.status = "committed";
-        t.committed_at = Date.now();
-        this.log(t, "info", "committed with no state written");
+        const now = this.openTx(id);
+        // An apply that started but wrote no state may still have changed resources.
+        if (now.apply_started_at !== null) {
+          throw new HttpError(
+            409,
+            `the apply of transaction ${id} started but wrote no state, so resources it changed may not be recorded; check what exists, then discard it with tofugraph tx abort ${id} --discard-state`,
+            { applied: "apply" },
+          );
+        }
+        now.status = "committed";
+        now.committed_at = Date.now();
+        now.attention = null;
+        this.log(now, "info", "committed with no state written");
         this.sql.exec("DELETE FROM reservations WHERE tx_id = ?", id);
         this.sql.exec("DELETE FROM tx_plan WHERE tx_id = ?", id);
-        this.putTx(t);
+        this.putTx(now);
+        Object.assign(t, now);
       });
+      this.resolved(t, ref);
       return t;
     }
     const pending = parseState(pendingRaw);
     const m = this.meta();
     const headRev = this.head();
-    if (headRev === 0 && t.base_revision !== 0) throw new ConflictError("the state was deleted after this transaction began");
     const head = await this.readRevisionState(headRev);
     if (head && head.lineage !== pending.lineage) {
       throw new ConflictError(`lineage ${pending.lineage} does not match the state's lineage ${head.lineage}`);
@@ -730,17 +1042,24 @@ export class StateDO extends DurableObject<Env> {
     }
     const prepared = await this.prepare(text);
     const graph = await this.prepareGraph(prepared.state);
-    if (this.head() !== headRev) throw new HttpError(409, "the state changed during the commit; try again");
+    // Something else may have run during the awaits above.
+    if (this.head() !== headRev) throw new HttpError(503, "the state changed during the commit; try again");
     t.actor = actor || t.actor;
+    t.attention = null;
     this.log(t, "info", `committed as revision ${(m?.revision ?? 0) + 1}`);
     this.ctx.storage.transactionSync(() => {
+      const l = this.currentLock();
+      if (l) throw new LockedError(l.info);
+      if (this.openTx(id).intent !== t.intent) throw new HttpError(503, "the transaction changed during the commit; try again");
       this.writeRevision(ref, prepared, graph, t);
       this.sql.exec("DELETE FROM tx_state WHERE tx_id = ?", id);
       this.sql.exec("DELETE FROM reservations WHERE tx_id = ?", id);
       this.sql.exec("DELETE FROM tx_plan WHERE tx_id = ?", id);
     });
     this.afterWrite();
-    return this.getTx(id);
+    const done = this.getTx(id);
+    this.resolved(done, ref);
+    return done;
   }
 
   private async readPendingTxState(id: string): Promise<string | null> {
@@ -750,24 +1069,227 @@ export class StateDO extends DurableObject<Env> {
     return new TextDecoder().decode(await gunzip(z));
   }
 
-  private abortTx(id: string, reason = "aborted"): TxRow {
+  /**
+   * Aborts a transaction and releases its reservations. A transaction that
+   * holds state an apply wrote, or whose apply started, may stand for
+   * resources that now exist, so it is aborted only when discard is set,
+   * by an applier or an admin; the state it held stays readable for
+   * DISCARDED_STATE_DAYS. c is null for the object's own expiry.
+   */
+  private abortTx(id: string, reason: string, c: Caller | null, discard = false, ref: StateRef | null = null): TxRow {
     let t!: TxRow;
     this.ctx.storage.transactionSync(() => {
       t = this.openTx(id);
+      if (c) this.mayUse(t, c, true);
+      const applied = this.appliedPart(t);
+      if (applied && !discard) {
+        const what = applied === "state" ? "holds state written by an apply" : "was being applied";
+        throw new HttpError(409, `transaction ${id} ${what}, so the resources it changed may exist; commit it with tofugraph tx commit ${id}, or discard it with tofugraph tx abort ${id} --discard-state`, {
+          applied,
+        });
+      }
+      if (applied && c && !allows(c.role, "apply")) throw new HttpError(403, "only an applier or an admin can discard what an apply left in a transaction");
       t.status = "aborted";
       t.aborted_at = Date.now();
-      this.log(t, "info", reason);
-      this.sql.exec("DELETE FROM tx_state WHERE tx_id = ?", id);
+      t.attention = null;
+      this.log(t, applied ? "warn" : "info", reason);
+      if (applied) this.log(t, "warn", `what the apply left was discarded; the state stays readable for ${DISCARDED_STATE_DAYS} days with tofugraph tx state ${id}`);
       this.sql.exec("DELETE FROM reservations WHERE tx_id = ?", id);
       this.sql.exec("DELETE FROM tx_plan WHERE tx_id = ?", id);
+      this.putTx(t);
+    });
+    if (ref) this.resolved(t, ref);
+    return t;
+  }
+
+  /**
+   * Tells the tenant that a transaction an apply started was committed or
+   * discarded, so that the pull request that lists it is updated.
+   */
+  private resolved(t: TxRow, ref: StateRef): void {
+    if (t.apply_started_at === null) return;
+    // Kept until the tenant has it, so that a failed call is made again from the alarm.
+    this.sql.exec(
+      "INSERT INTO tx_notify (tx_id, ref, tries, next_at) VALUES (?, ?, 0, ?) ON CONFLICT (tx_id) DO UPDATE SET ref = excluded.ref, tries = 0, next_at = excluded.next_at",
+      t.id, JSON.stringify({ tenant: ref.tenant, state: ref.state, workspace: ref.workspace }), Date.now(),
+    );
+    this.ctx.waitUntil(this.notify(t.id));
+  }
+
+  /** Tells the tenant about a resolved transaction. A failure is tried again after 1, 2, 4 and up to 60 minutes, for about a day. */
+  private async notify(id: string): Promise<void> {
+    const row = this.sql.exec<{ ref: string; tries: number }>("SELECT ref, tries FROM tx_notify WHERE tx_id = ?", id).toArray()[0];
+    if (!row) return;
+    const ref = JSON.parse(row.ref) as StateRef;
+    try {
+      await this.env.TENANT.getByName(ref.tenant).txResolved(ref.state, ref.workspace, id);
+      this.sql.exec("DELETE FROM tx_notify WHERE tx_id = ?", id);
+    } catch (e) {
+      console.error("telling the tenant about transaction", id, e);
+      const tries = row.tries + 1;
+      if (tries >= NOTIFY_TRIES) this.sql.exec("DELETE FROM tx_notify WHERE tx_id = ?", id);
+      else this.sql.exec("UPDATE tx_notify SET tries = ?, next_at = ? WHERE tx_id = ?", tries, Date.now() + Math.min(60, 2 ** (tries - 1)) * 60_000, id);
+      this.ensureAlarm();
+    }
+  }
+
+  /**
+   * Freezes the plan and the intent of a transaction once its plan run has
+   * reported. expect, when given, must be the SHA-256 of the saved plan.
+   */
+  private async freezeTx(id: string, expect: unknown, expectIntent: unknown): Promise<TxRow> {
+    const hex = (v: unknown) => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
+    if (!hex(expect)) throw new HttpError(400, "plan_sha256 must be 64 lowercase hexadecimal digits");
+    if (!hex(expectIntent)) throw new HttpError(400, "intent_sha256 must be 64 lowercase hexadecimal digits");
+    const intentSha = async (t: TxRow) => (t.intent === null ? null : sha256Hex(new TextEncoder().encode(t.intent)));
+    const first = this.openTx(id);
+    const before = await intentSha(first);
+    let t!: TxRow;
+    this.ctx.storage.transactionSync(() => {
+      t = this.openTx(id);
+      if (!t.plan_sha256 || !this.sql.exec("SELECT 1 FROM tx_plan WHERE tx_id = ? LIMIT 1", id).toArray().length) {
+        throw new HttpError(409, `transaction ${id} has no saved plan`);
+      }
+      if (expect !== t.plan_sha256) throw new HttpError(409, `the saved plan of transaction ${id} is not the plan the run made`);
+      // The intent hash was taken before the await above; the row must still hold that intent.
+      if (t.intent === null || t.intent !== first.intent || before !== expectIntent) throw new HttpError(409, `the reserved changes of transaction ${id} are not the ones the run planned`);
+      if (this.hasTxState(id)) throw new HttpError(409, `transaction ${id} holds state written before its apply, so its plan cannot be frozen; plan again`);
+      if (t.frozen) return;
+      t.frozen = 1;
+      this.log(t, "info", `plan frozen for its apply (sha256 ${t.plan_sha256})`);
       this.putTx(t);
     });
     return t;
   }
 
+  /**
+   * Called before an apply starts. Checks that the transaction can still be
+   * committed: the state was not deleted and no planned instance was
+   * changed by a commit since the base. Then marks the apply as started:
+   * the plan is frozen, the expiry moves out, and the transaction is no
+   * longer aborted unless someone discards it.
+   */
+  private startApply(id: string, c: Caller): TxRow {
+    let t!: TxRow;
+    this.ctx.storage.transactionSync(() => {
+      t = this.openTx(id);
+      this.mayUse(t, c, false);
+      // An apply runs once: a second one could change resources again and overwrite the first one's state.
+      if (t.apply_started_at !== null) {
+        throw new HttpError(409, `an apply of transaction ${id} already started; commit it with tofugraph tx commit ${id}, or discard it with tofugraph tx abort ${id} --discard-state`, {
+          applied: this.appliedPart(t),
+        });
+      }
+      this.notFenced(t, c);
+      this.sameGeneration(t, "nothing was applied");
+      this.sameLineage(t);
+      if (this.hasTxState(id)) throw new HttpError(409, `transaction ${id} holds state written before its apply; nothing was applied, plan again`);
+      if (t.intent) {
+        const committed = this.committedSince(t.base_revision);
+        const conflicts: Conflict[] = (JSON.parse(t.intent) as string[])
+          .filter((a) => committed.has(a))
+          .map((a) => ({ address: a, tx_id: committed.get(a)!, reason: "committed" }));
+        if (conflicts.length) throw new ConflictError("resources in this plan were changed after it was made; plan again", this.labelled(conflicts));
+      }
+      t.apply_started_at = Date.now();
+      t.apply_started_by = c.principal;
+      this.log(t, "info", `apply started by ${c.actor}`);
+      t.frozen = 1;
+      this.extendExpiry(t);
+      this.putTx(t);
+    });
+    return t;
+  }
+
+  /**
+   * Ends transaction id, which expired. One without state from before applies were marked is ended only once the
+   * tenant says that no run of the older server is applying it; when one is, it is kept for a person.
+   */
+  private async expireDue(id: string): Promise<void> {
+    const t = this.getTx(id);
+    if (t.legacy_wait && t.apply_started_by === null) {
+      let run: string | null;
+      try {
+        run = await this.legacyApplyRun(id);
+      } catch (e) {
+        console.error("asking the tenant about transaction", id, e);
+        await this.serialize(async () => {
+          const u = this.getTx(id);
+          if (u.status === "open" && u.expires_at !== null) this.sql.exec("UPDATE transactions SET expires_at = ? WHERE id = ?", Date.now() + LEGACY_RETRY, id);
+        });
+        return;
+      }
+      await this.serialize(async () => {
+        this.ctx.storage.transactionSync(() => {
+          const u = this.getTx(id);
+          if (u.status !== "open") return;
+          if (run && u.apply_started_by === null) this.adoptLegacy(u, run);
+          this.sql.exec("UPDATE transactions SET legacy_wait = NULL WHERE id = ?", id);
+        });
+        this.expireTx(id);
+      });
+      return;
+    }
+    await this.serialize(async () => this.expireTx(id));
+  }
+
+  /**
+   * Settles whether a run of the older server may be applying transaction id, one without state from before applies
+   * were marked, before anyone commits, aborts or applies it: one that may is taken as applying it, so that its
+   * transaction is neither committed without state nor ended under it. Nothing is changed while the tenant cannot say.
+   */
+  private async settleLegacy(id: string, c: Caller): Promise<void> {
+    const t = this.sql.exec<TxRow>("SELECT * FROM transactions WHERE id = ?", id).toArray()[0];
+    if (!t || t.status !== "open" || !t.legacy_wait || t.apply_started_by !== null) return;
+    // The run's own token takes it as applying it when it uses it (see mayUse).
+    if (c.legacyRun && c.boundTx === id) return;
+    let run: string | null;
+    try {
+      run = await this.legacyApplyRun(id);
+    } catch (e) {
+      console.error("asking the tenant about transaction", id, e);
+      throw new HttpError(503, `could not ask whether a run from before the server was upgraded is applying transaction ${id}; nothing was changed, try again`);
+    }
+    await this.serialize(async () => {
+      this.ctx.storage.transactionSync(() => {
+        const u = this.getTx(id);
+        if (u.status !== "open" || !u.legacy_wait) return;
+        if (run && u.apply_started_by === null) this.adoptLegacy(u, run);
+        this.sql.exec("UPDATE transactions SET legacy_wait = NULL WHERE id = ?", id);
+      });
+    });
+  }
+
+  /** Asks the tenant which apply run of the older server, run:ID, may be applying transaction id, if any. */
+  private async legacyApplyRun(id: string): Promise<string | null> {
+    const m = this.meta();
+    const name = this.ctx.id.name ?? (m ? `${m.tenant}/${m.state}/${m.workspace}` : null);
+    if (!name) throw new Error("this state object does not know its name");
+    const [tenant, state, workspace] = name.split("/") as [string, string, string];
+    return this.env.TENANT.getByName(tenant).legacyApplyRun(state, workspace, id);
+  }
+
+  /** Ends an expired transaction. One that an apply may have changed is kept and marked for a person instead. */
+  private expireTx(id: string): void {
+    const t = this.getTx(id);
+    if (t.status !== "open" || t.expires_at === null || t.expires_at > Date.now()) return;
+    const applied = this.appliedPart(t);
+    if (!applied) {
+      this.abortTx(id, "expired", null);
+      return;
+    }
+    this.ctx.storage.transactionSync(() => {
+      const what = applied === "state" ? "holds state written by an apply" : "was being applied";
+      t.expires_at = null;
+      t.attention = `expired while it ${what}; commit it or discard it`;
+      this.log(t, "warn", `expired while it ${what}; it is kept open, with its reservations, until someone commits or discards it`);
+      this.putTx(t);
+    });
+  }
+
   /** HTTP backend requests made on behalf of a transaction (password KEY#TXID). */
-  private async txBackend(req: Request, ref: StateRef, op: string, txId: string): Promise<Response> {
-    this.getTx(txId);
+  private async txBackend(req: Request, op: string, txId: string, c: Caller): Promise<Response> {
+    this.mayUse(this.getTx(txId), c, op === "put");
     switch (op) {
       case "lock":
       case "unlock":
@@ -776,13 +1298,16 @@ export class StateDO extends DurableObject<Env> {
       case "getlock":
         return error(404, "state is not locked");
       case "get": {
-        const data = await this.readTxState(txId);
+        const data = await this.readTxState(txId, c);
         if (!data) return error(404, "no such state");
         return new Response(req.method === "HEAD" ? null : data, { headers: { "content-type": "application/json" } });
       }
       case "put": {
         const text = await this.readBody(req);
-        await this.serialize(() => this.writeTxState(txId, text));
+        // Writing state starts the apply for an applier: a run from before the upgrade that may be applying it is asked
+        // about first, so that the write does not take that run's apply.
+        await this.settleLegacy(txId, c);
+        await this.serialize(() => this.writeTxState(txId, text, c));
         return new Response(null, { status: 200 });
       }
     }
@@ -792,7 +1317,7 @@ export class StateDO extends DurableObject<Env> {
   // ---- REST API --------------------------------------------------------
 
   /** Runs a REST API operation; id is the second path segment (a revision or transaction id) where the route has one. */
-  private async api(req: Request, url: URL, ref: StateRef, actor: string, op: StateOp, id: string): Promise<Response> {
+  private async api(req: Request, url: URL, ref: StateRef, c: Caller, op: StateOp, id: string): Promise<Response> {
     const q = url.searchParams;
     switch (op) {
       case "meta": {
@@ -832,29 +1357,51 @@ export class StateDO extends DurableObject<Env> {
       case "tx.list":
         return json(this.listTransactions(q));
       case "tx.begin": {
-        const body = (await req.json().catch(() => ({}))) as { label?: unknown } | null;
-        return json(txView(this.beginTx(actor, body?.label ?? null)), 201);
+        const body = (await req.json().catch(() => ({}))) as { label?: unknown; owner?: unknown } | null;
+        return json(txView(this.beginTx(c, body?.label ?? null, body?.owner ?? null)), 201);
       }
-      case "tx.get":
-        return json(txView(this.getTx(id)));
+      case "tx.get": {
+        const t = this.getTx(id);
+        // A run that stopped reporting may read only the apply it started, as it may use only that one: the same check.
+        if (c.recoveryOnly) this.mayUse(t, c, false);
+        // What an apply may have left in it, so that callers can tell whether it is safe to abort.
+        return json({ ...txView(t), applied: t.status === "open" ? this.appliedPart(t) : null });
+      }
       case "tx.plan.get": {
-        const data = await this.readTxPlan(id);
+        const data = await this.readTxPlan(id, c);
         return data ? new Response(data, { headers: { "content-type": "application/octet-stream" } }) : error(404, "this transaction has no saved plan");
       }
       case "tx.plan.put": {
         const data = new Uint8Array(await req.arrayBuffer());
-        return json(txView(await this.serialize(() => this.writeTxPlan(id, data))));
+        return json(txView(await this.serialize(() => this.writeTxPlan(id, data, c))));
       }
       case "tx.intent": {
         const body = (await req.json()) as { addresses?: string[] };
-        return json(txView(this.setIntent(id, body.addresses ?? [])));
+        return json(txView(await this.serialize(async () => this.setIntent(id, body.addresses ?? [], c))));
       }
       case "tx.commit":
-        return json(txView(await this.serialize(() => this.commitTx(ref, id, actor))));
-      case "tx.abort":
-        return json(txView(await this.serialize(async () => this.abortTx(id))));
+        await this.settleLegacy(id, c);
+        return json(txView(await this.serialize(() => this.commitTx(ref, id, c))));
+      case "tx.abort": {
+        await this.settleLegacy(id, c);
+        const body = (await req.json().catch(() => ({}))) as { reason?: unknown; discard_state?: unknown } | null;
+        const why = typeof body?.reason === "string" ? body.reason.replace(/[^\x20-\x7e]/g, " ").trim().slice(0, 500) : "";
+        const reason = `aborted by ${c.actor}${why ? `: ${why}` : ""}`;
+        return json(txView(await this.serialize(async () => this.abortTx(id, reason, c, body?.discard_state === true, ref))));
+      }
+      case "tx.freeze": {
+        const body = (await req.json().catch(() => ({}))) as { plan_sha256?: unknown; intent_sha256?: unknown } | null;
+        return json(txView(await this.serialize(() => this.freezeTx(id, body?.plan_sha256, body?.intent_sha256))));
+      }
+      case "tx.applying":
+        await this.settleLegacy(id, c);
+        return json(txView(await this.serialize(async () => this.startApply(id, c))));
+      case "tx.fence": {
+        const body = (await req.json().catch(() => ({}))) as { principal?: unknown; legacy?: unknown } | null;
+        return json(await this.serialize(async () => this.fenceTx(id, body?.principal, body?.legacy === true)));
+      }
       case "tx.state": {
-        const data = await this.readTxState(id);
+        const data = await this.readTxState(id, c);
         return data ? new Response(data, { headers: { "content-type": "application/json" } }) : error(404, "no state");
       }
     }
@@ -1033,7 +1580,9 @@ export class StateDO extends DurableObject<Env> {
   }
 
   private nextAlarmDelay(): number {
-    const e = this.sql.exec<{ t: number | null }>("SELECT MIN(expires_at) AS t FROM transactions WHERE status = 'open'").one().t;
+    const e = this.sql.exec<{ t: number | null }>(
+      "SELECT MIN(t) AS t FROM (SELECT MIN(expires_at) AS t FROM transactions WHERE status = 'open' UNION ALL SELECT MIN(next_at) AS t FROM tx_notify)",
+    ).one().t;
     const daily = DAY;
     return e ? Math.max(Math.min(e - Date.now(), daily), 1000) : daily;
   }
@@ -1041,17 +1590,23 @@ export class StateDO extends DurableObject<Env> {
   override async alarm(): Promise<void> {
     const now = Date.now();
     for (const t of this.sql.exec<{ id: string }>("SELECT id FROM transactions WHERE status = 'open' AND expires_at <= ?", now).toArray()) {
-      await this.serialize(async () => this.abortTx(t.id, "expired"));
+      await this.expireDue(t.id);
     }
+    for (const n of this.sql.exec<{ tx_id: string }>("SELECT tx_id FROM tx_notify WHERE next_at <= ?", now).toArray()) await this.notify(n.tx_id);
     const m = this.meta();
+    let pruned = false;
     if (m) {
       try {
         const tenantPolicy = await this.env.TENANT.getByName(m.tenant).retention();
         await this.serialize(() => this.prune(effectivePolicy(tenantPolicy, m.retention)));
+        pruned = true;
       } catch (e) {
         console.error("retention", e);
       }
     }
+    // Pruning cleans up transactions too; without it, for example for a state that was never written,
+    // since a discarded first apply leaves state behind, they are cleaned up here.
+    if (!pruned) await this.serialize(async () => this.cleanTransactions());
     await this.ctx.storage.setAlarm(Date.now() + this.nextAlarmDelay());
   }
 
@@ -1071,10 +1626,32 @@ export class StateDO extends DurableObject<Env> {
       // Tombstones are only needed while an open transaction is based on an older revision.
       const minBase = open.length ? Math.min(...open.map((o) => o.base_revision)) : lastRev;
       this.sql.exec("DELETE FROM instances WHERE deleted = 1 AND last_rev <= ?", minBase);
-      // Finished transactions are kept as history for 400 days.
-      this.sql.exec("DELETE FROM transactions WHERE status != 'open' AND created_at < ?", Date.now() - 400 * DAY);
     });
+    this.cleanTransactions();
     return { deleted: del };
+  }
+
+  /**
+   * Deletes the state that discarded transactions held once it is
+   * DISCARDED_STATE_DAYS old, and finished transactions 400 days after they
+   * ended. A transaction whose state is still kept is not deleted.
+   */
+  private cleanTransactions(): void {
+    const now = Date.now();
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec(
+        "DELETE FROM tx_state WHERE tx_id IN (SELECT id FROM transactions WHERE status = 'aborted' AND aborted_at < ?)",
+        now - DISCARDED_STATE_DAYS * DAY,
+      );
+      this.sql.exec(
+        `DELETE FROM transactions WHERE status != 'open' AND COALESCE(committed_at, aborted_at, created_at) < ?
+           AND NOT EXISTS (SELECT 1 FROM tx_state WHERE tx_state.tx_id = transactions.id)`,
+        now - 400 * DAY,
+      );
+      // Rows of transactions that are gone.
+      this.sql.exec("DELETE FROM tx_state WHERE tx_id NOT IN (SELECT id FROM transactions)");
+      this.sql.exec("DELETE FROM tx_plan WHERE tx_id NOT IN (SELECT id FROM transactions WHERE status = 'open')");
+    });
   }
 }
 
@@ -1158,6 +1735,12 @@ function txView(t: TxRow) {
     expires_at: iso(t.expires_at),
     log: JSON.parse(t.log) as TxLog[],
     label: t.label ?? null,
+    owner: t.owner ?? null,
+    frozen: !!t.frozen,
+    plan_sha256: t.plan_sha256 ?? null,
+    apply_started_at: iso(t.apply_started_at ?? null),
+    apply_started_by: t.apply_started_by ?? null,
+    attention: t.attention ?? null,
   };
 }
 

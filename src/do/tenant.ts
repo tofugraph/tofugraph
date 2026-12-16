@@ -75,6 +75,7 @@ export class TenantDO extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
+    this.orch = new Orchestrator(this.sql, ctx, env, () => this.info()?.name ?? "", (a, b, c, d) => this.audit(a, b, c, d));
     ctx.blockConcurrencyWhile(async () => {
       for (const s of (SCHEMA + ORCH_SCHEMA).split(";").map((x) => x.trim()).filter(Boolean)) this.sql.exec(s);
       for (const [table, column, type] of ADDED_COLUMNS) {
@@ -82,11 +83,11 @@ export class TenantDO extends DurableObject<Env> {
           this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
         }
       }
-      migrateOrchestration(this.sql);
+      // Applies that were running when the server learned to fence them are listed until they are confirmed.
+      if (migrateOrchestration(this.sql).has("runs.protocol")) this.orch.adoptLegacyRuns();
     });
     // Agents ping to keep their connection open; the answer needs no wake-up.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
-    this.orch = new Orchestrator(this.sql, ctx, env, () => this.info()?.name ?? "", (a, b, c, d) => this.audit(a, b, c, d));
   }
 
   private info(): { name: string; created_at: number; retention: string | null } | null {
@@ -282,12 +283,12 @@ export class TenantDO extends DurableObject<Env> {
     }
   }
 
-  async claimRun(id: string, claims: ActionsClaims, logUrl: string | null): Promise<ClaimedRun | { status: number; error: string }> {
-    return this.wrap(() => this.orch.claim(id, claims, logUrl));
+  async claimRun(id: string, claims: ActionsClaims, logUrl: string | null, protocol: number | null): Promise<ClaimedRun | { status: number; error: string }> {
+    return this.wrap(() => this.orch.claim(id, claims, logUrl, protocol));
   }
 
-  async claimRunForAgent(id: string, agent: AgentInfo): Promise<ClaimedRun | { status: number; error: string }> {
-    return this.wrap(() => this.orch.claimForAgent(id, agent));
+  async claimRunForAgent(id: string, agent: AgentInfo, protocol: number | null): Promise<ClaimedRun | { status: number; error: string }> {
+    return this.wrap(() => this.orch.claimForAgent(id, agent, protocol));
   }
 
   async queuedForAgent(agent: AgentInfo) {
@@ -338,6 +339,16 @@ export class TenantDO extends DurableObject<Env> {
 
   async runReport(id: string, r: RunReport): Promise<{ status: string } | { status: number; error: string }> {
     return this.wrap(() => this.orch.report(id, r));
+  }
+
+  /** Called by a state when a transaction that started applying commits or is discarded. */
+  async txResolved(state: string, workspace: string, txId: string): Promise<void> {
+    await this.orch.txResolved(state, workspace, txId);
+  }
+
+  /** The apply run from before runners asked first that may be applying transaction txId, as run:ID, or null. */
+  async legacyApplyRun(state: string, workspace: string, txId: string): Promise<string | null> {
+    return this.orch.legacyApplyRun(state, workspace, txId);
   }
 
   async listRuns(q: { repo?: string | null; number?: number; limit: number }) {

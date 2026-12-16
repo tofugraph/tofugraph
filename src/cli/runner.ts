@@ -4,11 +4,13 @@
 // project in the run's transaction and reports the result.
 
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { StateRef } from "../lib/names";
 import type { Project } from "../lib/orch/config";
+import { RUNNER_PROTOCOL } from "../lib/orch/protocol";
 import { ApiError, apiStatePath, Client, UsageError } from "./client";
 import { Runner, tfCommand } from "./run";
 
@@ -25,8 +27,14 @@ export interface ClaimedRun {
     tx_id: string;
     state: StateRef;
     project: Project;
+    /** For an apply, the SHA-256 of the approved plan file. */
+    plan_sha256?: string | null;
   };
+  /** How often to send a heartbeat, in seconds. */
+  heartbeat_seconds?: number;
 }
+
+const sha256 = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
 
 interface PlanJson {
   resource_changes?: { change: { actions: string[] } }[];
@@ -45,6 +53,7 @@ export function planSummary(showJson: string, instances: number) {
   return s;
 }
 
+/** How often to send a heartbeat when the server does not say. */
 const HEARTBEAT_MS = 2 * 60_000;
 const OUTPUT_KEEP = 256 * 1024;
 
@@ -73,7 +82,7 @@ export async function runRunner(opts: { url: string; run: string; log: (s: strin
   const res = await fetch(base + runApiPath(tenant, id) + "/claim", {
     method: "POST",
     headers: { authorization: `Bearer ${oidc}`, "content-type": "application/json" },
-    body: JSON.stringify({ log_url: logUrl }),
+    body: JSON.stringify({ log_url: logUrl, protocol: RUNNER_PROTOCOL }),
   });
   if (!res.ok) throw new Error(`claiming run ${opts.run}: ${res.status} ${((await res.json().catch(() => ({}))) as { error?: string }).error ?? ""}`);
   await executeRun((await res.json()) as ClaimedRun, { url: base, log: opts.log, env, logUrl, verifyCheckout: true });
@@ -98,8 +107,17 @@ export async function executeRun(
     output += s;
     if (output.length > OUTPUT_KEEP * 2) output = output.slice(-OUTPUT_KEEP);
   };
-  const report = (body: Record<string, unknown>) => client.json("POST", runPath + "/report", { log_url: logUrl, ...body, output: output.slice(-OUTPUT_KEEP) });
-  const beat = setInterval(() => void client.json("POST", runPath + "/heartbeat").catch(() => undefined), HEARTBEAT_MS);
+  const report = (body: Record<string, unknown>) =>
+    client.json<{ status?: string }>("POST", runPath + "/report", { log_url: logUrl, ...body, output: output.slice(-OUTPUT_KEEP) });
+  // The server may still turn a reported success into a failure, for example when the plan could not be frozen.
+  let alreadyReported = false;
+  const reported = async (body: Record<string, unknown>) => {
+    const res = await report(body);
+    alreadyReported = true;
+    if (res?.status !== "succeeded") throw new Error(`the server recorded the ${run.command} as ${res?.status ?? "unknown"}; see the pull request for why`);
+  };
+  const every = claimed.heartbeat_seconds && claimed.heartbeat_seconds > 0 ? Math.max(1000, claimed.heartbeat_seconds * 1000) : HEARTBEAT_MS;
+  const beat = setInterval(() => void client.json("POST", runPath + "/heartbeat").catch(() => undefined), every);
   beat.unref();
 
   const work = mkdtempSync(join(tmpdir(), "tofugraph-run-"));
@@ -116,20 +134,33 @@ export async function executeRun(
     if (run.command === "plan") {
       const tx = await r.plan(planPath, varArgs, run.tx_id, tee);
       const instances = tx.intent?.length ?? 0;
-      if (instances) await client.request("PUT", `${txPath}/plan`, readFileSync(planPath));
+      let planSha: string | null = null;
+      if (instances) {
+        const plan = readFileSync(planPath);
+        planSha = sha256(plan);
+        await client.request("PUT", `${txPath}/plan`, plan);
+      }
       // Nothing to apply: end the transaction now. A plan writes no state, so there is nothing to commit.
-      else await client.json("POST", `${txPath}/abort`);
-      await report({ ok: true, summary: planSummary(tx.showJson, instances) });
+      else await client.json("POST", `${txPath}/abort`, { reason: "the plan has no changes" });
+      // The changes the plan reserved, as the server stored them, so that the server freezes exactly these.
+      const intentSha = instances ? sha256(new TextEncoder().encode(JSON.stringify(tx.intent))) : null;
+      await reported({ ok: true, summary: planSummary(tx.showJson, instances), plan_sha256: planSha, intent_sha256: intentSha });
     } else {
+      // Apply only the plan that was approved, which the server froze with its digest.
+      if (!run.plan_sha256) throw new Error("this run has no approved plan digest; plan the pull request again; nothing was applied");
       const res = await client.request("GET", `${txPath}/plan`);
-      writeFileSync(planPath, new Uint8Array(await res.arrayBuffer()), { mode: 0o600 });
+      const plan = new Uint8Array(await res.arrayBuffer());
+      if (sha256(plan) !== run.plan_sha256) {
+        throw new Error(`the downloaded plan (sha256 ${sha256(plan)}) is not the plan that was approved (sha256 ${run.plan_sha256}); nothing was applied`);
+      }
+      writeFileSync(planPath, plan, { mode: 0o600 });
       await r.apply(planPath, run.tx_id, [], tee);
-      await report({ ok: true });
+      await reported({ ok: true });
     }
     opts.log(`tofugraph: ${run.command} of ${run.project.name} succeeded`);
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    await report({ ok: false, error: msg }).catch((re: unknown) => opts.log(`tofugraph: reporting the failure: ${(re as Error).message}`));
+    if (!alreadyReported) await report({ ok: false, error: msg }).catch((re: unknown) => opts.log(`tofugraph: reporting the failure: ${(re as Error).message}`));
     if (e instanceof ApiError && e.status === 409 && !msg.includes("conflict")) throw new Error(`the run was cancelled or changed: ${msg}`);
     throw e;
   } finally {

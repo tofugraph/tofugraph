@@ -184,7 +184,7 @@ describe.skipIf(!BIN)("pull requests", () => {
     const claim = (q: string) =>
       fetch(`${gh.url}/oidc-token?audience=${encodeURIComponent(url)}&${q}`)
         .then((r) => r.json() as Promise<{ value: string }>)
-        .then((t) => fetch(`${url}/api/v1/tenants/${tenant}/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${t.value}` }, body: "{}" }));
+        .then((t) => fetch(`${url}/api/v1/tenants/${tenant}/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${t.value}` }, body: JSON.stringify({ protocol: 2 }) }));
     expect((await claim("repo=evil/repo&repo_id=666")).status).toBe(403);
     expect((await claim("workflow=other.yml")).status).toBe(403);
     // So is the right workflow file started on another branch, such as one a pusher made with their own copy.
@@ -198,11 +198,35 @@ describe.skipIf(!BIN)("pull requests", () => {
     expect((await fetch(`${url}/api/v1/tenants/${tenant}/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${wrongAud.value}` } })).status).toBe(401);
     const good = await claim("");
     expect(good.status).toBe(201);
-    const { token } = (await good.json()) as { token: string };
+    const { token, run: claimed } = (await good.json()) as { token: string; run: { tx_id: string } };
     // A run is claimed once.
     expect((await claim("")).status).toBe(409);
-    // The run token reaches only its own state.
+    // The run token reaches only its own state, and in it only its own transaction.
     expect((await api("GET", "/api/v1/states/acme/other/default", token)).status).toBe(403);
+    const S = "/api/v1/states/acme/app/default";
+    const mine = `${S}/transactions/${claimed.tx_id}`;
+    expect((await api("GET", mine, token)).status).toBe(200);
+    expect((await api("PUT", `${mine}/intent`, token, { addresses: [] })).status).toBe(200);
+    const theirs = (await api<{ id: string }>("POST", `${S}/transactions`, adminKey, {})).body.id;
+    for (const [method, path, body] of [
+      ["GET", S],
+      ["GET", `${S}/transactions`],
+      ["POST", `${S}/transactions`, {}],
+      ["GET", `${S}/transactions/${theirs}`],
+      ["PUT", `${S}/transactions/${theirs}/plan`, "PLAN"],
+      ["POST", `${S}/transactions/${theirs}/abort`, {}],
+      ["GET", "/api/v1/tenants/acme/runs"],
+      ["GET", "/api/v1/whoami"],
+    ] as [string, string, unknown?][]) {
+      expect((await api(method, path, token, body)).status, `${method} ${path}`).toBe(403);
+    }
+    // Through the backend, only with its own transaction.
+    const backend = (password: string) => fetch(`${url}/acme/app`, { headers: { authorization: `Basic ${btoa(`x:${password}`)}` } });
+    expect((await backend(`${token}#${claimed.tx_id}`)).status).toBe(200);
+    expect((await backend(token)).status).toBe(403);
+    expect((await backend(`${token}#${theirs}`)).status).toBe(403);
+    expect((await api("GET", `${S}/transactions/${theirs}`, adminKey)).status).toBe(200);
+    expect((await api("POST", `${S}/transactions/${theirs}/abort`, adminKey, {})).status).toBe(200);
     expect((await api("POST", `/api/v1/tenants/acme/runs/${id}/report`, token, { ok: false, error: "stopped by the test" })).status).toBe(200);
     // The token ends with the run.
     expect((await api("GET", "/api/v1/whoami", token)).status).toBe(401);
@@ -313,7 +337,7 @@ describe.skipIf(!BIN)("pull requests", () => {
     const [, id] = queued.run.split("/");
     expect((await api("POST", `/api/v1/tenants/acme/runs/${id}/claim`, otherKey)).status).toBe(403);
     const oidc = await fetch(`${gh.url}/oidc-token?audience=${encodeURIComponent(url)}`).then((r) => r.json() as Promise<{ value: string }>);
-    const viaWorkflow = await fetch(`${url}/api/v1/tenants/acme/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${oidc.value}` }, body: "{}" });
+    const viaWorkflow = await fetch(`${url}/api/v1/tenants/acme/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${oidc.value}` }, body: JSON.stringify({ protocol: 2 }) });
     expect(viaWorkflow.status).toBe(409);
     expect(((await viaWorkflow.json()) as { error: string }).error).toContain("self-hosted agent");
     // A failed workflow run whose title names the run does not fail it.
@@ -335,5 +359,25 @@ describe.skipIf(!BIN)("pull requests", () => {
     expect(again!.error).toContain("runner agent is not allowed in this tenant");
     expect((await api("PUT", "/api/v1/tenants/acme/orchestration", adminKey, cfg)).status).toBe(200);
     gh.configs.delete("main");
+  });
+
+  it("publishes passing statuses on a head that removes the configuration file", async () => {
+    gh.onDispatch = () => undefined; // no job picks it up
+    try {
+      h.commit("rm1", "a9", "b1");
+      gh.pulls.set(19, { number: 19, sha: "rm1", ref: "pr19", files: ["infra/app/main.tf"], mergeable: true, reviews: [] });
+      await gh.webhook(url, "pull_request", gh.pullEvent("opened", 19));
+      await until("the first head's statuses", async () => gh.statuses.some((s) => s.sha === "rm1" && s.context === "tofugraph/apply"));
+      // The next commit removes .tofugraph.yml.
+      h.commit("rm2", "a9", "b1");
+      gh.configs.delete("rm2");
+      gh.pulls.get(19)!.sha = "rm2";
+      await gh.webhook(url, "pull_request", gh.pullEvent("synchronize", 19));
+      await until("the new head's statuses", async () =>
+        ["tofugraph/plan", "tofugraph/apply"].every((c) => gh.statuses.some((s) => s.sha === "rm2" && s.context === c && s.state === "success")),
+      );
+    } finally {
+      gh.onDispatch = (d) => void h.actionsJob(d);
+    }
   });
 });

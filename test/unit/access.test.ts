@@ -54,7 +54,10 @@ describe("permissions", () => {
     // show_sensitive means nothing for a raw plan file, so it does not raise the permission.
     expect(perm("GET", ["transactions", "T", "plan"], q("show_sensitive=true"))).toBe("plan");
     expect(perm("PUT", ["transactions", "T", "plan"])).toBe("plan");
-    expect(perm("GET", ["transactions", "T", "state"])).toBe("read");
+    expect(perm("GET", ["transactions", "T", "state"])).toBe("plan");
+    expect(perm("GET", ["transactions", "T"])).toBe("read");
+    expect(perm("POST", ["transactions", "T", "freeze"])).toBe("admin");
+    expect(perm("POST", ["transactions", "T", "applying"])).toBe("apply");
     expect(perm("POST", ["transactions"])).toBe("plan");
     expect(perm("PUT", ["transactions", "T", "intent"])).toBe("plan");
     expect(perm("POST", ["transactions", "T", "abort"])).toBe("plan");

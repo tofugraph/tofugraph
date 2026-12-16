@@ -23,6 +23,8 @@ export class ApiError extends Error {
     readonly status: number,
     message: string,
     readonly conflicts: Conflict[] = [],
+    /** For a refused change to a transaction an apply started: "apply", or "state" once the apply wrote state. */
+    readonly applied: string | null = null,
   ) {
     super(conflicts.length ? `${message}${conflicts.map((c) => `\n  ${conflictLine(c)}`).join("")}` : message);
   }
@@ -45,13 +47,13 @@ export class Client {
     });
     if (res.status >= 300) {
       const text = await res.text();
-      let e: { error?: string; conflicts?: Conflict[] } = {};
+      let e: { error?: string; conflicts?: Conflict[]; applied?: unknown } = {};
       try {
         e = JSON.parse(text) as typeof e;
       } catch {
         /* not JSON */
       }
-      throw new ApiError(res.status, e.error || `${res.status} ${res.statusText}`, e.conflicts ?? []);
+      throw new ApiError(res.status, e.error || `${res.status} ${res.statusText}`, e.conflicts ?? [], typeof e.applied === "string" ? e.applied : null);
     }
     return res;
   }

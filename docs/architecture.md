@@ -53,6 +53,8 @@ further coordination. Its tables:
   `tx_plan` (saved plan files of open transactions, optionally encrypted).
 
 A daily alarm expires old transactions and applies the retention policy.
+A transaction that an apply may have changed is never expired or aborted
+on its own; it is kept open and marked for a person.
 
 ## TenantDO
 

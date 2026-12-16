@@ -87,7 +87,10 @@ export type StateOp =
   | "tx.intent"
   | "tx.commit"
   | "tx.abort"
-  | "tx.state";
+  | "tx.state"
+  | "tx.freeze"
+  | "tx.applying"
+  | "tx.fence";
 
 /** A route: method, path pattern ("*" matches one segment), operation and the permission it needs. */
 type Route = readonly [method: string, pattern: readonly string[], op: StateOp, perm: Permission];
@@ -108,13 +111,18 @@ const ROUTES: readonly Route[] = [
   ["GET", ["transactions"], "tx.list", "read"],
   ["POST", ["transactions"], "tx.begin", "plan"],
   ["GET", ["transactions", "*"], "tx.get", "read"],
-  // Saved plan files hold secrets, so reading one needs the plan permission too.
+  // A saved plan file and a transaction's pending state hold secrets, so reading them needs the plan permission too.
   ["GET", ["transactions", "*", "plan"], "tx.plan.get", "plan"],
   ["PUT", ["transactions", "*", "plan"], "tx.plan.put", "plan"],
+  ["GET", ["transactions", "*", "state"], "tx.state", "plan"],
   ["PUT", ["transactions", "*", "intent"], "tx.intent", "plan"],
-  ["POST", ["transactions", "*", "commit"], "tx.commit", "apply"],
   ["POST", ["transactions", "*", "abort"], "tx.abort", "plan"],
-  ["GET", ["transactions", "*", "state"], "tx.state", "read"],
+  // Only the orchestrator freezes a plan, when its plan run reports.
+  ["POST", ["transactions", "*", "freeze"], "tx.freeze", "admin"],
+  ["POST", ["transactions", "*", "applying"], "tx.applying", "apply"],
+  // Only the orchestrator fences off a run that timed out before it started its apply.
+  ["POST", ["transactions", "*", "fence"], "tx.fence", "admin"],
+  ["POST", ["transactions", "*", "commit"], "tx.commit", "apply"],
 ];
 
 /** Operations that reveal sensitive values when asked to with show_sensitive=true. */

@@ -50,6 +50,9 @@ Both run the same code, and a run is claimed by exactly one of them.
    ```
 
    Add steps that log in to your cloud before the `tofugraph runner` step.
+   The file pins the version of the runner. After upgrading the server,
+   write the file again, since the server refuses runners older than itself
+   and fails their runs with a message that says so; upgrade agents too.
    The workflow always runs from the default branch, whatever the pull
    request's base, and the server accepts claims only from that workflow
    file on that branch. So a pull request cannot change what its own plan
@@ -128,12 +131,15 @@ Comments on pull requests from forks are ignored.
 - **Apply:** the runner downloads the saved plan, applies it, and commits
   the transaction, which merges the changed instances into the latest state.
 - **Merged:** with `apply: on_merge`, the plans made at the merged commit
-  are applied. Otherwise, and when closed, the plans are discarded.
+  are applied, and the pull request's other plans are discarded. Otherwise,
+  and when closed, the plans are discarded.
 
 The pull request has one comment that Tofugraph keeps editing, with a row
 per project and each plan's output, and two commit statuses:
 `tofugraph/plan` and `tofugraph/apply`. Make `tofugraph/apply` a required
-status to keep unapplied plans from being merged.
+status to keep unapplied plans from being merged. A pull request that had
+statuses keeps getting them on every new head, also one that removes
+`.tofugraph.yml`: with no projects, both pass.
 
 ## Runs and timeouts
 
@@ -145,16 +151,59 @@ runs. A run fails when:
   within 15 minutes (the Worker variable `TOFUGRAPH_CLAIM_TIMEOUT_SECONDS`
   changes this). While every slot of such an agent is taken by runs in
   progress, a run waits for a free slot for up to 6 hours instead;
-- its runner sends no heartbeat for 10 minutes, or it runs longer than 6
-  hours;
+- its runner sends no heartbeat for 10 minutes (the Worker variable
+  `TOFUGRAPH_HEARTBEAT_TIMEOUT_SECONDS` changes this), or it runs longer
+  than 6 hours;
 - its workflow run ends without reporting.
 
 A failed plan's transaction is aborted. If an apply fails before any
 runner claimed it, its plan is kept: comment `tofugraph apply` to try
 again, or, once the pull request is merged or closed, drop the plan with
-the `tofugraph tx abort` command in the message. Once an apply was claimed, its transaction is kept open on failure,
-because the apply may have changed resources: look at the job, then run
-`tofugraph tx commit ID` or `tofugraph tx abort ID`.
+the `tofugraph tx abort` command in the message. Once an apply started,
+its transaction is kept open on failure, because the apply may have changed
+resources. A new push, `tofugraph unlock`, closing or merging the pull
+request does not end it either, and `tofugraph apply` does not start it a
+second time. The comment lists it under **Needs attention**, and the
+`tofugraph/apply` status fails, until someone looks at the job and runs
+`tofugraph tx commit ID`, or, if the apply changed nothing,
+`tofugraph tx abort ID --discard-state` with an applier key. The comment
+and the status are updated as soon as that happens. An apply counts as
+successful only when its transaction was committed as a new revision: one
+whose runner reported success but whose transaction is still open, was
+discarded or cannot be read fails, and is listed the same way while its
+transaction is open.
+
+An apply that stops reporting before it told the server that its apply
+started cannot start it any more: the server settles that with the state
+object at once, so nothing is listed, its token stops working, and
+`tofugraph apply` can try again. Applies that were running, or had failed
+within the last day, when the server was upgraded to this check are
+recorded as started in the state object, even if their job ended before
+the server got to them, and are listed until someone commits or discards
+their transaction. Of several attempts to apply the same transaction, only
+the last is taken as applying it; the tokens of the earlier ones stop
+working.
+
+A new push, `tofugraph unlock` or closing the pull request discards the
+plan of a listed transaction only once the server knows that nothing was
+applied in it: the transaction is aborted then, which frees what it
+reserved. When aborting the transaction of a discarded plan fails, the
+server tries again each time it updates the pull request, until the state
+object takes it.
+
+A plan that reports no changes must reserve none; its transaction is then
+closed. A plan whose transaction reserves changes fails instead.
+
+When an update to the comment or the statuses fails, it is tried again
+with growing pauses, up to 10 times. The statuses are sent even when the
+comment cannot be. While the server cannot read a listed transaction, it
+asks again every few minutes, up to an hour apart, until it can.
+
+When a plan run reports, its plan is frozen: the plan file and the
+reserved changes can no longer be replaced, and the apply run checks that
+the plan file it downloads is the one that was planned and approved. A plan
+made before an upgrade that added this check is refused at apply: comment
+`tofugraph plan` to plan it again.
 
 Transactions expire after `TOFUGRAPH_TX_TTL_HOURS` (24 by default), so a
 plan that waits longer must be made again with `tofugraph plan`.
@@ -166,8 +215,20 @@ whose audience is the server's URL and claims its run with it. The server
 checks the token's signature and issuer, that its repository is the pull
 request's repository, and that it comes from the configured workflow file.
 A run can be claimed once. The claim returns a run token (`tgr_...`) that
-reaches only the project's state, with planner rights for a plan and
-applier rights for an apply, and stops working when the run ends.
+reaches only the run's own transaction on the project's state and
+workspace, with planner rights for a plan and applier rights for an apply,
+and stops working when the run ends. The runner sends a heartbeat four
+times per heartbeat timeout, at most every two minutes, as the claim says.
+An apply that stopped sending heartbeats after it started its apply may
+still be running, so its token keeps working for its own transaction for
+24 hours after the run failed, or until GitHub reports that the job's
+workflow run completed, successfully or not, even if the settings no longer
+name its repository or workflow file. For that time the token can only
+finish the apply its run started: the state server refuses it for anything
+else, such as starting the apply, if the run had not started it. An apply
+run from a runner older than the server's run protocol may have been
+applying without saying so first; when it stops reporting, its transaction
+is recorded as started and kept until someone commits or discards it.
 
 ## Self-hosted agents
 

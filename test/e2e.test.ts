@@ -211,7 +211,7 @@ for (const { name, bin } of BINARIES) {
       expect(txs.body.transactions.filter((t) => t.kind === "native").map((t) => t.status).sort()).toEqual(["aborted", "committed", "committed"]);
     });
 
-    it("plans and applies in one go, and refuses to commit over a newer direct write", async () => {
+    it("plans and applies in one go, and refuses to apply a plan whose resources a newer direct write changed", async () => {
       const state = `${name}-tx2`;
       const cli = { TOFUGRAPH_URL: url, TOFUGRAPH_API_KEY: keys.applier!, TF_CMD: tf };
       const w = await workdir(tf, state);
@@ -225,11 +225,13 @@ for (const { name, bin } of BINARIES) {
       ok(await run(process.execPath, [CLI, "plan", "--state", `acme/${state}`, "--out", "p.tfplan", "--", "-var", "a=mine"], one.dir, cli));
       const direct = await run(tf, ["apply", "-auto-approve", "-input=false", "-var", "a=theirs"], w.dir, w.env);
       const commit = await run(process.execPath, [CLI, "apply", "p.tfplan"], one.dir, cli);
-      // Plain writes are not blocked by reservations; the commit notices instead.
+      // Plain writes are not blocked by reservations; the check before the apply notices instead, and nothing is applied.
       ok(direct);
       expect(commit.code).toBe(1);
       expect(commit.stderr).toContain("terraform_data.a");
-      expect(commit.stderr).toContain("tofugraph tx state");
+      expect(commit.stderr).toContain("the plan can no longer be applied; nothing was changed");
+      const live = await fetch(`${url}/acme/${state}`, { headers: { authorization: `Bearer ${keys.applier!}` } });
+      expect(await live.text()).toContain("theirs");
     });
   });
 }

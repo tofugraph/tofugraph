@@ -219,7 +219,7 @@ describe("encoded path segments", () => {
       meta: expect.objectContaining({ deleted: false, revision: 3, instances: 1, retention: null }),
       revisions: [3, 2, 1],
       values: [["v3", SECRET]],
-      tx: { status: "open", intent: null, log: ["opened on revision 3", "plan file saved (10 bytes)"] },
+      tx: { status: "open", intent: null, log: ["opened on revision 3", expect.stringMatching(/^plan file saved \(10 bytes, sha256 [0-9a-f]{64}\)$/)] },
       plan: "PLAN-BYTES",
       lock: "lock-1",
       adminKeys: 0,
@@ -387,13 +387,14 @@ describe("internal headers sent by a client", () => {
 });
 
 describe("a state object", () => {
-  async function direct(path: string, init: RequestInit & { role?: string | null; tx?: string; state?: string } = {}): Promise<number> {
+  async function direct(path: string, init: RequestInit & { role?: string | null; tx?: string; state?: string; principal?: string } = {}): Promise<number> {
     const state = init.state ?? "s";
     const ns = await mf.getDurableObjectNamespace("STATE");
     const stub = ns.get(ns.idFromName(`acme/${state}/default`));
     const headers: Record<string, string> = { "x-tg-ref": JSON.stringify({ tenant: "acme", state, workspace: "default" }), "x-tg-actor": "test" };
     if (init.role !== null) headers["x-tg-role"] = init.role ?? "viewer";
     if (init.tx !== undefined) headers["x-tg-tx"] = init.tx;
+    if (init.principal) headers["x-tg-principal"] = init.principal;
     const r = await stub.fetch(`https://state${path}`, { method: init.method ?? "GET", headers, body: init.body as string | undefined });
     await r.arrayBuffer();
     return r.status;
@@ -447,12 +448,17 @@ describe("a state object", () => {
     expect(await snapshot()).toEqual(before);
   });
 
-  it("writes a transaction's state for the plan permission, and leaves the live state alone", async () => {
+  it("writes a transaction's state for the plan permission and the key that opened it, and leaves the live state alone", async () => {
     // This test writes, so it has a state and a transaction of its own.
     expect((await call("POST", "/acme/d", keys.applier!, stateFile("D", 1, "d1"))).status).toBe(200);
     const dTx = (await call("POST", S("d", "/transactions"), keys.planner!, {})).json.id;
     const live = (await call("GET", "/acme/d", keys.admin!)).text;
-    expect(await direct("/backend/put", { method: "POST", body: JSON.stringify(stateFile("D", 2, "in-tx")), role: "planner", tx: dTx, state: "d" })).toBe(200);
+    const planner = (await call("GET", "/api/v1/whoami", keys.planner!)).json.id;
+    const write = (principal?: string) =>
+      direct("/backend/put", { method: "POST", body: JSON.stringify(stateFile("D", 2, "in-tx")), role: "planner", tx: dTx, state: "d", principal });
+    expect(await write()).toBe(403);
+    expect(await write("someone-else")).toBe(403);
+    expect(await write(planner)).toBe(200);
     expect((await call("GET", "/acme/d", keys.admin!)).text).toBe(live);
     expect(JSON.parse((await call("GET", S("d", `/transactions/${dTx}/state`), keys.admin!)).text).resources[0].instances[0].attributes.v).toBe("in-tx");
   });

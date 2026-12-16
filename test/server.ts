@@ -6,11 +6,12 @@ import { COMPATIBILITY_DATE, COMPATIBILITY_FLAGS, DURABLE_OBJECTS } from "../src
 /** The root key of local servers. Never use it for a real deployment. */
 export const ROOT_KEY = "tga_" + "r".repeat(43);
 
-export async function startServer(vars: Record<string, string> = {}, port = 0) {
+export async function startServer(vars: Record<string, string> = {}, port = 0, persist?: string) {
   const mf = new Miniflare(
     convertV4MiniflareOptions({
       host: "127.0.0.1",
       port,
+      ...(persist ? { resourcePersistencePath: persist } : {}),
       workers: [
         {
           name: "tofugraph",

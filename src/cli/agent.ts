@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
+import { RUNNER_PROTOCOL } from "../lib/orch/protocol";
 import { UsageError } from "./client";
 import { runApiPath, type ClaimedRun } from "./runner";
 
@@ -214,9 +215,14 @@ export class Agent {
     const dir = mkdtempSync(join(root, "tofugraph-run-"));
     try {
       const [tenant, id] = offer.run.split("/") as [string, string];
-      const res = await fetch(`${this.base}${runApiPath(tenant, id)}/claim`, { method: "POST", headers: { ...this.headers(), "content-type": "application/json" }, body: "{}" });
+      const res = await fetch(`${this.base}${runApiPath(tenant, id)}/claim`, {
+        method: "POST",
+        headers: { ...this.headers(), "content-type": "application/json" },
+        body: JSON.stringify({ protocol: RUNNER_PROTOCOL }),
+      });
       if (res.status === 409 || res.status === 404) return; // Taken, cancelled or gone.
       if (res.status === 401) return this.refused("the server no longer accepts the agent key");
+      if (res.status === 426) return this.refused("the server needs a newer tofugraph agent; upgrade it");
       if (!res.ok) throw new Error(`claiming: ${res.status} ${((await res.json().catch(() => ({}))) as { error?: string }).error ?? ""}`);
       const claimed = (await res.json()) as ClaimedRun;
       const label = `${offer.repo}#${offer.number} ${offer.project} ${offer.command}`;
