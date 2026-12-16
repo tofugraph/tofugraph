@@ -1021,7 +1021,11 @@ export class Orchestrator {
       // The default branch's settings, and through them how this pull request applies, may have changed since
       // they were read, even while the commenter's access was: a plan or apply goes by them as they are now.
       // Reading them also checks that the head is still the one this comment is for.
-      const had = pull.config !== null && !pull.config_error;
+      // Settings read at an earlier head, as when handling a push was cut short, are not this head's, nor are the
+      // projects listed with them.
+      const stored = this.config(pull);
+      const current = stored !== null && (stored.sha === undefined || stored.sha === pull.head_sha);
+      const had = current && !pull.config_error;
       let now: RepoConfig | null;
       try {
         now = await this.loadConfig(gh, pull);
@@ -1031,9 +1035,10 @@ export class Orchestrator {
         return;
       }
       if (now && !had) {
-        // Settings that were invalid until now listed no changed projects. Those planned by name stay listed.
+        // Settings that were invalid until now, or read at an earlier head, listed none of this head's changed
+        // projects. Those planned by name at this head stay listed.
         const files = await this.changedFiles(gh, pull);
-        const shown = new Set(JSON.parse(pull.projects) as string[]);
+        const shown = new Set(current ? (JSON.parse(pull.projects) as string[]) : []);
         pull.projects = JSON.stringify(now.projects.filter((p) => shown.has(p.name) || projectMatches(p, files)).map((p) => p.name));
       }
       this.savePull(pull);
@@ -2455,7 +2460,9 @@ export class Orchestrator {
     if (cfg?.apply === "on_merge") {
       const planned = views.filter((v) => v.plan?.status === "succeeded" && v.plan.summary?.instances && !v.apply);
       let effective: string | null = null;
-      if (planned.length && (await this.policyDigest(cfg))) {
+      // A merge applies a plan only under both the settings recorded with the pull request and the default branch's.
+      const recorded = await this.policyDigest(cfg);
+      if (planned.length && recorded) {
         try {
           const live = await this.defaultBranchPolicy(gh, pull);
           effective = await this.policyDigest({ ...cfg, runner: live.runner, apply: live.apply, require: [...new Set([...live.require, ...cfg.require])], base_require: live.require });
@@ -2473,11 +2480,14 @@ export class Orchestrator {
             !effective ||
             !this.frozenPlan(pull, v.plan!.tx_id) ||
             this.planPolicy(pull, v.plan!.tx_id) !== effective ||
+            this.planPolicy(pull, v.plan!.tx_id) !== recorded ||
             this.runRefusal(pull.repo, this.projectsOf(cfg, [v.name])) !== null,
         )
         .map((v) => v.name);
     }
-    const input: CommentInput = { sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects: views, note: pull.note, configError: pull.config_error, held, replan };
+    // Settings recorded at an earlier head, as when handling a push was cut short, do not say what this head changes.
+    const stale = !!cfg && cfg.sha !== undefined && cfg.sha !== pull.head_sha;
+    const input: CommentInput = { sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects: views, note: pull.note, configError: pull.config_error, unread: stale, held, replan };
     let failed: unknown = null;
     if (comment) {
       try {

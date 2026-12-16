@@ -34,4 +34,29 @@ describe("statuses", () => {
     await t.o.publishNow(pullRow(t, 4));
     expect(sent.filter((s) => s.sha === "s2").map((s) => `${s.context}:${s.state}`).sort()).toEqual(["tofugraph/apply:success", "tofugraph/plan:success"]);
   });
+
+  it("wait while the settings recorded are an earlier head's", async () => {
+    const t = orchDb(() => json({ error: "unexpected" }, 500));
+    addPull(t, 5, "s2");
+    const sent = new Map<string, string>();
+    let comment = "";
+    t.o.gh = async () => ({
+      request: async (_: string, path: string, body: { context: string; state: string }) => {
+        if (!path.endsWith("/statuses/s2")) throw new Error(`unexpected ${path}`);
+        sent.set(body.context, body.state);
+        return new Response("{}");
+      },
+    });
+    t.o.postComment = async (_: unknown, __: unknown, body: string) => void (comment = body);
+    t.o.views = () => [];
+    // Handling the push to s2 stopped before its settings were read: those of s1, which changed nothing, are recorded.
+    let sha = "s1";
+    t.o.config = () => ({ apply: "before_merge", projects: [], runner: "actions", require: [], sha });
+    await t.o.publishNow(pullRow(t, 5));
+    expect(Object.fromEntries(sent)).toEqual({ "tofugraph/plan": "pending", "tofugraph/apply": "pending" });
+    expect(comment).toContain("The configuration was not read at s2 yet");
+    sha = "s2";
+    await t.o.publishNow(pullRow(t, 5));
+    expect(Object.fromEntries(sent)).toEqual({ "tofugraph/plan": "success", "tofugraph/apply": "success" });
+  });
 });
