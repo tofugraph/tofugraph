@@ -185,8 +185,14 @@ An apply that stops reporting before it told the server that its apply
 started cannot start it any more: the server settles that with the state
 object at once, so nothing is listed, its token stops working, and
 `tofugraph apply` can try again. Applies that were running when the server
-was upgraded to this check are listed until the state object says how
-they ended.
+was upgraded to this check are recorded as started in the state object,
+even if their job ended before the server got to them, and are listed
+until someone commits or discards their transaction.
+
+A new push, `tofugraph unlock` or closing the pull request discards the
+plan of a listed transaction only once the server knows that nothing was
+applied in it: the transaction is aborted then, which frees what it
+reserved.
 
 A plan that reports no changes must reserve none; its transaction is then
 closed. A plan whose transaction reserves changes fails instead.

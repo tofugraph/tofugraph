@@ -4,6 +4,10 @@
 // The test plays the GitHub Actions jobs itself, so it needs no OpenTofu.
 
 import { createHash } from "node:crypto";
+import { mkdtempSync, readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Dispatch } from "./fakegithub";
 import { Harness, until } from "./harness";
@@ -54,14 +58,14 @@ const completed = (c: Pick<Claimed, "id" | "ghRun">, conclusion: string) =>
   });
 
 /** Plans pull request n at commit sha as its plan job would, and returns the plan's transaction. */
-async function planned(n: number, sha: string, a: string): Promise<{ tx: string; planSha: string }> {
+async function planned(n: number, sha: string, a: string, address = "terraform_data.a"): Promise<{ tx: string; planSha: string }> {
   h.commit(sha, a, "b1");
   h.gh.pulls.set(n, { number: n, sha, ref: `pr${n}`, files: ["infra/app/main.tf"], mergeable: true, reviews: [{ user: "alice", state: "APPROVED" }] });
   const seen = h.gh.dispatches.length;
   await h.gh.webhook(h.url, "pull_request", h.gh.pullEvent("opened", n));
   const plan = await claim(await until("the plan's dispatch", async () => h.gh.dispatches[seen]));
   const tx = plan.run.tx_id;
-  const reserved = await h.api<{ intent: string[] }>("PUT", T(tx, "/intent"), plan.token, { addresses: ["terraform_data.a"] });
+  const reserved = await h.api<{ intent: string[] }>("PUT", T(tx, "/intent"), plan.token, { addresses: [address] });
   expect(reserved.status).toBe(200);
   const saved = await fetch(h.url + T(tx, "/plan"), { method: "PUT", headers: { authorization: `Bearer ${plan.token}` }, body: `PLAN ${n}` });
   const planSha = ((await saved.json()) as { plan_sha256: string }).plan_sha256;
@@ -99,7 +103,7 @@ const stateFile = (serial: number, a: string) => ({
 });
 
 beforeAll(async () => {
-  await h.start({ TOFUGRAPH_HEARTBEAT_TIMEOUT_SECONDS: "3" });
+  await h.start({ TOFUGRAPH_HEARTBEAT_TIMEOUT_SECONDS: "3" }, mkdtempSync(join(tmpdir(), "tofugraph-late-")));
   await h.installApp();
   h.gh.permissions.set("alice", "write");
   h.gh.onDispatch = () => undefined; // the test plays the jobs
@@ -292,6 +296,36 @@ describe("an apply that stops sending heartbeats", () => {
     expect((await h.api("POST", T(tx, "/abort"), h.adminKey, { discard_state: true })).status).toBe(200);
   });
 
+  it("lets the token of a failed run from before runners asked first finish only its own apply", async () => {
+    const state = await h.mf.getDurableObjectNamespace("STATE");
+    const stub = state.get(state.idFromName("acme/app/default"));
+    const as = (principal: string, tx: string) => ({
+      "x-tg-ref": JSON.stringify({ tenant: "acme", state: "app", workspace: "default" }),
+      "x-tg-actor": principal,
+      "x-tg-principal": principal,
+      "x-tg-role": "applier",
+      "x-tg-bound-tx": tx,
+      "x-tg-recovery-only": "1",
+      "x-tg-legacy-run": "1",
+    });
+    // Its runner never said whether it started; a state write is taken as its apply.
+    const mine = (await planned(8, "r8", "a9")).tx;
+    const w = await stub.fetch("http://state/backend/put", { method: "POST", headers: { ...as("run:old", mine), "x-tg-tx": mine }, body: JSON.stringify(stateFile(2, "a9")) });
+    expect(w.status, await w.text()).toBe(200);
+    const t = await h.api<{ apply_started_by: string; attention: string }>("GET", T(mine), h.adminKey);
+    expect(t.body.apply_started_by).toBe("run:old");
+    expect(t.body.attention).toContain("from before the server was upgraded");
+    expect((await h.api("POST", T(mine, "/abort"), h.adminKey, { discard_state: true })).status).toBe(200);
+    // An apply someone else started is not its to read or discard.
+    const theirs = (await planned(9, "r9", "a10")).tx;
+    expect((await h.api("POST", T(theirs, "/applying"), h.adminKey, {})).status).toBe(200);
+    const discard = await stub.fetch(`http://state/api/transactions/${theirs}/abort`, { method: "POST", headers: as("run:old2", theirs), body: JSON.stringify({ discard_state: true }) });
+    expect(discard.status).toBe(409);
+    expect((await stub.fetch(`http://state/api/transactions/${theirs}/plan`, { headers: as("run:old2", theirs) })).status).toBe(409);
+    expect((await h.api<{ status: string }>("GET", T(theirs), h.adminKey)).body.status).toBe("open");
+    expect((await h.api("POST", T(theirs, "/abort"), h.adminKey, { discard_state: true })).status).toBe(200);
+  });
+
   it("refuses runners older than the server, failing the run with what to do", async () => {
     h.commit("r3", "a4", "b1");
     h.gh.pulls.set(3, { number: 3, sha: "r3", ref: "pr3", files: ["infra/app/main.tf"], mergeable: true, reviews: [] });
@@ -325,5 +359,51 @@ describe("an apply that stops sending heartbeats", () => {
     const none = await h.api<{ status: string }>("POST", `/api/v1/tenants/acme/runs/${empty.id}/report`, empty.token, { ok: true, summary: null });
     expect(none.body.status).toBe("succeeded");
     expect((await h.api<{ status: string }>("GET", T(empty.run.tx_id), h.adminKey)).body.status).toBe("aborted");
+  });
+  // Last, since it restarts the server.
+  it("keeps an apply from before the upgrade listed and its transaction open, even when its job ended first", async () => {
+    const { tx } = await planned(10, "r10", "a11");
+    const run = await applyJob(10);
+    // Another run of the older server had failed; someone else started the apply of its transaction since.
+    const other = (await planned(11, "r11", "a13", "terraform_data.b")).tx;
+    const failed = await applyJob(11);
+    expect((await h.api("POST", T(other, "/applying"), h.adminKey, {})).status).toBe(200);
+    // The server is upgraded while the run applies: an older server had no runner protocol, and the run's deadline is far off.
+    await h.restart((persist) => {
+      const root = join(persist, "do");
+      for (const dir of readdirSync(root).filter((d) => d.endsWith("TenantDO"))) {
+        for (const f of readdirSync(join(root, dir)).filter((x) => x.endsWith(".sqlite"))) {
+          const db = new DatabaseSync(join(root, dir, f));
+          try {
+            if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'runs'").get()) continue;
+            db.prepare("UPDATE runs SET deadline = ? WHERE id = ?").run(Date.now() + 3_600_000, run.id);
+            db.prepare("UPDATE runs SET status = 'failed', finished_at = ?, deadline = NULL WHERE id = ?").run(Date.now(), failed.id);
+            db.exec("ALTER TABLE runs DROP COLUMN protocol");
+          } finally {
+            db.close();
+          }
+        }
+      }
+    });
+    // The failed run's token may not discard the apply someone else started.
+    const discard = await h.api("POST", T(other, "/abort"), failed.token, { discard_state: true });
+    expect(discard.status).toBe(409);
+    expect((await h.api<{ status: string }>("GET", T(other), h.adminKey)).body.status).toBe("open");
+    expect((await h.api("POST", T(other, "/abort"), h.adminKey, { discard_state: true })).status).toBe(200);
+    // GitHub says the job ended before the server looked at the run: the run fails and its token stops working.
+    await completed(run, "success");
+    await until("the run to fail", async () => (await runOf(10, run.id)).status === "failed");
+    expect((await h.api("GET", T(tx), run.token)).status).toBe(401);
+    // The state object records the run as applying, and the transaction stays listed for a person.
+    await until("the transaction to be recorded as applied", async () => (await h.api<{ applied: string | null }>("GET", T(tx), h.adminKey)).body.applied === "apply");
+    expect((await h.api<{ attention: string }>("GET", T(tx), h.adminKey)).body.attention).toContain("from before the server was upgraded");
+    await until("the comment to list the transaction", async () => h.gh.comment(10).includes(`transaction \`${tx}\``));
+    // A push does not abort it.
+    h.commit("r10b", "a12", "b1");
+    h.gh.pulls.get(10)!.sha = "r10b";
+    await h.gh.webhook(h.url, "pull_request", h.gh.pullEvent("synchronize", 10));
+    await until("a plan of r10b", async () => (await h.runsOf(10)).some((r) => r.sha === "r10b" && r.command === "plan"));
+    expect((await h.api<{ status: string }>("GET", T(tx), h.adminKey)).body.status).toBe("open");
+    expect(h.gh.comment(10)).toContain(`transaction \`${tx}\``);
   });
 });
