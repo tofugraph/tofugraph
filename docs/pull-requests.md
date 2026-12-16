@@ -136,7 +136,9 @@ Comments on pull requests from forks are ignored.
 The pull request has one comment that Tofugraph keeps editing, with a row
 per project and each plan's output, and two commit statuses:
 `tofugraph/plan` and `tofugraph/apply`. Make `tofugraph/apply` a required
-status to keep unapplied plans from being merged.
+status to keep unapplied plans from being merged. A pull request that had
+statuses keeps getting them on every new head, also one that removes
+`.tofugraph.yml`: with no projects, both pass.
 
 ## Runs and timeouts
 
