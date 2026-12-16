@@ -1,0 +1,233 @@
+// Starting a run's workflow is tried again while GitHub does not confirm it, at most six times, and a workflow that
+// any attempt started may claim the run until its time is up. A run stays bound to the App installation it was
+// first sent through. A delivery whose handling was cut short after it queued runs does not queue them again when
+// it is tried again, and plans that wait for a pull request's applies start once the last of those ends, however
+// it ends. The test plays the GitHub Actions jobs itself, so it needs no OpenTofu.
+
+import { createHash } from "node:crypto";
+import { mkdtempSync, readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { Dispatch } from "./fakegithub";
+import { Harness, TOFUGRAPH_YML, until } from "./harness";
+
+const h = new Harness();
+const gh = h.gh;
+const T = (tx: string, rest = "", state = "app") => `/api/v1/states/acme/${state}/default/transactions/${tx}${rest}`;
+const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
+const TWO = TOFUGRAPH_YML + "  - name: app2\n    dir: infra/app2\n    state: app2\n";
+const DISPATCH = /^POST \/repos\/acme\/infra\/actions\/workflows\/[^/]+\/dispatches$/;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const posts = (from: number) => gh.requests.slice(from).filter((r) => DISPATCH.test(r)).length;
+
+/** Claims a dispatched run as its job would. */
+async function claimAs(d: Dispatch): Promise<{ id: string; res: Response }> {
+  const oidc = (await (await fetch(`${gh.url}/oidc-token?audience=${encodeURIComponent(h.url)}`)).json()) as { value: string };
+  const id = d.inputs.run!.split("/")[1]!;
+  const res = await fetch(`${h.url}/api/v1/tenants/acme/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${oidc.value}` }, body: JSON.stringify({ protocol: 2 }) });
+  return { id, res };
+}
+
+/** Plays the plan job of a dispatch: reserves a change, saves a plan and reports. */
+async function planJob(d: Dispatch, state = "app"): Promise<string> {
+  const { id, res } = await claimAs(d);
+  expect(res.status).toBe(201);
+  const plan = (await res.json()) as { token: string; run: { tx_id: string } };
+  const tx = plan.run.tx_id;
+  const reserved = await h.api<{ intent: string[] }>("PUT", T(tx, "/intent", state), plan.token, { addresses: ["terraform_data.a"] });
+  expect(reserved.status).toBe(200);
+  const saved = await fetch(h.url + T(tx, "/plan", state), { method: "PUT", headers: { authorization: `Bearer ${plan.token}` }, body: `PLAN ${id}` });
+  const reported = await h.api<{ status: string }>("POST", `/api/v1/tenants/acme/runs/${id}/report`, plan.token, {
+    ok: true,
+    summary: { add: 0, change: 1, destroy: 0, instances: 1 },
+    plan_sha256: ((await saved.json()) as { plan_sha256: string }).plan_sha256,
+    intent_sha256: sha256(JSON.stringify(reserved.body.intent)),
+  });
+  expect(reported.body.status).toBe("succeeded");
+  return id;
+}
+
+/** Records pull request n at commit sha, approved by alice. */
+function pull(n: number, sha: string, yml = TOFUGRAPH_YML): void {
+  h.commit(sha, "a2", "b1", yml);
+  gh.pulls.set(n, { number: n, sha, ref: `pr${n}`, files: ["infra/app/main.tf"], mergeable: true, reviews: [{ user: "alice", state: "APPROVED", commit: sha }] });
+}
+
+/** Opens pull request n at commit sha and plays its plan job. */
+async function opened(n: number, sha: string, yml = TOFUGRAPH_YML): Promise<string> {
+  pull(n, sha, yml);
+  const seen = gh.dispatches.length;
+  await gh.webhook(h.url, "pull_request", gh.pullEvent("opened", n));
+  return planJob(await until("the plan's dispatch", async () => gh.dispatches[seen]));
+}
+
+const say = (n: number, text: string) => gh.webhook(h.url, "issue_comment", gh.commentEvent(n, "alice", text));
+
+/** Closes pull request n and waits until none of its runs is active and no plan holds a transaction. */
+async function close(n: number): Promise<void> {
+  gh.pulls.get(n)!.state = "closed";
+  await gh.webhook(h.url, "pull_request", gh.pullEvent("closed", n));
+  await until(`#${n} released`, async () => {
+    for (const state of ["app", "app2"]) {
+      const open = await h.api<{ transactions?: unknown[] }>("GET", `/api/v1/states/acme/${state}/default/transactions?status=open`, h.adminKey);
+      if (open.body.transactions?.length) return false;
+    }
+    return (await h.runsOf(n)).every((r) => !["waiting", "dispatched", "running"].includes(r.status));
+  });
+}
+
+beforeAll(async () => {
+  // A retry waits a tenth of a second at first, doubling each time; a workflow has eight seconds to claim its run.
+  await h.start({ TOFUGRAPH_EVENT_RETRY_SECONDS: "0.1", TOFUGRAPH_CLAIM_TIMEOUT_SECONDS: "8" }, mkdtempSync(join(tmpdir(), "tofugraph-dispatch-")));
+  await h.installApp();
+  gh.permissions.set("alice", "write");
+  gh.onDispatch = () => undefined; // the test plays the jobs
+});
+
+afterAll(() => h.stop());
+
+describe("starting a run's workflow", () => {
+  it("lets a workflow that the last attempt started claim the run, for as long as any workflow may", async () => {
+    pull(1, "d1");
+    const from = gh.requests.length;
+    const seen = gh.dispatches.length;
+    // GitHub refuses five attempts; it starts the workflow on the sixth, and its answer is lost.
+    gh.failDispatches = 5;
+    gh.loseDispatches = 1;
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("opened", 1));
+    const d = await until("the sixth attempt", async () => gh.dispatches[seen], 30_000);
+    expect(posts(from)).toBe(6);
+    // Longer than a seventh attempt would have waited: the run still waits for the workflow, which claims it.
+    await sleep(4500);
+    expect((await h.runsOf(1))[0]).toMatchObject({ command: "plan", status: "waiting" });
+    await planJob(d);
+    expect(posts(from)).toBe(6);
+    await close(1);
+  });
+
+  it("sends at most six attempts, and ends the run once a workflow the last one started had its time to claim it", async () => {
+    pull(2, "d2");
+    const from = gh.requests.length;
+    gh.failDispatches = 100;
+    try {
+      await gh.webhook(h.url, "pull_request", gh.pullEvent("opened", 2));
+      const [plan] = await until("the plan ended", async () => {
+        const rs = await h.runsOf(2);
+        return rs[0]?.status === "failed" && rs;
+      }, 40_000);
+      expect(plan!.error).toContain("GitHub did not confirm any of 6 attempts, and no workflow claimed the run");
+      expect(posts(from)).toBe(6);
+    } finally {
+      gh.failDispatches = 0;
+    }
+    await close(2);
+  });
+
+  it("starts a plan that waited for the pull request's apply once that apply is cancelled", async () => {
+    await opened(3, "d3", TWO);
+    // The apply of app waits for GitHub; app2, planned now, waits for the apply.
+    gh.failDispatches = 100;
+    await say(3, "tofugraph apply -p app");
+    const apply = await until("the apply waiting", async () => (await h.runsOf(3)).find((r) => r.command === "apply" && r.status === "waiting"));
+    await say(3, "tofugraph plan -p app2");
+    const waiting = await until("app2's plan waiting", async () => (await h.runsOf(3)).find((r) => r.project === "app2" && r.status === "waiting"));
+    gh.failDispatches = 0;
+    // Planning app again cancels its apply: app2's plan starts, as it would once the apply ended.
+    const seen = gh.dispatches.length;
+    await say(3, "tofugraph plan -p app");
+    await until("app2's plan dispatched", async () => gh.dispatches.slice(seen).find((x) => x.inputs.run === `acme/${waiting.id}`), 15_000);
+    expect((await h.runsOf(3)).find((r) => r.id === apply.id)).toMatchObject({ status: "cancelled" });
+    await close(3);
+  });
+
+  it("does not send a run again through another installation of the App", async () => {
+    await opened(4, "d4");
+    const seen = gh.dispatches.length;
+    // The first attempt starts the workflow, and its answer is lost; GitHub refuses the attempts after it.
+    gh.loseDispatches = 1;
+    gh.onDispatch = () => {
+      gh.failDispatches = 100;
+    };
+    try {
+      await say(4, "tofugraph plan");
+      const d = await until("the first attempt", async () => gh.dispatches[seen]);
+      const id = d.inputs.run!.split("/")[1]!;
+      // The App is installed again, and the new installation is linked to the tenant; a comment comes through it.
+      gh.installations.set(12, { login: "acme", type: "Organization" });
+      gh.installation = 12;
+      const install = await h.api<{ url: string }>("POST", "/api/v1/tenants/acme/github/install", h.adminKey, { account: "acme" });
+      expect((await h.finishInstall(new URL(install.body.url).searchParams.get("state")!, 12, "acme-owner")).status).toBe(200);
+      await say(4, "tofugraph help");
+      const run = await until("the plan ended", async () => (await h.runsOf(4)).find((r) => r.id === id && r.status !== "waiting"), 30_000);
+      expect(run).toMatchObject({ status: "failed" });
+      expect(run.error).toContain("the GitHub App or its installation changed after the run was queued");
+      // The workflow that the first attempt started cannot claim it under the new installation.
+      expect((await claimAs(d)).res.status).toBe(409);
+    } finally {
+      gh.failDispatches = 0;
+      gh.onDispatch = () => undefined;
+    }
+    await close(4);
+  });
+
+  // Last, since it restarts the server.
+  it("does not queue runs again when a delivery that queued them is tried again", async () => {
+    await opened(5, "d5");
+    let seen = gh.dispatches.length;
+    const comment = gh.commentEvent(5, "alice", "tofugraph apply");
+    await gh.webhook(h.url, "issue_comment", comment, undefined, "apply-5");
+    const d = await until("the apply's dispatch", async () => gh.dispatches[seen]);
+    const id = d.inputs.run!.split("/")[1]!;
+    // Its workflow is cancelled before it claims the run.
+    await gh.webhook(h.url, "workflow_run", {
+      action: "completed",
+      workflow_run: {
+        id: 95,
+        event: "workflow_dispatch",
+        head_branch: "main",
+        head_repository: { full_name: "acme/infra" },
+        path: ".github/workflows/tofugraph.yml",
+        display_title: `tofugraph ${d.inputs.run}`,
+        conclusion: "cancelled",
+        html_url: `${gh.url}/runs/95`,
+      },
+    });
+    await until("the apply failed", async () => (await h.runsOf(5)).find((r) => r.id === id && r.status === "failed"));
+    // The comment's delivery is stored again, as it is when the server stops after queuing the apply and before it
+    // counts the delivery as handled.
+    await h.restart((persist) => {
+      const root = join(persist, "do");
+      for (const dir of readdirSync(root).filter((x) => x.endsWith("TenantDO"))) {
+        for (const f of readdirSync(join(root, dir)).filter((x) => x.endsWith(".sqlite"))) {
+          const db = new DatabaseSync(join(root, dir, f));
+          try {
+            if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'events'").get()) continue;
+            db.prepare("DELETE FROM deliveries WHERE id = ?").run("apply-5");
+            db.prepare("INSERT INTO events (delivery, key, name, payload, attempts, next_at, received_at, error) VALUES (?, ?, ?, ?, 1, 0, ?, NULL)").run(
+              "apply-5",
+              "acme/infra#5",
+              "issue_comment",
+              JSON.stringify({ ...comment, repository: gh.repo, installation: { id: gh.installation } }),
+              Date.now() - 60_000,
+            );
+          } finally {
+            db.close();
+          }
+        }
+      }
+    });
+    // A later comment is handled after the stored delivery is tried again: that only shows the apply it queued.
+    seen = gh.dispatches.length;
+    await say(5, "tofugraph plan");
+    const runs = await until("the second plan", async () => {
+      const rs = await h.runsOf(5);
+      return rs.filter((r) => r.command === "plan").length === 2 && rs;
+    });
+    expect(runs.filter((r) => r.command === "apply").map((r) => r.id)).toEqual([id]);
+    await until("the plan's dispatch", async () => gh.dispatches[seen]);
+    expect(gh.dispatches.slice(seen).map((x) => x.inputs.run)).toEqual([`acme/${runs.find((r) => r.command === "plan")!.id}`]);
+    await close(5);
+  });
+});

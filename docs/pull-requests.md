@@ -147,7 +147,8 @@ projects:
   otherwise it must be planned again. An apply run starts only while they
   are the ones its apply was approved under, so a requirement or apply
   team added after the approval stops it. When a runner claims an apply,
-  the default branch's file is read again for this. A change to the
+  the default branch's file is read again for this, and the person's write
+  access, the apply teams and the requirements are checked again. A change to the
   tenant's settings while a comment or merge is checked refuses it, even
   if the settings were changed back.
 - On merge, the file is also read at the commit the merge made, and on the
@@ -235,7 +236,9 @@ status to keep unapplied plans from being merged.
 `tofugraph runs list --repo acme/infra --pr 12` shows a pull request's
 runs. A run fails when:
 
-- its workflow does not start within 15 minutes;
+- its workflow does not start within 15 minutes, or GitHub confirms none
+  of 6 attempts to start it and no workflow claims it within 15 minutes of
+  the last;
 - it is for an agent, and no agent that covers the repository claims it
   within 15 minutes (the Worker variable `TOFUGRAPH_CLAIM_TIMEOUT_SECONDS`
   changes this). While every slot of such an agent is taken by runs in
@@ -245,7 +248,9 @@ runs. A run fails when:
   than 6 hours;
 - its workflow run ends without reporting.
 
-A failed plan's transaction is aborted. If an apply fails before any
+A failed plan's transaction is aborted. An apply that no runner claimed
+yet is cancelled when its project is planned again or the pull request is
+closed, even if its workflow was started. If an apply fails before any
 runner claimed it, its plan is kept: comment `tofugraph apply` to try
 again, or, once the pull request is merged or closed, drop the plan with
 the `tofugraph tx abort` command in the message. Once an apply started,

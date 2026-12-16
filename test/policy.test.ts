@@ -422,6 +422,43 @@ describe("what a command and a claim go by", () => {
     gh.configs.delete("main");
   });
 
+  it("checks the person who asked for an apply and the pull request again when its workflow claims it", async () => {
+    await opened(30, "p30");
+    let seen = gh.dispatches.length;
+    await say(30, "tofugraph apply");
+    const d = await until("the apply's dispatch", async () => gh.dispatches[seen]);
+    // alice loses write access before the workflow claims the run.
+    gh.permissions.set("alice", "read");
+    const { id, res } = await claimAs(d);
+    gh.permissions.set("alice", "write");
+    expect(res.status).toBe(403);
+    expect(((await res.json()) as { error: string }).error).toBe("@alice no longer has write access to the repository.");
+    expect((await h.runsOf(30)).find((r) => r.id === id)).toMatchObject({ status: "failed" });
+    // GitHub works out again whether the pull request can be merged when the workflow claims the next apply; the
+    // comment found it could be, so the apply starts.
+    seen = gh.dispatches.length;
+    await say(30, "tofugraph apply");
+    const again = await until("the apply's dispatch", async () => gh.dispatches[seen]);
+    gh.pulls.get(30)!.mergeable = null;
+    const next = await claimAs(again);
+    expect(next.res.status).toBe(201);
+    const claimed = (await next.res.json()) as { token: string; run: { tx_id: string } };
+    expect((await h.api("POST", T(claimed.run.tx_id, "/abort"), h.adminKey, {})).status).toBe(200);
+    await h.api("POST", `/api/v1/tenants/acme/runs/${next.id}/report`, claimed.token, { ok: false, error: "stopped by the test" });
+    await close(30);
+  });
+
+  it("cancels an apply that no workflow claimed yet when the pull request is closed", async () => {
+    await opened(31, "p31");
+    const seen = gh.dispatches.length;
+    await say(31, "tofugraph apply");
+    const d = await until("the apply's dispatch", async () => gh.dispatches[seen]);
+    await close(31);
+    const id = d.inputs.run!.split("/")[1]!;
+    expect((await h.runsOf(31)).find((r) => r.id === id)).toMatchObject({ status: "cancelled" });
+    expect((await claimAs(d)).res.status).toBe(409);
+  });
+
   // Last: the server keeps the App it read for a minute.
   it("leaves out of the checks the statuses that the App it replaced set", async () => {
     gh.configs.set("main", WITH_CHECKS);

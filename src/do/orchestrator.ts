@@ -70,6 +70,7 @@ const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["runs", "policy", "TEXT"],
   ["runs", "gate_tries", "INTEGER NOT NULL DEFAULT 0"],
   ["runs", "installation", "TEXT"],
+  ["runs", "delivery", "TEXT"],
 ];
 
 /** Adds the columns that are missing. Returns them, as "table.column". */
@@ -85,6 +86,7 @@ export function migrateOrchestration(sql: SqlStorage): Set<string> {
   // The state a run is on, so that runs can be listed by state without reading each run.
   sql.exec("UPDATE runs SET state = json_extract(project_json, '$.state') WHERE state IS NULL");
   sql.exec("CREATE INDEX IF NOT EXISTS runs_by_state ON runs (state, created_at)");
+  sql.exec("CREATE INDEX IF NOT EXISTS runs_by_delivery ON runs (delivery)");
   // The states that have runs, so that a list of runs limited to some states does not read every run to find them.
   const listed = sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'run_states'").toArray().length > 0;
   sql.exec("CREATE TABLE IF NOT EXISTS run_states (state TEXT PRIMARY KEY)");
@@ -224,6 +226,8 @@ export interface RunRow {
   dispatch_tries: number;
   /** How often checking again whether an apply may still start could not ask GitHub. */
   gate_tries: number;
+  /** The webhook delivery whose handling queued the run; null for runs queued otherwise, or before it was recorded. */
+  delivery: string | null;
   /** The runner protocol of the runner that claimed the run; null for runs claimed before it was recorded. */
   protocol: number | null;
   /**
@@ -412,6 +416,9 @@ export class Orchestrator {
    */
   private settingsGeneration = 0;
 
+  /** The webhook delivery being handled, which the runs it queues record. */
+  private delivery: string | null = null;
+
   setCentral(v: unknown, actor: string): CentralConfig {
     let c: CentralConfig;
     try {
@@ -499,7 +506,12 @@ export class Orchestrator {
         // retry, which plans the pull request afresh instead of trusting what the cut-short attempt left.
         this.sql.exec("UPDATE events SET attempts = ?, next_at = ? WHERE delivery = ?", attempts, Date.now() + this.retryDelay(attempts), ev.delivery);
         try {
-          await this.handle({ name: ev.name, payload: JSON.parse(ev.payload) as Record<string, unknown> }, ev.attempts > 0, attempts >= EVENT_ATTEMPTS);
+          this.delivery = ev.delivery;
+          try {
+            await this.handle({ name: ev.name, payload: JSON.parse(ev.payload) as Record<string, unknown> }, ev.attempts > 0, attempts >= EVENT_ATTEMPTS);
+          } finally {
+            this.delivery = null;
+          }
           this.sql.exec("DELETE FROM events WHERE delivery = ?", ev.delivery);
           this.sql.exec("INSERT INTO deliveries (id, at) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET at = excluded.at", ev.delivery, Date.now());
         } catch (err) {
@@ -534,6 +546,19 @@ export class Orchestrator {
     const installation = (p.installation as { id?: number } | undefined)?.id;
     const repo = p.repository as Repo | undefined;
     if (!installation || !repo) return;
+    // An attempt that queued runs did what the delivery asked, since runs are queued all at once: a later attempt
+    // only shows them, and the alarm dispatches those that wait. It does not queue others, which no one asked for.
+    if (retry && this.delivery) {
+      const queued = this.sql.exec<{ repo: string; number: number }>("SELECT DISTINCT repo, number FROM runs WHERE delivery = ?", this.delivery).toArray();
+      if (queued.length) {
+        for (const q of queued) {
+          const pull = this.pull(q.repo, q.number);
+          if (pull) await this.publish(pull);
+        }
+        this.armAlarm();
+        return;
+      }
+    }
     // A job that ended cannot report any more, whatever the settings now say about its repository or workflow file:
     // its runs, which were started while the repository was allowed, end with it.
     if (e.name === "workflow_run" && p.action === "completed") {
@@ -1243,8 +1268,8 @@ export class Orchestrator {
     this.sql.exec("INSERT OR IGNORE INTO run_states (state) VALUES (?)", r.state ?? (JSON.parse(r.project_json) as Project).state);
     this.sql.exec(
       `INSERT INTO runs (id, repo, number, project, project_json, command, executor, status, sha, tx_id, token_hash, deadline, gh_run_id, agent, idle_at, log_url,
-         summary, output, error, actor, created_at, started_at, finished_at, plan_sha256, state, dispatch_tries, protocol, policy, gate_tries, installation)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         summary, output, error, actor, created_at, started_at, finished_at, plan_sha256, state, dispatch_tries, protocol, policy, gate_tries, installation, delivery)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET status = excluded.status, tx_id = excluded.tx_id, token_hash = excluded.token_hash, deadline = excluded.deadline,
          gh_run_id = excluded.gh_run_id, agent = excluded.agent, idle_at = excluded.idle_at, log_url = excluded.log_url, summary = excluded.summary, output = excluded.output, error = excluded.error,
          started_at = excluded.started_at, finished_at = excluded.finished_at, plan_sha256 = excluded.plan_sha256, dispatch_tries = excluded.dispatch_tries, protocol = excluded.protocol,
@@ -1252,7 +1277,17 @@ export class Orchestrator {
       r.id, r.repo, r.number, r.project, r.project_json, r.command, r.executor, r.status, r.sha, r.tx_id, r.token_hash, r.deadline, r.gh_run_id,
       r.agent, r.idle_at ?? null, r.log_url, r.summary, r.output, r.error, r.actor, r.created_at, r.started_at, r.finished_at, r.plan_sha256 ?? null,
       r.state ?? (JSON.parse(r.project_json) as Project).state, r.dispatch_tries ?? 0, r.protocol ?? null, r.policy ?? null, r.gate_tries ?? 0, r.installation ?? null,
+      r.delivery ?? null,
     );
+    // Plans wait for the pull request's applies without a deadline. Once the last apply ends, however it ends, they
+    // are due at once, in the same step: should this object stop before it dispatches them, the alarm does.
+    if (r.command === "apply" && !ACTIVE.includes(r.status)) {
+      this.sql.exec(
+        `UPDATE runs SET deadline = ? WHERE repo = ? AND number = ? AND command = 'plan' AND status = 'waiting' AND deadline IS NULL
+           AND NOT EXISTS (SELECT 1 FROM runs a WHERE a.repo = runs.repo AND a.number = runs.number AND a.command = 'apply' AND a.status IN ('waiting', 'dispatched', 'running'))`,
+        Date.now(), r.repo, r.number,
+      );
+    }
   }
 
   /** The latest plan and apply run of each shown project at the head commit. */
@@ -1309,6 +1344,7 @@ export class Orchestrator {
       protocol: null,
       policy,
       installation: null,
+      delivery: this.delivery,
     };
   }
 
@@ -1366,14 +1402,27 @@ export class Orchestrator {
   private async dispatch(pull: PullRow, r: RunRow): Promise<void> {
     const central = this.central();
     const workflow = central.workflow;
+    // The last attempt was sent, and the time a workflow it started had to claim the run has passed: nothing more is
+    // sent, even when this object stopped while it waited for GitHub's answer.
+    if (r.executor === "actions" && (r.dispatch_tries ?? 0) >= DISPATCH_TRIES) {
+      return this.fail(r, `could not start .github/workflows/${workflow}: GitHub did not confirm any of ${DISPATCH_TRIES} attempts, and no workflow claimed the run`);
+    }
     if (!central.runners.includes(r.executor as RunnerKind)) {
       return this.fail(r, `runner ${r.executor} is not allowed in this tenant; allowed: ${central.runners.join(", ")}`);
     }
     const refusal = this.runRefusal(r.repo, [JSON.parse(r.project_json) as Project]);
     if (refusal) return this.fail(r, refusal.replace(/\.$/, ""));
     try {
-      // The run is bound to the App and installation it is dispatched under: it is claimed only while they are the tenant's.
-      r.installation = `${(await this.gitHubApp()).app.app_id}/${pull.installation_id}`;
+      // The run is bound to the App and installation it is first dispatched under, as the root object names them: it
+      // is claimed only while they are the tenant's. A workflow that an earlier attempt started runs under those, so
+      // a run is not dispatched again under others.
+      const app = await this.env.ROOT.getByName("root").gitHubAppId();
+      if (app === null) throw new Error("no GitHub App is set up; run tofugraph github setup");
+      const binding = `${app}/${pull.installation_id}`;
+      if (r.installation !== null && r.installation !== binding) {
+        return this.fail(r, "the GitHub App or its installation changed after the run was queued; run the command again");
+      }
+      r.installation = binding;
     } catch (e) {
       return this.fail(r, (e as Error).message);
     }
@@ -1387,7 +1436,8 @@ export class Orchestrator {
     const tries = (r.dispatch_tries ?? 0) + 1;
     r.status = "waiting";
     r.dispatch_tries = tries;
-    r.deadline = Date.now() + this.retryDelay(tries);
+    // After the last attempt, a workflow that it started has the whole claim time.
+    r.deadline = Date.now() + (tries === DISPATCH_TRIES ? this.claimTimeout() : this.retryDelay(tries));
     this.putRun(r);
     this.armAlarm();
     let branch = pull.default_branch ?? "the default branch";
@@ -1400,8 +1450,10 @@ export class Orchestrator {
         inputs: { run: `${this.tenant()}/${r.id}`, sha: r.sha },
       });
     } catch (e) {
-      if (!permanentFailure(e) && tries < DISPATCH_TRIES) {
-        console.error("starting the workflow of run", r.id, `failed (try ${tries}), will retry:`, (e as Error).message);
+      // Without an answer, the workflow may have started: the alarm tries again, or after the last attempt ends the
+      // run once a workflow it started had its time to claim it.
+      if (!permanentFailure(e)) {
+        console.error("starting the workflow of run", r.id, `failed (try ${tries}):`, (e as Error).message);
         return;
       }
       return this.fail(
@@ -1461,7 +1513,7 @@ export class Orchestrator {
    * A comment applies an open pull request and a merge a merged one, and the apply mode, pinned with those
    * settings, says which one this was. Throws when GitHub cannot be asked.
    */
-  private async applyGate(pull: PullRow, r: RunRow): Promise<string | null> {
+  private async applyGate(pull: PullRow, r: RunRow, claiming = false): Promise<string | null> {
     if (pull.state !== "open" && pull.state !== "merged") return "the pull request was closed without being merged.";
     if (pull.head_sha !== r.sha) return "a newer commit was pushed.";
     const cfg = this.config(pull);
@@ -1481,7 +1533,8 @@ export class Orchestrator {
     if (pull.state === "open") {
       if (pr.state !== "open" && !pr.merged) return "the pull request was closed without being merged.";
       if (pr.merged) return "the pull request was merged before its apply started; apply from a new pull request.";
-      mergeable = pr.mergeable;
+      // GitHub may not have worked out whether it can be merged when a workflow claims the run; the comment checked it.
+      mergeable = claiming && pr.mergeable === null ? true : pr.mergeable;
     } else {
       const after = await this.mergedPolicy(gh, pull, pr, cfg);
       if ("error" in after) return after.error;
@@ -1507,9 +1560,10 @@ export class Orchestrator {
    */
   private async discardPlans(pull: PullRow, names: Set<string> | null, why: string, keepApplies = false): Promise<void> {
     if (!keepApplies) {
-      // Applies that have not been claimed yet go first, so that the plans they would apply are aborted with them.
+      // Applies that have not been claimed yet go first, so that the plans they would apply are aborted with them:
+      // those that wait to be dispatched, and those whose workflow or agent has not claimed them yet.
       for (const r of this.runs(pull)) {
-        if (r.command === "apply" && r.status === "waiting" && (!names || names.has(r.project))) {
+        if (r.command === "apply" && (r.status === "waiting" || r.status === "dispatched") && (!names || names.has(r.project))) {
           r.status = "cancelled";
           r.error = why;
           r.finished_at = Date.now();
@@ -1517,6 +1571,7 @@ export class Orchestrator {
           this.putRun(r);
         }
       }
+      this.armAlarm();
     }
     // Holds that are settled by now are dropped first, so their plans are discarded below.
     await this.refreshHeld(pull);
@@ -1922,6 +1977,16 @@ export class Orchestrator {
       }
       if (!refusal && (!r.policy || this.settingsGeneration !== generation || (await this.policyDigest(now!)) !== r.policy)) {
         refusal = "how this pull request applies changed after the apply was approved; comment `tofugraph apply` again.";
+      }
+      // The pull request, the person who approved the apply and the requirements are checked again as they are now,
+      // as for an apply whose dispatch is tried again: the workflow that a request whose answer was lost started
+      // claims the run later, after any of them may have changed.
+      if (!refusal) {
+        try {
+          refusal = await this.applyGate(pull, r, true);
+        } catch (e) {
+          refusal = `checking whether it may still apply failed: ${(e as Error).message}.`;
+        }
       }
     }
     if (refusal) {

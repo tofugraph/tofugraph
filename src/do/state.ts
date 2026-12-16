@@ -145,6 +145,7 @@ CREATE TABLE IF NOT EXISTS tx_plan (tx_id TEXT NOT NULL, i INTEGER NOT NULL, dat
 CREATE TABLE IF NOT EXISTS audit_outbox (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, target TEXT NOT NULL, time INTEGER NOT NULL,
   actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tx_notify (tx_id TEXT PRIMARY KEY, ref TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS migrations (name TEXT PRIMARY KEY, at INTEGER NOT NULL);
 `;
 
 /** Columns added after the first release, as [table, column, definition]. */
@@ -216,16 +217,27 @@ export class StateDO extends DurableObject<Env> {
       }
       // Deletes made before generations were counted. A transaction that began before the last one belongs to no
       // generation, so it can never commit and its reservations go, though the state it holds is kept for a
-      // person to read; and the instances left from before that delete no longer count as changes.
-      if (added.has("transactions.generation")) {
+      // person to read; and the instances left from before that delete no longer count as changes. This runs
+      // once, whether or not an earlier server added the generation column: one that added it counted only the
+      // deletes made after.
+      if (!this.sql.exec("SELECT 1 FROM migrations WHERE name = 'generations'").toArray().length) {
         const last = this.sql
           .exec<{ rowid: number; base_revision: number }>("SELECT rowid, base_revision FROM transactions WHERE kind = 'delete' ORDER BY rowid DESC LIMIT 1")
           .toArray()[0];
+        // A delete whose record was pruned with the history left tombstones one revision past the state it deleted.
+        const tomb = this.sql.exec<{ r: number | null }>("SELECT MAX(last_rev) AS r FROM instances WHERE deleted = 1 AND last_tx = 'delete'").toArray()[0]?.r ?? null;
         if (last) {
           this.sql.exec("UPDATE transactions SET generation = -1 WHERE status = 'open' AND rowid < ?", last.rowid);
-          this.sql.exec("DELETE FROM reservations WHERE tx_id IN (SELECT id FROM transactions WHERE generation = -1)");
-          this.sql.exec("DELETE FROM instances WHERE deleted = 1 AND (last_tx = 'delete' OR last_rev <= ?)", last.base_revision);
+        } else if (tomb !== null) {
+          // Without the record, when a transaction began cannot be told from its row. One based on a revision up
+          // to the deleted one began before the delete; one based on no revision may have too, and is ended
+          // with it: it can be planned again, while one that began before the delete could never be committed.
+          this.sql.exec("UPDATE transactions SET generation = -1 WHERE status = 'open' AND base_revision <= ?", tomb - 1);
         }
+        const cut = Math.max(last?.base_revision ?? 0, tomb === null ? 0 : tomb - 1);
+        this.sql.exec("DELETE FROM reservations WHERE tx_id IN (SELECT id FROM transactions WHERE generation = -1)");
+        if (last || tomb !== null) this.sql.exec("DELETE FROM instances WHERE deleted = 1 AND (last_tx = 'delete' OR last_rev <= ?)", cut);
+        this.sql.exec("INSERT INTO migrations (name, at) VALUES ('generations', ?)", Date.now());
       }
     });
   }
