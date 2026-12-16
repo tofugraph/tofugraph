@@ -1122,8 +1122,10 @@ export class Orchestrator {
       // On the same head, the projects planned by name stay recorded, though none is shown while the settings
       // cannot be read: once they can again, those projects can still be applied, and are applied on merge.
       if (moved) pull.projects = "[]";
-      this.savePull(pull);
-      this.markMoved(false);
+      this.ctx.storage.transactionSync(() => {
+        this.savePull(pull);
+        this.markMoved(false);
+      });
       // One that had statuses keeps getting them, so that a required status does not wait forever on a head without
       // the file.
       if (pull.config_error || this.heldOf(pull).length || pull.statuses !== "{}") await this.publish(pull);
@@ -1145,14 +1147,21 @@ export class Orchestrator {
       delete pending.sha;
       pull.config = JSON.stringify(pending);
     }
-    this.savePull(pull);
+    // The delivery counts as having planned the head together with what it records for it: should this object stop
+    // after, while the plans are handed over, an attempt after this one finds the head handled and keeps its plans.
     if (autoplan.length) {
+      this.savePull(pull);
       await this.startPlans(pull, autoplan, actor, () => {
         pull.config = read;
         this.sql.exec("UPDATE pulls SET config = ? WHERE repo = ? AND number = ?", read, pull.repo, pull.number);
+        this.markMoved(false);
+      });
+    } else {
+      this.ctx.storage.transactionSync(() => {
+        this.savePull(pull);
+        this.markMoved(false);
       });
     }
-    this.markMoved(false);
     await this.publish(pull);
     return true;
   }

@@ -222,3 +222,59 @@ describe("a pull request whose first run cannot be handed over", () => {
     expect(posted).toBe(1);
   });
 });
+
+describe("a comment that brought a new head, tried again", () => {
+  /** Pull request n recorded at s1, whose comment, delivered as c<n>, is the first the server hears of s2, which changes files. */
+  function newHead(n: number, files: string[]): OrchDb {
+    const t = orchDb((_, path) => json({ error: `unexpected ${path}` }, 500));
+    addPull(t, n, "s1");
+    t.db.prepare(`UPDATE pulls SET config = ?, projects = '["app"]' WHERE number = ?`).run(JSON.stringify(settings("s1")), n);
+    t.o.loadConfig = async (_: unknown, pull: { head_sha: string; config: string | null; config_error: string | null }) => {
+      const cfg = settings(pull.head_sha);
+      pull.config = JSON.stringify(cfg);
+      pull.config_error = null;
+      return cfg;
+    };
+    t.o.gh = async () => ({ json: async () => open(n, "s2") });
+    t.o.changedFiles = async () => files;
+    t.o.publish = async () => undefined;
+    t.o.permission = async () => "write";
+    t.o.runRefusal = () => null;
+    t.db.prepare("INSERT INTO events (delivery, key, name, payload, attempts, next_at, received_at, error) VALUES (?, ?, 'issue_comment', '{}', 1, 0, ?, NULL)").run(`c${n}`, `acme/infra#${n}`, Date.now());
+    t.o.delivery = `c${n}`;
+    return t;
+  }
+
+  it("finds the head handled when the head changed nothing to plan", async () => {
+    const t = newHead(20, ["README.md"]);
+    t.o.dispatch = async () => undefined;
+    await t.o.comment(1, repo, 20, "alice", parseCommand("tofugraph plan -p app"));
+    // Tried again, the delivery does not handle the head afresh, which would discard the plan it started.
+    expect(t.o.deliveryMoved()).toBe(false);
+    expect(t.db.prepare("SELECT status FROM runs WHERE number = 20 AND command = 'plan'").all()).toEqual([{ status: "waiting" }]);
+  });
+
+  it("keeps the head's plans once they were recorded, though handing them over was cut short", async () => {
+    // s2 changes only db.
+    const t = newHead(19, ["infra/db/main.tf"]);
+    // The object stops while it hands over the first plan it recorded.
+    let stop = true;
+    t.o.dispatch = async () => {
+      if (stop) {
+        stop = false;
+        throw new Error("the object stopped");
+      }
+    };
+    const command = parseCommand("tofugraph plan -p app");
+    const plans = () => t.db.prepare("SELECT id, project, status FROM runs WHERE number = 19 AND command = 'plan' ORDER BY created_at, rowid").all() as { id: string; project: string; status: string }[];
+    await expect(t.o.comment(1, repo, 19, "alice", command)).rejects.toThrow("the object stopped");
+    const [autoplan] = plans();
+    expect(plans()).toEqual([{ id: autoplan!.id, project: "db", status: "waiting" }]);
+    // Tried again, the comment keeps the head's plan of db, which the alarm hands over, and runs its command.
+    await t.o.comment(1, repo, 19, "alice", command);
+    expect(plans().map((r) => [r.id === autoplan!.id ? "autoplan" : r.project, r.status])).toEqual([
+      ["autoplan", "waiting"],
+      ["app", "waiting"],
+    ]);
+  });
+});
