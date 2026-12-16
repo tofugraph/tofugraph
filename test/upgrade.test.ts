@@ -83,16 +83,13 @@ describe("an upgrade", () => {
     const refused = await call("POST", `${S}/transactions/${held}/abort`, applier, {});
     expect(refused.status).toBe(409);
     expect(refused.json.applied).toBe("state");
-    // One without state may be in an apply that has not written its first state yet: it does not expire before the
-    // token of a run from before the upgrade stops working, a day later.
-    const p = (await call("GET", `${S}/transactions/${plain}`, applier)).json;
-    expect(p.apply_started_at).toBeNull();
-    expect(Date.parse(p.expires_at)).toBeGreaterThan(Date.now() + 23 * 3_600_000);
-    await new Promise((r) => setTimeout(r, 3000));
-    expect((await call("GET", `${S}/transactions/${plain}`, applier)).json.status).toBe("open");
+    // One without state may be in an apply that has not written its first state yet: when it expires, the tenant is
+    // asked whether an apply run from before the upgrade may be applying it. None is, so it ends as usual.
+    expect((await call("GET", `${S}/transactions/${plain}`, applier)).json.apply_started_at).toBeNull();
+    const deadline = Date.now() + 20_000;
+    while ((await call("GET", `${S}/transactions/${plain}`, applier)).json.status === "open" && Date.now() < deadline) await new Promise((r) => setTimeout(r, 250));
+    expect((await call("GET", `${S}/transactions/${plain}`, applier)).json.status).toBe("aborted");
     expect((await call("GET", `${S}/transactions/${held}`, applier)).json.status).toBe("open");
-    // Anyone who may abort it still can.
-    expect((await call("POST", `${S}/transactions/${plain}/abort`, applier, {})).status).toBe(200);
     // The run that wrote it, from before runners asked first, is taken as the one applying it: its token may write
     // the state its apply ends with.
     const fenced = await call("POST", `${S}/transactions/${run}/fence`, ROOT_KEY, { principal: "run:old", legacy: true });
@@ -197,6 +194,41 @@ describe("an upgrade", () => {
     const commit = await call("POST", `${S}/transactions/${old}/commit`, applier, {});
     expect(commit.status, commit.text).toBe(409);
     expect(commit.json.deleted).toBe(true);
+  });
+
+  it("forgets what a state deleted before generations held, also when the delete left no record and no tombstones", async () => {
+    await mf?.dispose();
+    const dir = mkdtempSync(join(tmpdir(), "tofugraph-upgrade-"));
+    ({ mf, url } = await startServer({}, 0, dir));
+    expect((await call("POST", "/api/v1/tenants", ROOT_KEY, { name: "acme" })).status).toBe(201);
+    const applier = (await call("POST", "/api/v1/tenants/acme/keys", ROOT_KEY, { name: "applier", role: "applier" })).json.secret as string;
+    expect((await call("POST", "/acme/g", applier, stateFile(1, "a1"))).status).toBe(200);
+    expect((await call("POST", "/acme/g", applier, stateFile(2, "a2"))).status).toBe(200);
+    const S = "/api/v1/states/acme/g/default";
+    const old = (await call("POST", `${S}/transactions`, applier, {})).json.id as string;
+    expect((await call("PUT", `${S}/transactions/${old}/intent`, applier, { addresses: ["terraform_data.a"] })).status).toBe(200);
+    await mf!.dispose();
+    mf = null;
+
+    // An apply removed terraform_data.a, leaving the state with outputs only, and a server from before generations
+    // then deleted the state: that delete left no tombstone, and the history cleanup has since removed its record.
+    // The older transaction kept the tombstone the apply left.
+    onStateFile(old, (db) => {
+      db.exec("UPDATE instances SET deleted = 1, last_rev = 3, last_tx = 'applied' WHERE deleted = 0");
+      db.exec("DELETE FROM edges; DELETE FROM outputs");
+      db.exec(`UPDATE meta SET data = json_remove(json_set(data, '$.deleted', json('true'), '$.revision', 4, '$.resources', 0, '$.instances', 0), '$.generation')`);
+      db.prepare("UPDATE transactions SET created_at = ? WHERE id = ?").run(Date.now() - 401 * DAY, old);
+      db.exec("ALTER TABLE transactions DROP COLUMN generation");
+      db.exec("DROP TABLE migrations");
+    }, dir);
+
+    ({ mf, url } = await startServer({}, 0, dir));
+    // A transaction that starts the deleted state over is not held up by what the state held before.
+    const fresh = (await call("POST", `${S}/transactions`, applier, {})).json.id as string;
+    const intent = await call("PUT", `${S}/transactions/${fresh}/intent`, applier, { addresses: ["terraform_data.a"] });
+    expect(intent.status, intent.text).toBe(200);
+    const commit = await call("POST", `${S}/transactions/${old}/commit`, applier, {});
+    expect(commit.status, commit.text).toBe(409);
   });
 
   it("ends transactions older than a delete's record is kept, when nothing else tells whether the state was deleted since", async () => {

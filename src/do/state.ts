@@ -98,6 +98,11 @@ interface TxRow {
   writes: number;
   /** The number of the newest write whose state the transaction took, refused or kept; an older write is not taken. */
   state_ticket: number;
+  /**
+   * 1 for a transaction without state from before applies were marked: a run of the older server may be applying it
+   * without having said so, so it is not ended before the tenant says whether one is.
+   */
+  legacy_wait: number | null;
   [k: string]: SqlStorageValue;
 }
 
@@ -185,13 +190,11 @@ const ADDED_COLUMNS: [string, string, string][] = [
   ["transactions", "writes", "INTEGER NOT NULL DEFAULT 0"],
   ["transactions", "state_ticket", "INTEGER NOT NULL DEFAULT 0"],
   ["transactions", "recovery_key", "BLOB"],
+  ["transactions", "legacy_wait", "INTEGER"],
 ];
 
-/**
- * How long after the upgrade that started tracking applies a transaction from before it is kept from expiring: the
- * longest a pull request run's token may still be used.
- */
-const LEGACY_GRACE = 24 * 60 * 60 * 1000;
+/** How soon the tenant is asked again about a transaction from before applies were marked, when it could not answer. */
+const LEGACY_RETRY = 10 * 60 * 1000;
 
 /**
  * How many days the history keeps a finished transaction, a delete's record among them. Servers before this one kept
@@ -256,12 +259,9 @@ export class StateDO extends DurableObject<Env> {
           "holds state written before this server kept track of applies; check what it holds, then commit it or discard it",
         );
         // One without state may be in an apply that has not written its first state yet, which nothing tells this
-        // server about: it does not expire before the run's token stops working, so that the tenant can say whether
-        // the run is applying first.
-        this.sql.exec(
-          "UPDATE transactions SET expires_at = MAX(expires_at, ?) WHERE status = 'open' AND expires_at IS NOT NULL AND id NOT IN (SELECT tx_id FROM tx_state)",
-          Date.now() + LEGACY_GRACE,
-        );
+        // server about: it does not expire before the tenant says whether a run of the older server is applying it,
+        // however long that takes.
+        this.sql.exec("UPDATE transactions SET legacy_wait = 1 WHERE status = 'open' AND id NOT IN (SELECT tx_id FROM tx_state)");
       }
       // Deletes made before generations were counted. A transaction that began before the last one belongs to no
       // generation, so it can never commit and its reservations go, though the state it holds is kept for a
@@ -288,6 +288,10 @@ export class StateDO extends DurableObject<Env> {
         const cut = Math.max(last?.base_revision ?? 0, tomb === null ? 0 : tomb - 1);
         this.sql.exec("DELETE FROM reservations WHERE tx_id IN (SELECT id FROM transactions WHERE generation = -1)");
         if (last || tomb !== null) this.sql.exec("DELETE FROM instances WHERE deleted = 1 AND (last_tx = 'delete' OR last_rev <= ?)", cut);
+        // A state that is deleted now holds nothing a new transaction can conflict with, whatever the delete left
+        // behind: an older delete may have left no tombstones and no record, such as one of a state with outputs
+        // only, while tombstones of earlier applies stayed.
+        if (this.meta()?.deleted) for (const t of ["instances", "edges", "outputs"]) this.sql.exec(`DELETE FROM ${t}`);
         this.sql.exec("INSERT INTO migrations (name, at) VALUES ('generations', ?)", Date.now());
       }
     });
@@ -791,6 +795,7 @@ export class StateDO extends DurableObject<Env> {
       unsaved_sha256: null,
       writes: 0,
       state_ticket: 0,
+      legacy_wait: null,
     };
   }
 
@@ -829,11 +834,13 @@ export class StateDO extends DurableObject<Env> {
    */
   private mayUse(t: TxRow, c: Caller, change: boolean): void {
     if (c.boundTx !== null && c.boundTx !== t.id) throw new HttpError(403, "a run token can only use its own transaction");
+    // An apply run from before runners asked first never says whether it started: using its own transaction counts as
+    // applying it, unless someone else started an apply there, so that it is neither committed without state nor
+    // aborted under the run, whether the run still reports or not.
+    if (c.legacyRun && c.boundTx === t.id && t.status === "open" && t.apply_started_by === null) this.adoptLegacy(t, c.principal);
     // A run that stopped reporting may finish the apply it started, and nothing else: whether it started one is settled here, not by the orchestrator.
     if (c.recoveryOnly && t.apply_started_by !== c.principal) {
-      // A run from before runners asked first never said whether it started; it may be applying its own transaction, unless someone else started an apply in it.
-      if (c.legacyRun && c.boundTx === t.id && t.status === "open" && t.apply_started_by === null) this.adoptLegacy(t, c.principal);
-      else throw new HttpError(409, `the run stopped reporting before it started the apply of transaction ${t.id}, so it may no longer use it; nothing was applied`);
+      throw new HttpError(409, `the run stopped reporting before it started the apply of transaction ${t.id}, so it may no longer use it; nothing was applied`);
     }
     if (allows(c.role, "apply")) return;
     if (t.owner === null || t.owner !== c.principal) {
@@ -1698,6 +1705,47 @@ export class StateDO extends DurableObject<Env> {
     return t;
   }
 
+  /**
+   * Ends transaction id, which expired. One without state from before applies were marked is ended only once the
+   * tenant says that no run of the older server is applying it; when one is, it is kept for a person.
+   */
+  private async expireDue(id: string): Promise<void> {
+    const t = this.getTx(id);
+    if (t.legacy_wait && t.apply_started_by === null) {
+      let run: string | null;
+      try {
+        run = await this.legacyApplyRun(id);
+      } catch (e) {
+        console.error("asking the tenant about transaction", id, e);
+        await this.serialize(async () => {
+          const u = this.getTx(id);
+          if (u.status === "open" && u.expires_at !== null) this.sql.exec("UPDATE transactions SET expires_at = ? WHERE id = ?", Date.now() + LEGACY_RETRY, id);
+        });
+        return;
+      }
+      await this.serialize(async () => {
+        this.ctx.storage.transactionSync(() => {
+          const u = this.getTx(id);
+          if (u.status !== "open") return;
+          if (run && u.apply_started_by === null) this.adoptLegacy(u, run);
+          this.sql.exec("UPDATE transactions SET legacy_wait = NULL WHERE id = ?", id);
+        });
+        this.expireTx(id);
+      });
+      return;
+    }
+    await this.serialize(async () => this.expireTx(id));
+  }
+
+  /** Asks the tenant which apply run of the older server, run:ID, may be applying transaction id, if any. */
+  private async legacyApplyRun(id: string): Promise<string | null> {
+    const m = this.meta();
+    const name = this.ctx.id.name ?? (m ? `${m.tenant}/${m.state}/${m.workspace}` : null);
+    if (!name) throw new Error("this state object does not know its name");
+    const [tenant, state, workspace] = name.split("/") as [string, string, string];
+    return this.env.TENANT.getByName(tenant).legacyApplyRun(state, workspace, id);
+  }
+
   /** Ends an expired transaction. One that an apply may have changed is kept and marked for a person instead. */
   private expireTx(id: string): void {
     const t = this.getTx(id);
@@ -2168,7 +2216,7 @@ export class StateDO extends DurableObject<Env> {
     if (sync.sent < sync.seq) await this.updateCatalog(true);
     const now = Date.now();
     for (const t of this.sql.exec<{ id: string }>("SELECT id FROM transactions WHERE status = 'open' AND expires_at <= ?", now).toArray()) {
-      await this.serialize(async () => this.expireTx(t.id));
+      await this.expireDue(t.id);
     }
     for (const n of this.sql.exec<{ tx_id: string }>("SELECT tx_id FROM tx_notify WHERE next_at <= ?", now).toArray()) await this.notify(n.tx_id);
     const m = this.meta();

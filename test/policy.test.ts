@@ -160,8 +160,9 @@ describe("pull request settings", () => {
     await opened(5, "p5");
     const settings = (await h.api<{ config: Record<string, unknown> }>("GET", "/api/v1/tenants/acme/orchestration", h.adminKey)).body.config;
     let during: (() => Promise<void> | void) | null = null;
+    let at = "/repos/acme/infra/pulls/5/reviews";
     gh.onRequest = async (m, path) => {
-      if (during && m === "GET" && path === "/repos/acme/infra/pulls/5/reviews") {
+      if (during && m === "GET" && path === at) {
         const f = during;
         during = null;
         await f();
@@ -180,9 +181,83 @@ describe("pull request settings", () => {
     };
     await say(5, "tofugraph apply");
     await refused(5, "apply", "the tenant's settings changed while the apply was checked; comment again.");
-    gh.onRequest = () => undefined;
+    // Also when that happens while alice's access is read, before anything else is checked.
+    await say(5, "tofugraph help");
+    await until("the help on #5", async () => !gh.comment(5).includes("settings changed while"));
+    at = "/repos/acme/infra/collaborators/alice/permission";
+    const flip = async () => {
+      expect((await h.api("PUT", "/api/v1/tenants/acme/orchestration", h.adminKey, { ...settings, apply_teams: ["acme/nobody"] })).status).toBe(200);
+      expect((await h.api("PUT", "/api/v1/tenants/acme/orchestration", h.adminKey, settings)).status).toBe(200);
+    };
+    during = flip;
+    await say(5, "tofugraph apply");
+    await refused(5, "apply", "the tenant's settings changed while the apply was checked; comment again.");
     expect(gh.dispatches.length).toBe(seen);
     await close(5);
+    // And a merge, while the server reads the pull request as it is now.
+    gh.configs.set("main", ON_MERGE);
+    await opened(32, "p32");
+    const merging = gh.dispatches.length;
+    gh.configs.set("merge32", ON_MERGE);
+    Object.assign(gh.pulls.get(32)!, { state: "closed", merged: true, mergedBy: "alice", mergeCommit: "merge32" });
+    at = "/repos/acme/infra/pulls/32";
+    during = flip;
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("closed", 32));
+    await until("note on #32", async () => gh.comment(32).includes("Nothing was applied on merge: the tenant's settings changed while the merge was checked."));
+    gh.onRequest = () => undefined;
+    expect(during).toBeNull();
+    expect(gh.dispatches.length).toBe(merging);
+    gh.configs.delete("main");
+    await until("#32 released", async () => (await h.api<{ transactions: unknown[] }>("GET", "/api/v1/states/acme/app/default/transactions?status=open", h.adminKey)).body.transactions.length === 0);
+  });
+
+  it("starts an apply only if the default branch did not change while its claim was checked", async () => {
+    await opened(35, "p35");
+    const seen = gh.dispatches.length;
+    await say(35, "tofugraph apply");
+    const d = await until("the apply's dispatch", async () => gh.dispatches[seen]);
+    // The default branch adds the checks requirement while the claim reads alice's access.
+    let during: (() => void) | null = () => void gh.configs.set("main", WITH_CHECKS);
+    gh.onRequest = (m, path) => {
+      if (during && m === "GET" && path === "/repos/acme/infra/collaborators/alice/permission") {
+        const f = during;
+        during = null;
+        f();
+      }
+    };
+    try {
+      const { id, res } = await claimAs(d);
+      expect(during).toBeNull();
+      expect(res.status).toBe(403);
+      expect(((await res.json()) as { error: string }).error).toBe("how this pull request applies changed after the apply was approved; comment `tofugraph apply` again.");
+      expect((await h.runsOf(35)).find((r) => r.id === id)).toMatchObject({ status: "failed" });
+    } finally {
+      gh.onRequest = () => undefined;
+      gh.configs.delete("main");
+    }
+    await close(35);
+    // Or when another branch becomes the default meanwhile.
+    await opened(36, "p36");
+    const next = gh.dispatches.length;
+    await say(36, "tofugraph apply");
+    const d36 = await until("the apply's dispatch", async () => gh.dispatches[next]);
+    during = () => void (gh.repo.default_branch = "trunk");
+    gh.onRequest = (m, path) => {
+      if (during && m === "GET" && path === "/repos/acme/infra/collaborators/alice/permission") {
+        const f = during;
+        during = null;
+        f();
+      }
+    };
+    try {
+      const { res } = await claimAs(d36);
+      expect(during).toBeNull();
+      expect(((await res.json()) as { error: string }).error).toBe("the repository's default branch changed while the run was claimed; run the command again.");
+    } finally {
+      gh.onRequest = () => undefined;
+      gh.repo.default_branch = "main";
+    }
+    await close(36);
   });
 
   it("starts an apply only while the default branch still says how it applies", async () => {
@@ -228,6 +303,17 @@ describe("pull request settings", () => {
     await gh.webhook(h.url, "pull_request", reopen);
     await new Promise((r) => setTimeout(r, 500));
     expect((await h.runsOf(8)).find((r) => r.id === plan)).toMatchObject({ status: "succeeded" });
+    expect(gh.dispatches.length).toBe(seen + 1);
+    await close(8);
+    // Reopened again; a late event for its head notices it first, and plans again; the reopen event then changes nothing.
+    gh.pulls.get(8)!.state = "open";
+    const reopenAgain = gh.pullEvent("reopened", 8);
+    seen = gh.dispatches.length;
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("synchronize", 8));
+    const again = await planJob(seen);
+    await gh.webhook(h.url, "pull_request", reopenAgain);
+    await new Promise((r) => setTimeout(r, 500));
+    expect((await h.runsOf(8)).find((r) => r.id === again)).toMatchObject({ status: "succeeded" });
     expect(gh.dispatches.length).toBe(seen + 1);
     await close(8);
 
@@ -550,6 +636,33 @@ describe("what a command and a claim go by", () => {
     await close(29);
   });
 
+  it("does not start a plan on the runner the default branch stopped naming after it was queued", async () => {
+    h.commit("p31", "a2", "b1");
+    gh.pulls.set(31, { number: 31, sha: "p31", ref: "pr31", files: ["infra/app/main.tf"], mergeable: true, reviews: [] });
+    // The comment is the first the server hears of the pull request: its plan is queued for GitHub Actions, and the
+    // runner changes while alice's access is read.
+    let during: (() => void) | null = () => void gh.configs.set("main", TOFUGRAPH_YML + "runner: agent\n");
+    gh.onRequest = (m, path) => {
+      if (during && m === "GET" && path === "/repos/acme/infra/collaborators/alice/permission") {
+        const f = during;
+        during = null;
+        f();
+      }
+    };
+    const seen = gh.dispatches.length;
+    await say(31, "tofugraph apply");
+    const d = await until("the plan's dispatch", async () => gh.dispatches[seen]);
+    await refused(31, "apply", "");
+    gh.onRequest = () => undefined;
+    expect(during).toBeNull();
+    const { id, res } = await claimAs(d);
+    expect(res.status).toBe(403);
+    expect(((await res.json()) as { error: string }).error).toContain("now runs commands on a self-hosted agent");
+    expect((await h.runsOf(31)).find((r) => r.id === id)!.status).toBe("failed");
+    gh.configs.delete("main");
+    await close(31);
+  });
+
   it("keeps projects planned by name listed while the default branch's settings are invalid", async () => {
     h.commit("p32", "a2", "b1", TWO);
     gh.pulls.set(32, { number: 32, sha: "p32", ref: "pr32", files: ["infra/app/main.tf"], mergeable: true, reviews: [{ user: "alice", state: "APPROVED", commit: "p32" }] });
@@ -633,6 +746,40 @@ describe("what a command and a claim go by", () => {
       gh.configs.delete("main");
     }
     await close(34);
+  });
+
+  it("keeps a pull request's settings at the same head while they cannot be read", async () => {
+    gh.configs.set("main", ON_MERGE);
+    await opened(33, "p33");
+    // The default branch's file is broken for a while, and an event for the same head arrives meanwhile.
+    gh.configs.set("main", "version: 1\nbogus: true\n");
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("synchronize", 33));
+    await until("the error on #33", async () => gh.comment(33).includes("The configuration could not be read"));
+    // Nothing runs while it is broken, but its plans can still be discarded.
+    await say(33, "tofugraph plan");
+    await refused(33, "plan", "the configuration is invalid.");
+    await say(33, "tofugraph unlock");
+    await until("#33 unlocked", async () => gh.comment(33).includes("@alice discarded this pull request's plans."));
+    await until("#33 released", async () => (await h.api<{ transactions: unknown[] }>("GET", "/api/v1/states/acme/app/default/transactions?status=open", h.adminKey)).body.transactions.length === 0);
+    await close(33);
+
+    // Fixed again before the merge, with nothing read in between: the plan is applied on merge.
+    gh.configs.set("main", ON_MERGE);
+    await opened(34, "p34");
+    gh.configs.set("main", "version: 1\nbogus: true\n");
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("synchronize", 34));
+    await until("the error on #34", async () => gh.comment(34).includes("The configuration could not be read"));
+    gh.configs.set("main", ON_MERGE);
+    gh.configs.set("merge34", ON_MERGE);
+    const seen = gh.dispatches.length;
+    Object.assign(gh.pulls.get(34)!, { state: "closed", merged: true, mergedBy: "alice", mergeCommit: "merge34" });
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("closed", 34));
+    const d = await until("the apply's dispatch", async () => gh.dispatches[seen]);
+    const { res } = await claimAs(d);
+    expect(res.status).toBe(201);
+    const tx = ((await res.json()) as { run: { tx_id: string } }).run.tx_id;
+    expect((await h.api("POST", T(tx, "/abort"), h.adminKey, {})).status).toBe(200);
+    gh.configs.delete("main");
   });
 
   // Last: the server keeps the App it read for a minute.

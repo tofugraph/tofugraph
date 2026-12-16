@@ -224,6 +224,33 @@ describe("starting a run's workflow", () => {
     await close(6);
   });
 
+  it("lets a workflow that an earlier attempt started claim a plan that waits for the pull request's apply", async () => {
+    await opened(11, "d11", TWO);
+    // app2's plan: the first attempt starts the workflow and its answer is lost. GitHub refuses every attempt after
+    // it, and app's apply is approved at once: it waits for GitHub, and app2's plan, tried again, waits for it.
+    const seen = gh.dispatches.length;
+    gh.loseDispatches = 1;
+    gh.onDispatch = () => {
+      gh.onDispatch = () => undefined;
+      gh.failDispatches = 100;
+      void say(11, "tofugraph apply -p app");
+    };
+    try {
+      await say(11, "tofugraph plan -p app2");
+      const plan = await until("app2's first attempt", async () => gh.dispatches[seen]);
+      await until("the apply waiting", async () => (await h.runsOf(11)).find((r) => r.command === "apply" && r.status === "waiting"));
+      // Longer than the attempts before the plan was put to wait for the apply.
+      await sleep(2000);
+      expect((await h.runsOf(11)).find((r) => r.project === "app2" && r.command === "plan")).toMatchObject({ status: "waiting" });
+      // The workflow that the first attempt started still claims the plan.
+      await planJob(plan, "app2");
+    } finally {
+      gh.failDispatches = 0;
+      gh.onDispatch = () => undefined;
+    }
+    await close(11);
+  });
+
   it("ends an apply once the last attempt's workflow had its time, even when GitHub cannot be asked then", async () => {
     await opened(7, "d7");
     const from = gh.requests.length;
@@ -300,6 +327,33 @@ describe("starting a run's workflow", () => {
     expect((await h.runsOf(9)).find((r) => r.id === id)).toMatchObject({ status: "dispatched" });
     expect(gh.comment(9)).toContain("app2");
     await close(9);
+  });
+
+  it("does not apply a head pushed after an apply comment was first read, when the comment is tried again", async () => {
+    await opened(13, "d13");
+    let failing = true;
+    let fails = 0;
+    gh.onRequest = (m, path) => {
+      if (failing && m === "GET" && path === "/repos/acme/infra/collaborators/alice/permission") {
+        fails++;
+        throw new Error("unavailable");
+      }
+    };
+    const seen = gh.dispatches.length;
+    try {
+      await say(13, "tofugraph apply");
+      await until("the first attempt", async () => fails >= 1);
+      // A commit is pushed and approved too; the comment, tried again, plans it, and that plan succeeds.
+      h.commit("d13b", "a3", "b1");
+      Object.assign(gh.pulls.get(13)!, { sha: "d13b", reviews: [{ user: "alice", state: "APPROVED", commit: "d13b" }] });
+      await planJob(await until("the new head's plan", async () => gh.dispatches[seen], 30_000));
+    } finally {
+      failing = false;
+    }
+    await until("the refusal", async () => gh.comment(13).includes("`tofugraph apply` refused: a commit was pushed after this comment was first read at d13;"), 30_000);
+    gh.onRequest = () => undefined;
+    expect((await h.runsOf(13)).filter((r) => r.command === "apply")).toEqual([]);
+    await close(13);
   });
 
   // Last, since it restarts the server.

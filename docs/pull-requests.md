@@ -143,7 +143,11 @@ projects:
   what conditions they apply. The file at the pull request's head may only
   add requirements. A change to these settings takes effect once it is
   merged into the default branch. Projects are read from the head. While
-  the file on the default branch is invalid, nothing is planned or applied.
+  the file on the default branch is invalid, nothing is planned or applied;
+  the settings last read at the same head are kept meanwhile, so that its
+  plans stay listed and a merge after the file is fixed is still applied.
+  A plan or apply run also starts only on the runner the default branch
+  names when its job claims it.
 - A `tofugraph plan` or `tofugraph apply` comment reads the default
   branch's file again once the commenter's access was checked. Each plan
   records the settings it was planned under: the runner, apply mode and
@@ -159,7 +163,9 @@ projects:
   teams and the requirements are checked again. The claim is refused if
   that branch is no longer the default once the file is read, or if the
   pull request got a new head, or was closed or merged, while the
-  requirements were checked. A change to the
+  requirements were checked. The default branch is read again after the
+  requirements too, and the claim is refused if it changed, or if its file
+  no longer gives the settings the apply was approved under. A change to the
   tenant's settings while a comment or merge is checked refuses it, even
   if the settings were changed back.
 - On merge, the file is also read at the commit the merge made, and on the
@@ -211,7 +217,8 @@ Comment on the pull request:
 | `tofugraph unlock` | discards the pull request's plans and releases their reservations |
 | `tofugraph help` | lists the commands |
 
-Planning needs write access to the repository. Applying needs write access,
+Planning and unlocking need write access to the repository; unlocking works
+also while the settings cannot be read. Applying needs write access,
 membership of one of the tenant's `apply_teams` when it has any, and the
 apply requirements:
 
@@ -226,12 +233,18 @@ apply requirements:
   `tofugraph/plan` and `tofugraph/apply`, are left out, so a repository
   without any other CI cannot meet this requirement.
 
+An apply comment applies the head it was first read at. If handling it
+fails and it is tried again after a push, it is refused: comment again to
+apply the new head.
+
 Comments on pull requests from forks are ignored.
 
 ## What happens
 
 - **Opened, reopened or pushed:** the plans of older commits are discarded
   (never one that is being applied), and the changed projects are planned.
+  A pull request recorded as closed is planned again by whichever event
+  finds it open first, a push or a comment as much as its reopen.
 - **Plan:** the runner opens the project's transaction, plans, reserves the
   instances the plan changes, and saves the plan file on the transaction. A
   plan whose changes overlap another open plan fails and names it. A plan
@@ -241,9 +254,11 @@ Comments on pull requests from forks are ignored.
 - **Merged:** with `apply: on_merge`, the plans made at the merged commit
   are applied, if the person who merged it is a member of one of the
   tenant's `apply_teams` (when it has any) and the apply requirements are
-  met, `mergeable` aside. Otherwise the comment says why nothing was
-  applied, and the plans are discarded, as they are when a pull request is
-  closed.
+  met, `mergeable` aside, and the pull request's other plans are discarded.
+  Otherwise the comment says why nothing was applied, and the plans are
+  discarded, as they are when a pull request is closed. A close or merge
+  that cannot be handled, for example while GitHub does not answer, is
+  tried again, as every webhook delivery is.
 
 The pull request has one comment that Tofugraph keeps editing, with a row
 per project and each plan's output, and two commit statuses:
@@ -259,7 +274,9 @@ runs. A run fails when:
 
 - its workflow does not start within 15 minutes, or GitHub confirms none
   of 6 attempts to start it and no workflow claims it within 15 minutes of
-  the last;
+  the last. A workflow that any attempt started may claim the run for 15
+  minutes after the latest attempt, also while the run waits for the pull
+  request's apply, and never after;
 - it is for an agent, and no agent that covers the repository claims it
   within 15 minutes (the Worker variable `TOFUGRAPH_CLAIM_TIMEOUT_SECONDS`
   changes this). While every slot of such an agent is taken by runs in

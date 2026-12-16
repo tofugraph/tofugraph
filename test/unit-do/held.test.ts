@@ -78,7 +78,7 @@ describe("held transactions", () => {
     expect(tokenOf(t, "a1")).toBeNull();
   });
 
-  it("holds, at the upgrade, the transactions of applies that were running or had failed lately", async () => {
+  it("holds, at the upgrade, the transactions of applies that were running or had failed, however long ago", async () => {
     const t = orchDb(() => json({}, 500));
     addPull(t, 4, "s1");
     const now = Date.now();
@@ -88,7 +88,8 @@ describe("held transactions", () => {
     addRun(t, { id: "h1", number: 4, project: "net", command: "apply", status: "running", tx: "H", at: now - 40_000, protocol: null });
     t.o.adoptLegacyRuns();
     const list = JSON.parse(pullRow(t, 4).held) as { tx_id: string; why: string }[];
-    expect(list.map((h) => h.tx_id).sort()).toEqual(["F", "H"]);
+    expect(list.map((h) => h.tx_id).sort()).toEqual(["F", "G", "H"]);
+    expect(list.find((h) => h.tx_id === "G")!.why).toContain("apply run g1 was failing when the server was upgraded");
     expect(list.find((h) => h.tx_id === "F")!.why).toContain("apply run f1 was failing when the server was upgraded");
     expect(list.find((h) => h.tx_id === "H")!.why).toContain("apply run h1 was running when the server was upgraded");
     expect(tokenOf(t, "h0")).toBeNull();
