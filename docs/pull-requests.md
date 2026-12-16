@@ -381,7 +381,9 @@ still be running, so its token keeps working for its own transaction for
 workflow run completed, successfully or not, even if the settings no longer
 name its repository or workflow file. For that time the token can only
 finish the apply its run started: the state server refuses it for anything
-else, such as starting the apply, if the run had not started it. An apply
+else, such as starting the apply, if the run had not started it. So can
+the token of an apply run that a runner older than the server's run
+protocol claimed before the server was upgraded. An apply
 run from a runner older than the server's run protocol may have been
 applying without saying so first; when it stops reporting, its transaction
 is recorded as started and kept until someone commits or discards it.

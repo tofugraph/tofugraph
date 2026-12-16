@@ -38,7 +38,7 @@ describe("parseState", () => {
     for (const bad of ["1e2", "7", '"x"', "{}"]) {
       expect(() => parseState(empty.replace('"instances":[]', `"instances":${bad}`))).toThrow("resource terraform_data.a: instances must be a list");
     }
-    expect(parseState(empty.replace('"instances":[]', '"instances":null')).resources[0].instances).toEqual([]);
+    expect(parseState(empty.replace('"instances":[]', '"instances":null')).resources[0]!.instances).toEqual([]);
     expect(() => parseState(state([]).replace('"outputs":{}', '"outputs":1e2'))).toThrow("outputs must be an object");
     expect(() => parseState(state([]).replace('"outputs":{}', '"outputs":{"o":1e2}'))).toThrow('output "o" is not an object');
     // As a value, it is kept as written.

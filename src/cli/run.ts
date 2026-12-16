@@ -11,7 +11,7 @@ import { spawn } from "node:child_process";
 import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { hostname, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { sealRecovery } from "../lib/recovery";
 import { DEFAULT_WORKSPACE, type StateRef, refString, txCommand } from "../lib/names";
@@ -165,10 +165,13 @@ export class Runner {
   ): Promise<{ code: number; out: string }> {
     return new Promise((resolve, reject) => {
       const piped = capture || !!tee;
-      const child = spawn(this.bin, args, { env: this.env(txId, process.env, pinned), stdio: ["inherit", piped ? "pipe" : "inherit", tee ? "pipe" : "inherit"] });
       // While the directory is held, the hold names the binary's process too: if this process ends first, the
-      // binary may go on applying, and the directory is not taken over while it runs.
+      // binary may go on applying, and the directory is not taken over while it runs. Before the binary starts, the
+      // hold says one is starting, which is never taken over: should this process end before it names the binary's
+      // process, no other apply starts while that one may run.
       const hold = this.held?.hold;
+      hold?.starting();
+      const child = spawn(this.bin, args, { env: this.env(txId, process.env, pinned), stdio: ["inherit", piped ? "pipe" : "inherit", tee ? "pipe" : "inherit"] });
       hold?.child(child.pid);
       const chunks: Buffer[] = [];
       child.stdout?.on("data", (c: Buffer) => {
@@ -213,26 +216,36 @@ export class Runner {
     }
     let tx = txId ? await this.client.json<Tx>("GET", this.txPath(txId)) : await this.client.json<Tx>("POST", `${apiStatePath(this.state)}/transactions`);
     let showJson: string;
+    // The plan is made, shown and hashed in a directory of its own next to planPath, and moved into place only once
+    // it is bound to the transaction: another plan into the same path meanwhile cannot mix its file with this one's.
+    let work: string | null = null;
     try {
+      work = mkdtempSync(join(dirname(resolve(planPath)), ".tofugraph-plan-"));
+      const own = join(work, "plan.tfplan");
       // With -detailed-exitcode, 0 means no changes and 2 means changes.
-      const planned = await this.exec(tx.id, ["plan", "-input=false", "-detailed-exitcode", ...(tee ? ["-no-color"] : []), `-out=${planPath}`, ...extra], false, tee, [0, 2]);
+      const planned = await this.exec(tx.id, ["plan", "-input=false", "-detailed-exitcode", ...(tee ? ["-no-color"] : []), `-out=${own}`, ...extra], false, tee, [0, 2]);
       const hasChanges = planned.code === 2;
-      showJson = await this.run(tx.id, ["show", "-json", planPath], true);
+      showJson = await this.run(tx.id, ["show", "-json", own], true);
       const keys = plannedChanges(showJson);
       try {
         // The plan file is bound to the transaction with its digest: only this plan can be applied in it.
-        tx = await this.client.json<Tx>("PUT", this.txPath(tx.id, "/intent"), { addresses: keys, plan_sha256: fileSha256(planPath) });
+        tx = await this.client.json<Tx>("PUT", this.txPath(tx.id, "/intent"), { addresses: keys, plan_sha256: fileSha256(own) });
       } catch (e) {
         if (e instanceof ApiError && e.status === 409) throw new Error(`the plan conflicts with other changes to this state; nothing was applied:\n${e.message}`);
         throw e;
       }
       const pf: PlanFile = { tx_id: tx.id, state: this.state, url: this.client.url };
-      writeFileSync(sidecar(planPath), JSON.stringify(pf, null, 2) + "\n", { mode: 0o600 });
+      writeFileSync(sidecar(own), JSON.stringify(pf, null, 2) + "\n", { mode: 0o600 });
+      // A plan and a sidecar of two different plans are refused when applied: the server checks the plan's digest.
+      renameSync(own, planPath);
+      renameSync(sidecar(own), sidecar(planPath));
       this.log(`\ntofugraph: transaction ${tx.id} reserves ${keys.length} planned changes on ${refString(this.state)}.`);
       return { ...tx, showJson, hasChanges };
     } catch (e) {
       await this.abort(tx.id);
       throw e;
+    } finally {
+      if (work) rmSync(work, { recursive: true, force: true });
     }
   }
 
@@ -518,20 +531,26 @@ export const APPLY_LOCK = ".tofugraph-apply.lock";
 export interface DirHold {
   /** Gives the directory back. */
   release(): void;
+  /** Records in the hold that the apply's binary is starting; throws if it cannot. */
+  starting(): void;
   /** Names the process of the binary the apply runs, or none once it ended, in the hold. */
   child(pid: number | undefined): void;
 }
+
+/** What a hold names for a binary that is starting: no process to check, so the hold is never taken over. */
+const STARTING = "starting";
 
 /**
  * Holds the working directory for one apply, and returns the hold. OpenTofu and Terraform write a state that the
  * backend refused to errored.tfstate there, and an apply sends the one it finds to its own transaction: two applies
  * at once in one directory could send one's state to the other's transaction. A hold left by a process on this
- * machine that is no longer running, and whose binary is not running either, is taken over.
+ * machine that is no longer running, and whose binary is not running either, is taken over; one that says its
+ * binary was starting is not, since that binary's process is not known.
  */
 export function lockApplyDir(txId: string | null): DirHold {
   const file = resolve(APPLY_LOCK);
   const host = hostname();
-  const mine: { pid: number; host: string; tx: string | null; token: string; at: string; child?: number } = {
+  const mine: { pid: number; host: string; tx: string | null; token: string; at: string; child?: number | typeof STARTING } = {
     pid: process.pid,
     host,
     tx: txId,
@@ -541,6 +560,17 @@ export function lockApplyDir(txId: string | null): DirHold {
   const owned = () => {
     try {
       return (JSON.parse(readFileSync(file, "utf8")) as { token?: string }).token === mine.token;
+    } catch {
+      return false;
+    }
+  };
+  // Replaced whole, so that a reader never sees it half written.
+  const write = (): boolean => {
+    const next = `${file}.${mine.token}`;
+    try {
+      writeFileSync(next, JSON.stringify(mine) + "\n", { mode: 0o600 });
+      renameSync(next, file);
+      return true;
     } catch {
       return false;
     }
@@ -556,18 +586,17 @@ export function lockApplyDir(txId: string | null): DirHold {
             /* already gone */
           }
         },
+        starting: () => {
+          mine.child = STARTING;
+          if (!owned() || !write()) {
+            throw new Error(`could not record in ${file} that the apply's binary is starting; nothing was applied`);
+          }
+        },
         child: (pid) => {
           if (pid === undefined) delete mine.child;
           else mine.child = pid;
-          // Replaced whole, so that a reader never sees it half written.
-          const next = `${file}.${mine.token}`;
-          try {
-            if (!owned()) return;
-            writeFileSync(next, JSON.stringify(mine) + "\n", { mode: 0o600 });
-            renameSync(next, file);
-          } catch {
-            /* the hold still names this process */
-          }
+          // A hold that still says the binary is starting is not taken over, so a failure here leaves it safe.
+          if (owned()) write();
         },
       };
     } catch (e) {

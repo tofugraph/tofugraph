@@ -2683,10 +2683,11 @@ export class Orchestrator {
       states: [p.state],
       workspace: p.workspace,
       tx: r.tx_id,
-      // A run that stopped reporting may only finish an apply it started; the state object checks which. An apply run
-      // from before runners asked first never says whether it started, so the state object takes it as applying its own
-      // transaction once it uses it, also while it still reports.
-      ...(r.status === "failed" ? { recoveryOnly: true } : {}),
+      // A run that stopped reporting may only finish an apply it started; the state object checks which. So may an
+      // apply run whose runner is older than the server takes, claimed before the server was upgraded: it does not keep
+      // what the server needs of an apply. An apply run from before runners asked first never says whether it started,
+      // so the state object takes it as applying its own transaction once it uses it, also while it still reports.
+      ...(r.status === "failed" || (r.command === "apply" && r.protocol !== null && !compatible(r.protocol)) ? { recoveryOnly: true } : {}),
       ...(r.protocol === null && r.command === "apply" ? { legacyRun: true } : {}),
     };
   }

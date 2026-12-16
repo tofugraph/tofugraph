@@ -56,6 +56,25 @@ describe("the working directory of an apply", () => {
     expect(JSON.parse(readFileSync(APPLY_LOCK, "utf8")).tx).toBe("GONE");
   });
 
+  it("is not taken over from an ended apply whose binary was starting, since that binary's process is not known", async () => {
+    const ended = spawnSync(process.execPath, ["-e", "process.exit(0)"]).pid!;
+    hold({ pid: ended, host: hostname(), tx: "GONE", child: "starting" });
+    await expect(runner().apply(join(dir, "p.tfplan"), "MINE", [])).rejects.toThrow(/another tofugraph apply of transaction GONE/);
+    expect(JSON.parse(readFileSync(APPLY_LOCK, "utf8"))).toMatchObject({ tx: "GONE", child: "starting" });
+  });
+
+  it("does not start the binary when the hold cannot say that it is starting", async () => {
+    writeFileSync("bin.sh", "#!/bin/sh\ntouch ran\n");
+    chmodSync("bin.sh", 0o755);
+    const r = runner(resolve("bin.sh"));
+    const mine = lockApplyDir("MINE");
+    (r as unknown as { held: unknown }).held = { dir: process.cwd(), hold: mine };
+    // Someone deleted the hold and another apply took the directory.
+    hold({ pid: process.pid, host: hostname(), tx: "OTHER", token: "theirs" });
+    await expect(r.run("MINE", ["apply"])).rejects.toThrow(/could not record in .* that the apply's binary is starting; nothing was applied/);
+    expect(existsSync("ran")).toBe(false);
+  });
+
   it("names the binary's process in the hold while it runs", async () => {
     // The binary records its process id and the hold as it finds it.
     writeFileSync("bin.sh", `#!/bin/sh\necho $$ > pid.txt\ncat ${APPLY_LOCK} > seen.json\n`);

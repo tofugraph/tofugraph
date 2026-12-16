@@ -86,12 +86,17 @@ wrote: move it somewhere safe first. It also holds the directory while it
 applies, in the file `.tofugraph-apply.lock`, and refuses to start while
 another apply holds it, since one apply would send the `errored.tfstate`
 of the other to its own transaction. The hold names the apply's process
-and, while it runs, the OpenTofu or Terraform process it started. A hold
-left on the same machine by processes that are no longer running is taken
-over, by one apply only when several find it at once; delete the file if
-no apply is running on another machine that shares the directory. It
+and, while it runs, the OpenTofu or Terraform process it started; before
+that process starts, the hold says that it is starting, and the apply does
+not start it if the hold cannot say so. A hold left on the same machine by
+processes that are no longer running is taken over, by one apply only when
+several find it at once, but not one that says its OpenTofu or Terraform
+process was starting; delete the file if no apply is running. It
 applies a copy of the saved plan that it reads once, so the plan it checks
-is the plan it applies even if the file is replaced meanwhile. It applies a saved plan only at the
+is the plan it applies even if the file is replaced meanwhile. `tofugraph
+plan` likewise makes, shows and hashes the plan in a directory of its own
+next to the path it was given, and moves it there once its changes are
+reserved, so two plans into one path do not mix. It applies a saved plan only at the
 state the plan was made for: the backend addresses in the plan must be that
 state's (for the default workspace, either `/TENANT/STATE` or
 `/TENANT/STATE/default`), and the apply is pointed at them whatever

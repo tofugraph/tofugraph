@@ -305,7 +305,7 @@ describe("an apply that stops sending heartbeats", () => {
       stub.fetch(`http://state/api/transactions/${tx}/applying`, { method: "POST", headers: as(principal, recoveryOnly), body: "{}" });
     const refused = await start("run:quiet", true);
     expect(refused.status).toBe(409);
-    expect(await refused.text()).toContain("stopped reporting before it started the apply");
+    expect(await refused.text()).toContain("did not start the apply of transaction");
     // Nor may it read the transaction, its intent or its log.
     expect((await stub.fetch(`http://state/api/transactions/${tx}`, { headers: as("run:quiet", true) })).status).toBe(409);
     expect((await start("run:quiet", false)).status).toBe(200);

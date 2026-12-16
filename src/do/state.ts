@@ -858,9 +858,13 @@ export class StateDO extends DurableObject<Env> {
     // applying it, unless someone else started an apply there, so that it is neither committed without state nor
     // aborted under the run, whether the run still reports or not.
     if (c.legacyRun && c.boundTx === t.id && t.status === "open" && t.apply_started_by === null) this.adoptLegacy(t, c.principal);
-    // A run that stopped reporting may finish the apply it started, and nothing else: whether it started one is settled here, not by the orchestrator.
+    // A run that stopped reporting, or whose runner is older than the server, may finish the apply it started, and
+    // nothing else: whether it started one is settled here, not by the orchestrator.
     if (c.recoveryOnly && t.apply_started_by !== c.principal) {
-      throw new HttpError(409, `the run stopped reporting before it started the apply of transaction ${t.id}, so it may no longer use it; nothing was applied`);
+      throw new HttpError(
+        409,
+        `the run may only finish an apply it started, and did not start the apply of transaction ${t.id}: it stopped reporting first, or its runner is older than the server; nothing was applied`,
+      );
     }
     if (allows(c.role, "apply")) return;
     if (t.owner === null || t.owner !== c.principal) {
