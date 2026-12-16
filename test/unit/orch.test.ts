@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parseCommand } from "../../src/lib/orch/commands";
-import { ConfigError, DEFAULT_CENTRAL, globRegex, parseCentral, parseRepoConfig, projectMatches } from "../../src/lib/orch/config";
+import { ConfigError, DEFAULT_CENTRAL, globRegex, parseCentral, parseRepoConfig, projectMatches, repoStateGlobs } from "../../src/lib/orch/config";
 import { renderComment, statuses, tail, type ProjectView } from "../../src/lib/orch/render";
 
 describe("repository config", () => {
@@ -54,6 +54,25 @@ projects:
     expect(() => parseCentral({ require: ["nothing"] })).toThrow(/unknown requirement/);
     expect(() => parseCentral({ workflow: "../x.yml" })).toThrow(/workflow/);
     expect(() => parseCentral({ colour: 1 })).toThrow(/unknown setting/);
+  });
+
+  it("limits apply modes and maps repositories to states", () => {
+    const onMerge = parseCentral({ apply_modes: ["on_merge"] });
+    expect(onMerge.apply).toBe("on_merge");
+    expect(() => parseRepoConfig("projects: [{dir: a, state: s}]\napply: before_merge", onMerge)).toThrow(/apply before_merge is not allowed in this tenant/);
+    expect(() => parseCentral({ apply_modes: [] })).toThrow(/apply_modes/);
+    expect(() => parseCentral({ apply_modes: ["later"] })).toThrow(/apply_modes/);
+    expect(() => parseCentral({ apply: "on_merge", apply_modes: ["before_merge"] })).toThrow(/apply must be one of apply_modes/);
+
+    const c = parseCentral({ repo_states: { "acme/net": ["network-*"], "acme/*": ["shared"], "Other/App": ["app"] } });
+    expect(repoStateGlobs(c, "acme/net")).toEqual(["network-*", "shared"]);
+    expect(repoStateGlobs(c, "acme/web")).toEqual(["shared"]);
+    expect(repoStateGlobs(c, "other/app")).toEqual(["app"]);
+    expect(repoStateGlobs(c, "else/where")).toBeNull();
+    expect(repoStateGlobs(DEFAULT_CENTRAL, "acme/net")).toBeNull();
+    expect(() => parseCentral({ repo_states: ["acme/*"] })).toThrow(/repo_states must map/);
+    expect(() => parseCentral({ repo_states: { "acme/*": [] } })).toThrow(/at least one state glob/);
+    expect(() => parseCentral({ repo_states: { "acme/*": "app" } })).toThrow(/list of strings/);
   });
 
   it("compiles globs", () => {

@@ -11,6 +11,7 @@ import { handleGitHub } from "./github";
 import { githubUrls, TokenError, verifyActionsToken } from "./lib/github";
 import { workflowFile } from "./lib/orch/workflow";
 import type { AgentInfo } from "./do/orchestrator";
+import type { KeyInfo } from "./do/tenant";
 
 export { StateDO } from "./do/state";
 export { TenantDO } from "./do/tenant";
@@ -130,8 +131,24 @@ function needOwnRun(p: Principal, parts: readonly string[]): void {
   throw new HttpError(403, "a run token can only report on its own run and use its own transaction");
 }
 
-function needRootAdmin(p: Principal): void {
-  if (p.tenant !== "*" || p.role !== "admin") throw new HttpError(403, "this endpoint needs an admin key for all tenants");
+/** Creating tenants and admin keys, and setting up the GitHub App, need the root key. */
+function needRoot(p: Principal): void {
+  if (p.id !== "root") throw new HttpError(403, "this endpoint needs the root key");
+}
+
+/** Tenant-wide settings reach every state, so a key limited to some states cannot use them. */
+function needAllStates(p: Principal, what: string): void {
+  if (p.states) throw new HttpError(403, `this API key is limited to some states, so it cannot ${what}`);
+}
+
+/**
+ * Whether a key with these states stays within a scope of state globs: each
+ * of its globs is one of the scope's, or a plain state name that one of the
+ * scope's globs matches.
+ */
+function withinStates(scope: readonly string[], states: readonly string[] | null): boolean {
+  if (states === null || states.length === 0) return false;
+  return states.every((g) => scope.includes(g) || (!/[*?]/.test(g) && scope.some((s) => globMatch(s, g))));
 }
 
 async function tenantExists(env: Env, p: Principal, tenant: string): Promise<void> {
@@ -225,7 +242,8 @@ async function backend(req: Request, url: URL, env: Env, p: Principal, txId: str
   }
   if (txId) headers.set("x-tg-tx", txId);
   const read = op === "get" || op === "getlock";
-  return stateStub(env, ref).fetch(new Request(target, { method: m === "HEAD" ? "HEAD" : read ? "GET" : "POST", headers, body: read ? null : req.body }));
+  const res = await stateStub(env, ref).fetch(new Request(target, { method: m === "HEAD" ? "HEAD" : read ? "GET" : "POST", headers, body: read ? null : req.body }));
+  return res;
 }
 
 function stateStub(env: Env, ref: StateRef) {
@@ -291,28 +309,33 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
       return json({ tenants: await root.listTenants() });
     }
     if (m === "POST") {
-      needRootAdmin(p);
+      needRoot(p);
       const body = await readJson<{ name?: string }>(req);
       const r = await root.createTenant(String(body.name ?? ""), actor);
       return "error" in r ? error(r.status, r.error) : json(r, 201);
     }
   }
   if (parts[0] === "github" && parts.length === 1 && m === "GET") {
-    needRootAdmin(p);
+    needRoot(p);
     const app = await root.gitHubApp();
     return json({ app: app && { app_id: app.app_id, slug: app.slug, owner: app.owner, html_url: app.html_url, public_url: app.public_url }, installations: await root.listInstallations() });
   }
   if (parts[0] === "github" && parts[1] === "setup" && parts.length === 2 && m === "POST") {
-    needRootAdmin(p);
-    const body = await readJson<{ org?: string; name?: string; public?: boolean }>(req);
+    needRoot(p);
+    const body = await readJson<{ org?: string; name?: string; public?: boolean; replace?: boolean }>(req);
     const name = String(body.name ?? "");
+    const cur = await root.gitHubApp();
+    // A new App does not have the installations of the old one, so replacing it unlinks them all.
+    if (cur && body.replace !== true) {
+      return error(409, `the GitHub App ${cur.slug} is already set up; replacing it unlinks every installation, which must then be installed and linked again: pass replace (tofugraph github setup --replace)`);
+    }
     if (!/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,33}$/.test(name)) return error(400, "name must be 1 to 34 letters, digits, spaces, '.', '-' and '_'");
     if (body.org !== undefined && (typeof body.org !== "string" || !/^[A-Za-z0-9-]{1,39}$/.test(body.org))) return error(400, "org is not a GitHub organization name");
-    const ticket = await root.createTicket("setup", { public_url: url.origin, name, org: body.org ?? null, public: !!body.public, actor });
+    const ticket = await root.createTicket("setup", { public_url: url.origin, name, org: body.org ?? null, public: !!body.public, actor, replace: cur ? cur.app_id : null });
     return json({ url: `${url.origin}/github/setup?ticket=${encodeURIComponent(ticket)}` }, 201);
   }
   if (parts[0] === "admin-keys") {
-    needRootAdmin(p);
+    needRoot(p);
     if (parts.length === 1 && m === "GET") return json({ keys: await root.listAdminKeys() });
     if (parts.length === 1 && m === "POST") {
       const body = await readJson<{ name?: string }>(req);
@@ -334,28 +357,44 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
     if (what === "keys") {
       need(p, "admin", tenant);
       await tenantExists(env, p, tenant);
-      if (parts.length === 3 && m === "GET") return json({ keys: await t.listKeys() });
+      // A key limited to some states sees and manages only keys limited to states within its own.
+      const scope = p.states;
+      const manages = (k: KeyInfo) => !scope || (k.role !== "agent" && withinStates(scope, k.states));
+      if (parts.length === 3 && m === "GET") return json({ keys: (await t.listKeys()).filter(manages) });
       if (parts.length === 3 && m === "POST") {
         const body = await readJson<{ name?: string; role?: string; states?: string[] | null; repos?: string[] | null }>(req);
+        if (scope && (body.role === "agent" || !Array.isArray(body.states) || !withinStates(scope, body.states))) {
+          return error(403, `this API key is limited to states ${scope.join(", ")}, so it can only create keys limited to those states (the same globs, or state names they match), and no agent keys`);
+        }
         const r = await t.createKey(String(body.name ?? ""), String(body.role ?? ""), body.states ?? null, actor, body.repos ?? null);
         return "error" in r ? error(400, r.error) : json(r, 201);
       }
       if (parts.length === 4 && m === "DELETE") {
+        const id = parts[3]!;
+        if (scope) {
+          const k = (await t.listKeys()).find((k) => k.id === id);
+          if (!k) return error(404, "no such key");
+          if (!manages(k)) return error(403, "this API key is limited to some states, so it can only delete keys limited to states within its own");
+        }
         cache.clear();
-        return (await t.deleteKey(parts[3]!, actor)) ? new Response(null, { status: 204 }) : error(404, "no such key");
+        return (await t.deleteKey(id, actor)) ? new Response(null, { status: 204 }) : error(404, "no such key");
       }
     }
     if (what === "agents" && parts.length === 3 && m === "GET") {
       need(p, "read", tenant);
+      needAllStates(p, "list the tenant's agents");
       return json({ agents: await t.listAgents() });
     }
     if (what === "orchestration" && parts.length === 3) {
       if (m === "GET") {
         need(p, "read", tenant);
+        // The settings name the states each repository may use, which a key limited to some states does not see.
+        needAllStates(p, "read the tenant's pull request settings");
         return json({ config: await t.orchestrationConfig() });
       }
       if (m === "PUT") {
         need(p, "admin", tenant);
+        needAllStates(p, "change the tenant's pull request settings");
         await tenantExists(env, p, tenant);
         const r = await t.setOrchestrationConfig(await readJson(req), actor);
         return "error" in r ? error(400, r.error) : json({ config: r });
@@ -366,16 +405,24 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
       await tenantExists(env, p, tenant);
       const app = await root.gitHubApp();
       if (parts.length === 3 && m === "GET") {
+        // The installations cover the tenant's repositories, whatever states they use.
+        needAllStates(p, "read the tenant's GitHub installations");
         return json({ app: app && { slug: app.slug, owner: app.owner, html_url: app.html_url }, installations: await root.listInstallations(tenant) });
       }
       if (parts[3] === "install" && parts.length === 4 && m === "POST") {
+        needAllStates(p, "install the GitHub App for the tenant");
         if (!app) return error(409, "no GitHub App is set up; run tofugraph github setup with the root key");
+        if (!app.client_id || !app.client_secret) {
+          return error(409, `the GitHub App ${app.slug} was created without the sign-in that confirms who links an installation; replace it with tofugraph github setup --replace, using the root key`);
+        }
         const body = await readJson<{ account?: string }>(req);
         if (typeof body.account !== "string" || !/^[A-Za-z0-9-]{1,39}$/.test(body.account)) return error(400, "account must be the GitHub user or organization to install the App on");
-        const ticket = await root.createTicket("install", { tenant, actor, account: body.account });
+        // The link is for this App: one that replaces it does not take it.
+        const ticket = await root.createTicket("install", { tenant, actor, account: body.account, app_id: app.app_id });
         return json({ url: `${githubUrls(env).web}/apps/${encodeURIComponent(app.slug)}/installations/new?state=${encodeURIComponent(ticket)}` }, 201);
       }
       if (parts[3] === "workflow" && parts.length === 4 && m === "GET") {
+        needAllStates(p, "read the tenant's workflow file");
         if (!app) return error(409, "no GitHub App is set up; run tofugraph github setup with the root key");
         const cfg = await t.orchestrationConfig();
         return json({ path: `.github/workflows/${cfg.workflow}`, content: workflowFile(app.public_url, VERSION, __RUNNER_SHA256__) });
@@ -386,12 +433,14 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
       if (!id && m === "GET") {
         need(p, "read", tenant);
         const pr = q.get("pr");
-        return json({ runs: await t.listRuns({ repo: q.get("repo"), number: pr ? intParam(pr, "pr") : undefined, limit: Math.min(intParam(q.get("limit"), "limit", 50)!, 500) }) });
+        const limit = Math.min(intParam(q.get("limit"), "limit", 50)!, 500);
+        return json({ runs: await t.listRuns({ repo: q.get("repo"), number: pr ? intParam(pr, "pr") : undefined, limit, states: p.states ?? null }) });
       }
       if (id && parts.length === 4 && m === "GET") {
         need(p, "read", tenant);
         const r = await t.getRun(id);
-        return r ? json(r) : error(404, "no such run");
+        // A key limited to some states sees only the runs of those states.
+        return r && canReach(p, tenant, r.state) ? json(r) : error(404, "no such run");
       }
       if (id && parts.length === 5 && m === "POST" && (parts[4] === "heartbeat" || parts[4] === "report")) {
         if (p.id !== `run:${id}` || p.tenant !== tenant) throw new HttpError(403, "only the run's own token can do this");
@@ -402,10 +451,12 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
     if (what === "retention" && parts.length === 3) {
       if (m === "GET") {
         need(p, "read", tenant);
+        needAllStates(p, "read the tenant's retention policy");
         return json({ policy: await t.retention() });
       }
       if (m === "PUT") {
         need(p, "admin", tenant);
+        needAllStates(p, "change the tenant's retention policy");
         await tenantExists(env, p, tenant);
         const r = await t.setRetention(await readJson(req), actor);
         return "error" in r ? error(400, r.error) : json(r);
@@ -418,6 +469,7 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
     }
     if (what === "audit" && parts.length === 3 && m === "GET") {
       need(p, "admin", tenant);
+      needAllStates(p, "read the tenant's audit log");
       return json(await t.listAudit(Math.min(intParam(q.get("limit"), "limit", 100)!, 1000), intParam(q.get("before"), "before")));
     }
     if (what === "resources" && parts.length === 3 && m === "GET") {

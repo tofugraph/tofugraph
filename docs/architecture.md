@@ -53,6 +53,9 @@ further coordination. Its tables:
   `tx_plan` (saved plan files of open transactions, optionally encrypted).
 
 A daily alarm expires old transactions and applies the retention policy.
+Audited actions on the state go into an `audit_outbox` table in the same
+transaction as the change, and are sent to the tenant's audit log; the alarm
+sends again what could not be sent.
 A transaction that an apply may have changed is never expired or aborted
 on its own; it is kept open and marked for a person.
 

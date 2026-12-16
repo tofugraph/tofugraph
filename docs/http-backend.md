@@ -33,6 +33,12 @@ export TF_HTTP_PASSWORD=tgk_acme_...
 role, locking it the planner role, and writing it the applier role. Deleting
 a state needs the admin role.
 
+The key that took a lock can release it with the planner role, also with
+`tofu force-unlock`. Releasing a lock that another key took needs the
+applier role and is recorded in the tenant's audit log, as is deleting a
+state. A lock taken before the server recorded who took it counts as
+another key's.
+
 ## Requests
 
 | Method | Path | Does |

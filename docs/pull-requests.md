@@ -27,8 +27,30 @@ Both run the same code, and a run is claimed by exactly one of them.
    tofugraph github setup --name tofugraph-acme [--org acme] [--public]
    ```
 
-   The App's private key and webhook secret are stored in the deployment's
-   Durable Objects, encrypted when `TOFUGRAPH_ENCRYPTION_KEY` is set. Use
+   A server has one App. Running setup again with `--replace` replaces it:
+   the new App has none of the old one's installations, so each must be
+   installed and linked again. An App made before Tofugraph kept its OAuth
+   client cannot confirm who links an installation, and must be replaced
+   before new installations can be linked. To replace it:
+
+   1. Note what is linked: `tofugraph github status --tenant NAME` for each
+      tenant lists its installations.
+   2. Run `tofugraph github setup --replace` with a new `--name`, since the
+      old App keeps its name until it is deleted. From then on, the old
+      App's webhooks are refused and pull requests are not planned or
+      applied until their installation is linked again; links that
+      `github install` made for the old App stop working.
+   3. For each installation, run `tofugraph github install` again with a
+      tenant admin key, open the link, and install the new App on the same
+      repositories.
+   4. Check with `tofugraph github status` that every installation is
+      listed again, then comment `tofugraph plan` on open pull requests.
+   5. Delete the old App on GitHub, under Settings, Developer settings,
+      GitHub Apps, so that it no longer has access to the repositories.
+
+   The App's private key, webhook secret and OAuth client secret are
+   stored in the deployment's Durable Objects, encrypted when
+   `TOFUGRAPH_ENCRYPTION_KEY` is set. Use
    `--public` when tenants install the App in more than one GitHub account.
 
 2. **Install it for a tenant** with a tenant admin key, and pick the
@@ -38,9 +60,18 @@ Both run the same code, and a run is claimed by exactly one of them.
    tofugraph github install --tenant acme --account acme
    ```
 
-   The link only links an installation on the named account. Each
-   installation belongs to one tenant. `tofugraph github status` shows
-   them.
+   After the installation, GitHub asks you to sign in with the App, and
+   Tofugraph shows the account and the tenant and asks you to confirm the
+   link. The installation is linked only if it is on the named account and
+   you administer that account: it is your own, or you are an owner of the
+   organization. The sign-in and the confirmation must happen in the
+   browser that opened the link, within 10 minutes. Each installation
+   belongs to one tenant. `tofugraph github status` shows them.
+
+   Then say which repositories may run, and on which states: nothing runs
+   until the tenant's `repos` setting names one repository, or its
+   `repo_states` setting names the states of each (see
+   [Tenant settings](#tenant-settings)).
 
 3. **Add the workflow** to each repository's default branch, or set up an
    [agent](#self-hosted-agents) instead:
@@ -100,10 +131,69 @@ projects:
   "**/*.tofu"]`.
 - `name` defaults to `dir`. `autoplan: false` plans only on request.
 - `runner` picks the executor for every project of the repository; the
-  default is the tenant's `runner` setting. It is read from the file on the
+  default is the tenant's `runner` setting.
+- `runner`, `apply` and `require` are read from the file on the
   repository's default branch, whatever the pull request's head or base, so
-  a pull request cannot move its own runs to another executor; a change to
-  `runner` takes effect once it is merged into the default branch.
+  a pull request cannot change how its own runs execute, or when and under
+  what conditions they apply. The file at the pull request's head may only
+  add requirements. A change to these settings takes effect once it is
+  merged into the default branch. Projects are read from the head. While
+  the file on the default branch is invalid, nothing is planned or applied;
+  the settings last read at the same head are kept meanwhile, so that its
+  plans stay listed and a merge after the file is fixed is still applied.
+  A plan or apply run also starts only on the runner the default branch
+  names when its job claims it.
+- A `tofugraph plan` or `tofugraph apply` comment reads the default
+  branch's file again once the commenter's access was checked. Each plan
+  records the settings it was planned under: the runner, apply mode and
+  requirements from the default branch, and the tenant's `require`,
+  `apply_teams`, `apply_modes` and `runners`. A requirement the default
+  branch drops changes them too, even when the head still names it.
+  A plan applies, by comment or on merge, only while these are unchanged;
+  otherwise it must be planned again. An apply run starts only while they
+  are the ones its apply was approved under, so a requirement or apply
+  team added after the approval stops it. When a runner claims an apply,
+  the default branch's file is read again for this, on the branch the
+  claim checked the workflow on; the claim is refused if that branch is no
+  longer the default once the file is read. A change to the
+  tenant's settings while a comment or merge is checked refuses it, even
+  if the settings were changed back.
+- On merge, the file is also read at the commit the merge made, and on the
+  default branch as it is now, whatever branch the pull request was merged
+  into: each must still say `apply: on_merge` with the runner the plans ran
+  on, and their requirements are added to those read before the merge.
+  This catches a change to the default branch that the server did not see
+  while the pull request was open. A plan made before the default branch
+  changed its runner, apply mode or requirements is not applied on merge,
+  and is discarded.
+- The `checks` requirement reads every commit status and check run of the
+  head commit, up to 1,000 of each, and fails when there are more. Only
+  statuses named `tofugraph/plan` and `tofugraph/apply` that the App set
+  itself, or that an App it replaced set, are left out, before the newest
+  status of each name is taken, so a newer one the App set cannot hide
+  another producer's. Apps replaced by a server older than this are not
+  known; a status they left on a commit counts as a check.
+- When it applies, a pull request's projects must still be on states that
+  `states` and `repo_states` allow. Each run is checked against `repos`,
+  `states` and `repo_states` again when it is dispatched and when a runner
+  claims it. Deliveries that arrive late cannot move a pull request back to
+  an older commit: the pull request is read from GitHub as it is now. A
+  late reopen does not discard plans made since the pull request was
+  reopened, a late close of a pull request that was reopened and merged
+  since is taken for the merge, and each close or merge is handled once.
+  An apply is refused if the pull request's head moved while it was
+  checked, and a comment is dropped if the head moves while the comment
+  reads the settings of a new head. A late event for the current head
+  keeps a project planned by name listed, and so does a time when the
+  settings cannot be read.
+- Workflows are started on, and claimed from, the default branch as GitHub
+  names it when the run starts and when it is claimed, not as a webhook
+  named it. A claim checks the App, its installation and the tenant's
+  settings again last, just before it issues the run's token; a change to
+  the tenant's settings from when the claim began, the workflow file
+  among them, refuses it. A run is bound to the App as the server's root
+  holds it when the run is dispatched, so a run dispatched right after the
+  App was replaced is claimed under the new App.
 - A repository without `.tofugraph.yml` is ignored.
 
 ## Commands
@@ -117,7 +207,8 @@ Comment on the pull request:
 | `tofugraph unlock` | discards the pull request's plans and releases their reservations |
 | `tofugraph help` | lists the commands |
 
-Planning needs write access to the repository. Applying needs write access,
+Planning and unlocking need write access to the repository; unlocking works
+also while the settings cannot be read. Applying needs write access,
 membership of one of the tenant's `apply_teams` when it has any, and the
 apply requirements:
 
@@ -125,7 +216,9 @@ apply requirements:
   change request, both counted only from reviewers with write access to the
   repository. An approval of an earlier commit does not count, so a push
   after the approval needs a new one.
-- `mergeable`: no merge conflicts.
+- `mergeable`: no merge conflicts. A comment apply reads the pull request
+  once more just before it starts, and is refused if GitHub found conflicts
+  meanwhile, or is working them out again.
 - `checks`: every other commit status and check run passed. Tofugraph's own
   statuses are left out.
 
@@ -135,6 +228,8 @@ Comments on pull requests from forks are ignored.
 
 - **Opened, reopened or pushed:** the plans of older commits are discarded
   (never one that is being applied), and the changed projects are planned.
+  A pull request recorded as closed is planned again by whichever event
+  finds it open first, a push or a comment as much as its reopen.
 - **Plan:** the runner opens the project's transaction, plans, reserves the
   instances the plan changes, and saves the plan file on the transaction. A
   plan whose changes overlap another open plan fails and names it. A plan
@@ -142,15 +237,34 @@ Comments on pull requests from forks are ignored.
 - **Apply:** the runner downloads the saved plan, applies it, and commits
   the transaction, which merges the changed instances into the latest state.
 - **Merged:** with `apply: on_merge`, the plans made at the merged commit
-  are applied, and the pull request's other plans are discarded. Otherwise,
-  and when closed, the plans are discarded.
+  are applied, if the person who merged it is a member of one of the
+  tenant's `apply_teams` (when it has any) and the apply requirements are
+  met, `mergeable` aside, and the pull request's other plans are discarded.
+  Otherwise the comment says why nothing was applied, and the plans are
+  discarded, as they are when a pull request is closed. A close or merge
+  that cannot be handled, for example while GitHub does not answer, is
+  tried again after 1, 2, 4 and up to 30 minutes, 10 times in all, through
+  the installation its latest delivery came through. A merge tried again
+  goes on where it stopped: the applies it already started are kept, and
+  while GitHub does not answer its checks, the plans are kept too, until
+  the last try. Once a merge's checks pass, an earlier error reading
+  `.tofugraph.yml` is no longer shown.
 
 The pull request has one comment that Tofugraph keeps editing, with a row
 per project and each plan's output, and two commit statuses:
 `tofugraph/plan` and `tofugraph/apply`. Make `tofugraph/apply` a required
-status to keep unapplied plans from being merged. A pull request that had
-statuses keeps getting them on every new head, also one that removes
-`.tofugraph.yml`: with no projects, both pass.
+status to keep unapplied plans from being merged. With `apply: on_merge`,
+`tofugraph/apply` stays pending while a plan would not be applied on merge,
+for example because the default branch changed how the pull request
+applies since it was planned, or the tenant no longer lets the repository
+use the plan's state; comment `tofugraph plan` to plan again. Each time the
+statuses are updated, the default branch's `.tofugraph.yml` is read again
+for this; while it cannot be read, the status stays pending and it is read
+again later. A
+pull request that had statuses keeps getting them on every new head, also
+one that removes `.tofugraph.yml`: with no projects, both pass. Until
+`.tofugraph.yml` is read at a new head, both stay pending, since the
+projects it changes are not known; `tofugraph plan` reads it.
 
 ## Runs and timeouts
 
@@ -225,6 +339,9 @@ The workflow has `id-token: write`. The runner asks GitHub for an OIDC token
 whose audience is the server's URL and claims its run with it. The server
 checks the token's signature and issuer, that its repository is the pull
 request's repository, and that it comes from the configured workflow file.
+A run is claimed only while the GitHub App and the installation it was
+dispatched under are still the tenant's, and while the tenant allows its
+runner. A comment starts its runs through the installation that sent it.
 A run can be claimed once. The claim returns a run token (`tgr_...`) that
 reaches only the run's own transaction on the project's state and
 workspace, with planner rights for a plan and applier rights for an apply,
@@ -340,13 +457,27 @@ replace a tenant's settings, as JSON:
 | Setting | Default | Repositories may |
 | --- | --- | --- |
 | `require` | `["approved", "mergeable"]` | add requirements |
-| `apply` | `"before_merge"` | choose either mode |
+| `apply` | `"before_merge"` | choose a mode in `apply_modes` |
+| `apply_modes` | `["before_merge", "on_merge"]` | nothing |
 | `runner` | `"actions"` | choose `actions` or `agent`, if `runners` allows it |
 | `runners` | `["actions", "agent"]` | nothing |
 | `apply_teams` | `[]` (anyone with write access) | nothing |
 | `repos` | `[]` (every repository of the installations) | nothing; globs such as `acme/*` |
 | `states` | `[]` (every state) | nothing; projects on other states are refused |
+| `repo_states` | `{}` | nothing; see below |
 | `workflow` | `"tofugraph.yml"` | nothing |
+
+`repo_states` maps repository globs to the state globs their projects may
+use, such as `{"acme/network": ["network-*"], "acme/app-*": ["app-*"]}`.
+A repository matched by an entry may use only the states its entries allow.
+Once `repo_states` has any entry, a repository that no entry matches may
+use no state. With no entries, a repository may use the states the tenant
+allows only when `repos` names that one repository, without wildcards,
+such as `{"repos": ["acme/infra"]}`; otherwise nothing runs. An
+installation can cover more repositories than the one meant to run, and
+write access to one of them must not give access to the states of all. A
+pull request planned before the settings changed is checked against them
+again when it applies.
 
 ## GitHub Enterprise Server
 

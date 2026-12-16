@@ -583,6 +583,9 @@ describe("an apply that stops sending heartbeats", () => {
   it("releases a plan from before plans were frozen when another project of the pull request is applied on merge", async () => {
     const yml = `${TOFUGRAPH_YML}  - name: other\n    dir: infra/app\n    state: other\napply: on_merge\n`;
     expect((await h.api("POST", "/acme/other", h.adminKey, stateFile(1, "o1"))).status).toBe(200);
+    // How a pull request applies comes from the default branch.
+    const main = h.gh.configs.get("main");
+    h.gh.configs.set("main", yml);
     h.commit("r14", "a17", "b1", yml);
     h.gh.pulls.set(14, { number: 14, sha: "r14", ref: "pr14", files: ["infra/app/main.tf"], mergeable: true, reviews: [{ user: "alice", state: "APPROVED" }] });
     const seen = h.gh.dispatches.length;
@@ -621,9 +624,8 @@ describe("an apply that stops sending heartbeats", () => {
         }
       }
     });
-    const pull = h.gh.pulls.get(14)!;
-    pull.merged = true;
-    pull.state = "closed";
+    h.gh.configs.set("merge14", yml);
+    Object.assign(h.gh.pulls.get(14)!, { state: "closed", merged: true, mergedBy: "alice", mergeCommit: "merge14" });
     await h.gh.webhook(h.url, "pull_request", h.gh.pullEvent("closed", 14));
     // app is applied; other is not, and what its plan reserved is released now rather than when it expires.
     await until("the apply of app", async () => ((await h.runsOf(14)) as (Run & { project: string })[]).some((r) => r.command === "apply" && r.project === "app"));
@@ -632,5 +634,7 @@ describe("an apply that stops sending heartbeats", () => {
     expect((await h.api<{ status: string }>("GET", other, h.adminKey)).body.status).toBe("aborted");
     expect((await h.api<{ status: string }>("GET", T(txOf.app!), h.adminKey)).body.status).toBe("open");
     await until("the note", async () => h.gh.comment(14).includes("planned before plans were frozen for their apply: other"));
+    if (main === undefined) h.gh.configs.delete("main");
+    else h.gh.configs.set("main", main);
   });
 });

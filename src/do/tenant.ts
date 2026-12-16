@@ -57,7 +57,11 @@ CREATE TABLE IF NOT EXISTS audit (seq INTEGER PRIMARY KEY AUTOINCREMENT, time IN
 `;
 
 /** Columns added after the tables were first created. */
-const ADDED_COLUMNS: [table: string, column: string, type: string][] = [["keys", "repos", "TEXT"]];
+const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
+  ["keys", "repos", "TEXT"],
+  // The id a state object gave an event it sends from its outbox, so that a retry does not record it twice.
+  ["audit", "ref", "TEXT"],
+];
 
 /** Agent keys list at most this many repository globs, in at most this many bytes, so the agent fits in its WebSocket's 16 KiB attachment. */
 const MAX_AGENT_REPOS = 50;
@@ -85,6 +89,7 @@ export class TenantDO extends DurableObject<Env> {
       }
       // Applies that were running when the server learned to fence them are listed until they are confirmed.
       if (migrateOrchestration(this.sql).has("runs.protocol")) this.orch.adoptLegacyRuns();
+      this.sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS audit_by_ref ON audit (ref)");
     });
     // Agents ping to keep their connection open; the answer needs no wake-up.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -235,8 +240,16 @@ export class TenantDO extends DurableObject<Env> {
 
   // ---- audit -----------------------------------------------------------
 
-  async recordAudit(actor: string, action: string, target: string, detail: string): Promise<void> {
-    this.audit(actor, action, target, detail);
+  /**
+   * Records the events of an outbox: a state object's, or the root
+   * object's. Each has the ref its sender gave it; one that was recorded
+   * before is skipped, so the sender can send again whatever it is not sure
+   * arrived.
+   */
+  async recordAudits(events: { ref: string; time: number; actor: string; action: string; target: string; detail: string }[]): Promise<void> {
+    for (const e of events) {
+      this.sql.exec("INSERT OR IGNORE INTO audit (time, actor, action, target, detail, ref) VALUES (?, ?, ?, ?, ?, ?)", e.time, e.actor, e.action, e.target, e.detail, e.ref);
+    }
   }
 
   private audit(actor: string, action: string, target: string, detail: string): void {
@@ -246,7 +259,7 @@ export class TenantDO extends DurableObject<Env> {
   async listAudit(limit: number, before?: number): Promise<{ events: (AuditEvent & { seq: number })[] }> {
     const rows = this.sql
       .exec<{ seq: number; time: number; actor: string; action: string; target: string; detail: string }>(
-        `SELECT * FROM audit ${before ? "WHERE seq < ?" : ""} ORDER BY seq DESC LIMIT ?`,
+        `SELECT seq, time, actor, action, target, detail FROM audit ${before ? "WHERE seq < ?" : ""} ORDER BY seq DESC LIMIT ?`,
         ...(before ? [before, limit] : [limit]),
       )
       .toArray();
@@ -351,7 +364,7 @@ export class TenantDO extends DurableObject<Env> {
     return this.orch.legacyApplyRun(state, workspace, txId);
   }
 
-  async listRuns(q: { repo?: string | null; number?: number; limit: number }) {
+  async listRuns(q: { repo?: string | null; number?: number; limit: number; states?: string[] | null }) {
     return this.orch.listRuns(q).map(runView);
   }
 

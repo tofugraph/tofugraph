@@ -48,16 +48,45 @@ describe.skipIf(!BIN)("pull requests", () => {
     // A link for another account does not link this installation.
     const other = await api<{ url: string }>("POST", "/api/v1/tenants/acme/github/install", adminKey, { account: "someone-else" });
     const otherState = new URL(other.body.url).searchParams.get("state")!;
-    expect((await fetch(`${url}/github/installed?installation_id=${gh.installation}&state=${encodeURIComponent(otherState)}`)).status).toBe(403);
+    expect((await h.finishInstall(otherState, gh.installation, "acme-owner")).status).toBe(403);
 
     const install = await api<{ url: string }>("POST", "/api/v1/tenants/acme/github/install", adminKey, { account: "acme" });
     expect(install.status).toBe(201);
     expect(install.body.url).toContain(`${gh.url}/apps/tofugraph-test/installations/new?state=`);
     const state = new URL(install.body.url).searchParams.get("state")!;
-    const linked = await fetch(`${url}/github/installed?installation_id=${gh.installation}&setup_action=install&state=${encodeURIComponent(state)}`);
+    // Only someone who administers the installation's account can link it: not a member of the organization, nor someone else.
+    gh.orgRoles.set("acme/acme-member", "member");
+    for (const user of ["acme-member", "mallory"]) {
+      const refused = await h.finishInstall(state, gh.installation, user);
+      expect(refused.status).toBe(403);
+      expect(await refused.text()).not.toContain("<code>acme</code>");
+    }
+    // Nor without signing in.
+    const noCode = await fetch(`${url}/github/installed?installation_id=${gh.installation}&state=${encodeURIComponent(state)}`, { redirect: "manual" });
+    const authState = new URL(noCode.headers.get("location")!).searchParams.get("state")!;
+    expect((await fetch(`${url}/github/authorized?error=access_denied&state=${encodeURIComponent(authState)}`)).status).toBe(403);
+    // The ticket of a sign-in works once.
+    expect((await fetch(`${url}/github/authorized?code=x&state=${encodeURIComponent(authState)}`)).status).toBe(400);
+    const linked = await h.finishInstall(state, gh.installation, "acme-owner");
     expect(linked.status, await linked.clone().text()).toBe(200);
+    const audit = await api<{ events: { action: string; detail: string }[] }>("GET", "/api/v1/tenants/acme/audit", adminKey);
+    expect(audit.body.events.find((e) => e.action === "github.install")!.detail).toBe("acme, confirmed by github:acme-owner");
     const status = await api<{ installations: { id: number; account: string }[] }>("GET", "/api/v1/tenants/acme/github", adminKey);
     expect(status.body.installations).toMatchObject([{ id: gh.installation, account: "acme" }]);
+
+    // A tenant admin cannot take someone else's unlinked installation by naming its account and id.
+    gh.installations.set(8, { login: "victim", type: "Organization" });
+    gh.installations.set(9, { login: "solo", type: "User" });
+    const linkFor = async (account: string) =>
+      new URL((await api<{ url: string }>("POST", "/api/v1/tenants/acme/github/install", adminKey, { account })).body.url).searchParams.get("state")!;
+    const victim = await linkFor("victim");
+    expect((await h.finishInstall(victim, 8, "mallory")).status).toBe(403);
+    const solo = await linkFor("solo");
+    expect((await h.finishInstall(solo, 9, "mallory")).status).toBe(403);
+    // The owner of a personal account can link its installation.
+    expect((await h.finishInstall(solo, 9, "Solo")).status).toBe(200);
+    const after = await api<{ installations: { id: number }[] }>("GET", "/api/v1/tenants/acme/github", adminKey);
+    expect(after.body.installations.map((i) => i.id).sort()).toEqual([7, 9]);
 
     const wf = await api<{ path: string; content: string }>("GET", "/api/v1/tenants/acme/github/workflow", adminKey);
     expect(wf.body.path).toBe(".github/workflows/tofugraph.yml");
@@ -283,6 +312,15 @@ describe.skipIf(!BIN)("pull requests", () => {
     expect((await backend(`${token}#${theirs}`)).status).toBe(403);
     expect((await api("GET", `${S}/transactions/${theirs}`, adminKey)).status).toBe(200);
     expect((await api("POST", `${S}/transactions/${theirs}/abort`, adminKey, {})).status).toBe(200);
+    // A key limited to other states sees none of this state's runs.
+    const newKey = async (name: string, states: string[]) => (await api<{ secret: string }>("POST", "/api/v1/tenants/acme/keys", adminKey, { name, role: "viewer", states })).body.secret;
+    const elsewhere = await newKey("elsewhere", ["other*"]);
+    const here = await newKey("here", ["ap?"]);
+    expect((await api<{ runs: unknown[] }>("GET", "/api/v1/tenants/acme/runs", elsewhere)).body.runs).toEqual([]);
+    expect((await api("GET", `/api/v1/tenants/acme/runs/${id}`, elsewhere)).status).toBe(404);
+    const seen = await api<{ runs: { id: string; state: string; workspace: string }[] }>("GET", "/api/v1/tenants/acme/runs?limit=1", here);
+    expect(seen.body.runs).toEqual([expect.objectContaining({ id, state: "app", workspace: "default" })]);
+    expect((await api("GET", `/api/v1/tenants/acme/runs/${id}`, here)).status).toBe(200);
     expect((await api("POST", `/api/v1/tenants/acme/runs/${id}/report`, token, { ok: false, error: "stopped by the test" })).status).toBe(200);
     // The token ends with the run.
     expect((await api("GET", "/api/v1/whoami", token)).status).toBe(401);
@@ -410,9 +448,9 @@ describe.skipIf(!BIN)("pull requests", () => {
     const refused = await api<{ error: string }>("POST", `/api/v1/tenants/acme/runs/${id}/claim`, agentKey.secret);
     expect(refused.status).toBe(403);
     expect((await runsOf(8)).find((r) => r.id === id)).toMatchObject({ status: "failed", error: "agents are not allowed in this tenant" });
+    // The default branch's runner: agent is no longer allowed, so its settings are read again as invalid.
     await gh.webhook(url, "issue_comment", gh.commentEvent(8, "alice", "tofugraph plan"));
-    const [again] = await finished(8, "plan", 2);
-    expect(again!.error).toContain("runner agent is not allowed in this tenant");
+    await until("plan refused on #8", async () => gh.comment(8).includes("`tofugraph plan` refused: the configuration is invalid.") && gh.comment(8).includes("runner agent is not allowed"));
     expect((await api("PUT", "/api/v1/tenants/acme/orchestration", adminKey, cfg)).status).toBe(200);
     gh.configs.delete("main");
   });
