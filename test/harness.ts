@@ -78,12 +78,14 @@ export interface Run {
   id: string;
   number: number;
   command: string;
+  project: string;
   executor: string;
   agent: string | null;
   status: string;
   error: string | null;
   output?: string | null;
   sha: string;
+  tx_id: string | null;
 }
 
 export class Harness {

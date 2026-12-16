@@ -37,4 +37,6 @@ export interface Principal {
   tx?: string;
   /** For the token of a run that already reported: it may only send that report again. */
   reportOnly?: boolean;
+  /** For the token of an apply run that stopped reporting: it may only finish an apply it already started. */
+  recoveryOnly?: boolean;
 }

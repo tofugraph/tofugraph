@@ -102,8 +102,9 @@ describe("pull request settings", () => {
     // Only Tofugraph's own statuses have reported: no check has.
     await say(2, "tofugraph apply");
     await refused(2, "apply", "No checks have reported on the head commit yet.");
-    // A status named like Tofugraph's but set by someone else counts like any other check.
+    // A status named like Tofugraph's but set by someone else counts like any other check, even when the App set a newer one of that name.
     gh.statuses.push({ sha: "p2", context: "tofugraph/plan", state: "failure", description: "", creator: "intruder" });
+    gh.statuses.push({ sha: "p2", context: "tofugraph/plan", state: "success", description: "", creator: "tofugraph-test[bot]" });
     gh.checkRuns.set("p2", [{ name: "ci", status: "completed", conclusion: "success" }]);
     await say(2, "tofugraph apply");
     await refused(2, "apply", "These checks have not passed: tofugraph/plan.");
@@ -142,7 +143,7 @@ describe("pull request settings", () => {
     gh.configs.set("merge3", TOFUGRAPH_YML);
     Object.assign(gh.pulls.get(3)!, { state: "closed", merged: true, mergedBy: "alice", mergeCommit: "merge3" });
     await gh.webhook(h.url, "pull_request", gh.pullEvent("closed", 3));
-    await until("note on #3", async () => gh.comment(3).includes("Nothing was applied on merge: after the merge, the default branch's .tofugraph.yml does not apply on merge."));
+    await until("note on #3", async () => gh.comment(3).includes("Nothing was applied on merge: after the merge, .tofugraph.yml at the commit the merge made does not apply on merge."));
 
     // It added the checks requirement: the merge must meet it too.
     await opened(4, "p4");
@@ -152,5 +153,149 @@ describe("pull request settings", () => {
     await until("note on #4", async () => gh.comment(4).includes("Nothing was applied on merge: No checks have reported on the head commit yet."));
     for (const n of [3, 4]) expect((await h.runsOf(n)).filter((r) => r.command === "apply")).toEqual([]);
     gh.configs.delete("main");
+  });
+
+  it("checks the pull request and the tenant's settings again just before it applies", async () => {
+    await opened(5, "p5");
+    const settings = (await h.api<{ config: Record<string, unknown> }>("GET", "/api/v1/tenants/acme/orchestration", h.adminKey)).body.config;
+    let during: (() => Promise<void> | void) | null = null;
+    gh.onRequest = async (m, path) => {
+      if (during && m === "GET" && path === "/repos/acme/infra/pulls/5/reviews") {
+        const f = during;
+        during = null;
+        await f();
+      }
+    };
+    const seen = gh.dispatches.length;
+    // A push while the requirements are checked: what was checked is no longer the head.
+    during = () => void (gh.pulls.get(5)!.sha = "p5b");
+    await say(5, "tofugraph apply");
+    await refused(5, "apply", "the pull request changed while the apply was checked; comment again.");
+    gh.pulls.get(5)!.sha = "p5";
+    // The tenant's settings change and change back while they are checked: they did not hold throughout.
+    during = async () => {
+      expect((await h.api("PUT", "/api/v1/tenants/acme/orchestration", h.adminKey, { ...settings, apply_teams: ["acme/nobody"] })).status).toBe(200);
+      expect((await h.api("PUT", "/api/v1/tenants/acme/orchestration", h.adminKey, settings)).status).toBe(200);
+    };
+    await say(5, "tofugraph apply");
+    await refused(5, "apply", "the tenant's settings changed while the apply was checked; comment again.");
+    gh.onRequest = () => undefined;
+    expect(gh.dispatches.length).toBe(seen);
+    await close(5);
+  });
+
+  it("starts an apply only while the default branch still says how it applies", async () => {
+    await opened(6, "p6");
+    const seen = gh.dispatches.length;
+    await say(6, "tofugraph apply");
+    const d = await until("the apply's dispatch", async () => gh.dispatches[seen]);
+    // The default branch adds the checks requirement after the apply was approved, before its job claims it.
+    gh.configs.set("main", WITH_CHECKS);
+    const { id, res } = await claimAs(d);
+    expect(res.status).toBe(403);
+    expect(((await res.json()) as { error: string }).error).toBe("how this pull request applies changed after the apply was approved; comment `tofugraph apply` again.");
+    expect((await h.runsOf(6)).find((r) => r.id === id)).toMatchObject({ status: "failed" });
+    gh.configs.delete("main");
+    await close(6);
+  });
+
+  it("applies a merge into another branch only if the default branch, as it is now, says so", async () => {
+    gh.configs.set("main", ON_MERGE);
+    await opened(10, "p10");
+    // The default branch now also needs checks; the branch the pull request is merged into does not.
+    gh.configs.set("main", WITH_CHECKS + "apply: on_merge\n");
+    gh.configs.set("merge10", ON_MERGE);
+    Object.assign(gh.pulls.get(10)!, { state: "closed", merged: true, mergedBy: "alice", mergeCommit: "merge10", base: "release" });
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("closed", 10));
+    await until("note on #10", async () => gh.comment(10).includes("Nothing was applied on merge: No checks have reported on the head commit yet."));
+    expect((await h.runsOf(10)).filter((r) => r.command === "apply")).toEqual([]);
+    gh.configs.delete("main");
+  });
+
+  it("takes late reopen and close events for what the pull request is now, and handles each close once", async () => {
+    await opened(8, "p8");
+    await close(8);
+    // Reopened; a comment notices it before the reopen event arrives, and plans again.
+    gh.pulls.get(8)!.state = "open";
+    const reopen = gh.pullEvent("reopened", 8);
+    let seen = gh.dispatches.length;
+    await say(8, "tofugraph help");
+    const plan = await planJob(seen);
+    // The late reopen event leaves that plan alone.
+    await gh.webhook(h.url, "pull_request", reopen);
+    await new Promise((r) => setTimeout(r, 500));
+    expect((await h.runsOf(8)).find((r) => r.id === plan)).toMatchObject({ status: "succeeded" });
+    expect(gh.dispatches.length).toBe(seen + 1);
+    await close(8);
+
+    // Closed, then reopened and merged before the close event arrives: that event is taken for the merge, once.
+    gh.configs.set("main", ON_MERGE);
+    await opened(9, "p9");
+    gh.pulls.get(9)!.state = "closed";
+    const late = gh.pullEvent("closed", 9);
+    gh.configs.set("merge9", ON_MERGE);
+    Object.assign(gh.pulls.get(9)!, { state: "closed", merged: true, mergedBy: "alice", mergeCommit: "merge9" });
+    seen = gh.dispatches.length;
+    await gh.webhook(h.url, "pull_request", late);
+    await until("the apply's dispatch", async () => gh.dispatches[seen]);
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("closed", 9));
+    await new Promise((r) => setTimeout(r, 500));
+    const runs = await h.runsOf(9);
+    expect(runs.filter((r) => r.command === "apply")).toHaveLength(1);
+    expect(gh.dispatches.length).toBe(seen + 1);
+    gh.configs.delete("main");
+    // Nothing claims the apply here: its plan is discarded so that it reserves nothing for the next tests.
+    const tx = runs.find((r) => r.command === "plan" && r.status === "succeeded")!.tx_id!;
+    expect((await h.api("POST", T(tx, "/abort"), h.adminKey, {})).status).toBe(200);
+
+    // A second delivery of a merge's event does nothing, even once what kept the merge from applying no longer holds.
+    gh.configs.set("main", ON_MERGE);
+    await opened(11, "p11");
+    gh.pulls.get(11)!.reviews = [];
+    gh.configs.set("merge11", ON_MERGE);
+    Object.assign(gh.pulls.get(11)!, { state: "closed", merged: true, mergedBy: "alice", mergeCommit: "merge11" });
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("closed", 11));
+    await until("note on #11", async () => gh.comment(11).includes("Nothing was applied on merge: The pull request is not approved by anyone with write access."));
+    gh.pulls.get(11)!.reviews = [{ user: "alice", state: "APPROVED", commit: "p11" }];
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("closed", 11));
+    await new Promise((r) => setTimeout(r, 1000));
+    expect((await h.runsOf(11)).filter((r) => r.command === "apply")).toEqual([]);
+    // Nor does it change what the pull request says about the merge.
+    expect(gh.comment(11)).toContain("Nothing was applied on merge: The pull request is not approved by anyone with write access.");
+    gh.configs.delete("main");
+  });
+
+  it("lets a run be claimed only by a runner the tenant allows, through the installation linked to the tenant", async () => {
+    h.commit("p7", "a2", "b1");
+    gh.pulls.set(7, { number: 7, sha: "p7", ref: "pr7", files: ["infra/app/main.tf"], mergeable: true, reviews: [] });
+    let seen = gh.dispatches.length;
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("opened", 7));
+    let d = await until("the plan's dispatch", async () => gh.dispatches[seen]);
+    // GitHub Actions is no longer allowed once the plan was dispatched.
+    const settings = (await h.api<{ config: Record<string, unknown> }>("GET", "/api/v1/tenants/acme/orchestration", h.adminKey)).body.config;
+    expect((await h.api("PUT", "/api/v1/tenants/acme/orchestration", h.adminKey, { ...settings, runners: ["agent"], runner: "agent" })).status).toBe(200);
+    let c = await claimAs(d);
+    expect(c.res.status).toBe(403);
+    expect(((await c.res.json()) as { error: string }).error).toBe("runner actions is no longer allowed in this tenant; allowed: agent.");
+    expect((await h.api("PUT", "/api/v1/tenants/acme/orchestration", h.adminKey, settings)).status).toBe(200);
+
+    // The App is uninstalled: a run dispatched before cannot be claimed.
+    seen = gh.dispatches.length;
+    await say(7, "tofugraph plan");
+    d = await until("the plan's dispatch", async () => gh.dispatches[seen]);
+    await gh.webhook(h.url, "installation", { action: "deleted" });
+    c = await claimAs(d);
+    expect(c.res.status).toBe(403);
+    expect(((await c.res.json()) as { error: string }).error).toBe("the GitHub App installation of acme/infra is no longer linked to this tenant.");
+
+    // Installed and linked again, as a new installation: a comment on the same commit runs through it.
+    gh.installations.set(8, { login: "acme", type: "Organization" });
+    gh.installation = 8;
+    const install = await h.api<{ url: string }>("POST", "/api/v1/tenants/acme/github/install", h.adminKey, { account: "acme" });
+    expect((await h.finishInstall(new URL(install.body.url).searchParams.get("state")!, 8, "acme-owner")).status).toBe(200);
+    seen = gh.dispatches.length;
+    await say(7, "tofugraph plan");
+    await planJob(seen);
+    await close(7);
   });
 });
