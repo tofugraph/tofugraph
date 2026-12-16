@@ -9,31 +9,32 @@ import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Dispatch } from "./fakegithub";
 import { Harness, TOFUGRAPH_YML, until } from "./harness";
+import { ROOT_KEY } from "./server";
 
 const h = new Harness();
 const gh = h.gh;
-const T = (tx: string, rest = "") => `/api/v1/states/acme/app/default/transactions/${tx}${rest}`;
+const T = (tx: string, rest = "", state = "app") => `/api/v1/states/acme/${state}/default/transactions/${tx}${rest}`;
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 const WITH_CHECKS = TOFUGRAPH_YML.replace("require: [approved]", "require: [approved, checks]");
 const ON_MERGE = TOFUGRAPH_YML + "apply: on_merge\n";
 
-/** Claims a dispatched run as its job would. */
-async function claimAs(d: Dispatch): Promise<{ id: string; res: Response }> {
-  const oidc = (await (await fetch(`${gh.url}/oidc-token?audience=${encodeURIComponent(h.url)}`)).json()) as { value: string };
+/** Claims a dispatched run as its job would, from the workflow on branch ref. */
+async function claimAs(d: Dispatch, ref = "main"): Promise<{ id: string; res: Response }> {
+  const oidc = (await (await fetch(`${gh.url}/oidc-token?audience=${encodeURIComponent(h.url)}&ref=${ref}`)).json()) as { value: string };
   const id = d.inputs.run!.split("/")[1]!;
   const res = await fetch(`${h.url}/api/v1/tenants/acme/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${oidc.value}` }, body: JSON.stringify({ protocol: 2 }) });
   return { id, res };
 }
 
 /** Plays the plan job of the next dispatch: reserves a change, saves a plan and reports. Returns the run's id. */
-async function planJob(seen: number): Promise<string> {
-  const { id, res } = await claimAs(await until("the plan's dispatch", async () => gh.dispatches[seen]));
+async function planJob(seen: number, ref = "main", state = "app"): Promise<string> {
+  const { id, res } = await claimAs(await until("the plan's dispatch", async () => gh.dispatches[seen]), ref);
   expect(res.status).toBe(201);
   const plan = (await res.json()) as { token: string; run: { tx_id: string } };
   const tx = plan.run.tx_id;
-  const reserved = await h.api<{ intent: string[] }>("PUT", T(tx, "/intent"), plan.token, { addresses: ["terraform_data.a"] });
+  const reserved = await h.api<{ intent: string[] }>("PUT", T(tx, "/intent", state), plan.token, { addresses: ["terraform_data.a"] });
   expect(reserved.status).toBe(200);
-  const saved = await fetch(h.url + T(tx, "/plan"), { method: "PUT", headers: { authorization: `Bearer ${plan.token}` }, body: `PLAN ${id}` });
+  const saved = await fetch(h.url + T(tx, "/plan", state), { method: "PUT", headers: { authorization: `Bearer ${plan.token}` }, body: `PLAN ${id}` });
   const reported = await h.api<{ status: string }>("POST", `/api/v1/tenants/acme/runs/${id}/report`, plan.token, {
     ok: true,
     summary: { add: 0, change: 1, destroy: 0, instances: 1 },
@@ -202,12 +203,14 @@ describe("pull request settings", () => {
   it("applies a merge into another branch only if the default branch, as it is now, says so", async () => {
     gh.configs.set("main", ON_MERGE);
     await opened(10, "p10");
-    // The default branch now also needs checks; the branch the pull request is merged into does not.
+    // The default branch now also needs checks, which the plan was not made under; the branch the pull request is merged into does not.
     gh.configs.set("main", WITH_CHECKS + "apply: on_merge\n");
     gh.configs.set("merge10", ON_MERGE);
     Object.assign(gh.pulls.get(10)!, { state: "closed", merged: true, mergedBy: "alice", mergeCommit: "merge10", base: "release" });
     await gh.webhook(h.url, "pull_request", gh.pullEvent("closed", 10));
-    await until("note on #10", async () => gh.comment(10).includes("Nothing was applied on merge: No checks have reported on the head commit yet."));
+    await until("note on #10", async () =>
+      gh.comment(10).includes("These projects were not applied on merge, because the default branch changed how this pull request applies after they were planned: app."),
+    );
     expect((await h.runsOf(10)).filter((r) => r.command === "apply")).toEqual([]);
     gh.configs.delete("main");
   });
@@ -297,5 +300,150 @@ describe("pull request settings", () => {
     await say(7, "tofugraph plan");
     await planJob(seen);
     await close(7);
+  });
+});
+
+describe("what a command and a claim go by", () => {
+  const TWO = TOFUGRAPH_YML + "  - name: app2\n    dir: infra/app2\n    state: app2\n";
+
+  it("starts and claims workflows on the branch GitHub names as the default now, not on the one a late comment names", async () => {
+    await opened(20, "p20");
+    // The default branch is renamed; a comment sent before that arrives now, and names the old one.
+    gh.repo.default_branch = "trunk";
+    const seen = gh.dispatches.length;
+    await gh.webhook(h.url, "issue_comment", gh.commentEvent(20, "alice", "tofugraph plan"), { ...gh.repo, default_branch: "main" });
+    const d = await until("the plan's dispatch", async () => gh.dispatches[seen]);
+    expect(d.ref).toBe("trunk");
+    const c = await claimAs(d, "main");
+    expect(c.res.status).toBe(403);
+    expect(((await c.res.json()) as { error: string }).error).toBe("runs must be claimed from .github/workflows/tofugraph.yml on trunk");
+    await planJob(seen, "trunk");
+    gh.repo.default_branch = "main";
+    await close(20);
+  });
+
+  it("does not run a command when the head moves while the comment reads the settings", async () => {
+    await opened(21, "p21");
+    // Pushed twice: the comment sees the first push, and the second lands while the settings are read.
+    h.commit("p21b", "a3", "b1");
+    h.commit("p21c", "a4", "b1");
+    gh.pulls.get(21)!.sha = "p21b";
+    let during: (() => void) | null = () => void (gh.pulls.get(21)!.sha = "p21c");
+    gh.onRequest = (m, path) => {
+      if (during && m === "GET" && path === "/repos/acme/infra/contents/.tofugraph.yml") {
+        const f = during;
+        during = null;
+        f();
+      }
+    };
+    const seen = gh.dispatches.length;
+    await say(21, "tofugraph plan");
+    await until("the settings read", async () => during === null);
+    await new Promise((r) => setTimeout(r, 1000));
+    gh.onRequest = () => undefined;
+    // Neither run nor refused: the command is dropped, as a comment on a commit that is no longer the head.
+    expect(gh.dispatches.length).toBe(seen);
+    expect(gh.comment(21)).not.toContain("refused");
+    // The push's event plans the head it brings.
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("synchronize", 21));
+    await planJob(seen);
+    expect((await h.runsOf(21)).filter((r) => r.command === "plan").map((r) => r.sha).sort()).toEqual(["p21", "p21c"]);
+    await close(21);
+  });
+
+  it("keeps a project planned by name listed when an event for the same head arrives late", async () => {
+    h.commit("p22", "a2", "b1", TWO);
+    gh.pulls.set(22, { number: 22, sha: "p22", ref: "pr22", files: ["infra/app/main.tf"], mergeable: true, reviews: [{ user: "alice", state: "APPROVED", commit: "p22" }] });
+    let seen = gh.dispatches.length;
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("opened", 22));
+    await planJob(seen);
+    // app2 is not in the diff, and is planned by name.
+    seen = gh.dispatches.length;
+    await say(22, "tofugraph plan -p app2");
+    const plan = await planJob(seen, "main", "app2");
+    // A late event for the same head leaves it listed, so it can still be applied.
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("synchronize", 22));
+    await new Promise((r) => setTimeout(r, 500));
+    seen = gh.dispatches.length;
+    await say(22, "tofugraph apply -p app2");
+    const d = await until("the apply's dispatch", async () => gh.dispatches[seen]);
+    expect(d.inputs.run).toMatch(/^acme\//);
+    // Nothing claims the apply here: its plan is discarded so that it reserves nothing for the next tests.
+    const tx = (await h.runsOf(22)).find((r) => r.id === plan)!.tx_id!;
+    expect((await h.api("POST", T(tx, "/abort", "app2"), h.adminKey, {})).status).toBe(200);
+    await close(22);
+  });
+
+  it("does not claim an apply when the installation is unlinked while the claim is checked", async () => {
+    await opened(23, "p23");
+    const seen = gh.dispatches.length;
+    await say(23, "tofugraph apply");
+    const d = await until("the apply's dispatch", async () => gh.dispatches[seen]);
+    // Unlinked while the claim reads how the default branch applies.
+    let during: (() => Promise<unknown>) | null = () => gh.webhook(h.url, "installation", { action: "deleted" });
+    gh.onRequest = async (m, path) => {
+      if (during && m === "GET" && path === "/repos/acme/infra/contents/.tofugraph.yml") {
+        const f = during;
+        during = null;
+        await f();
+      }
+    };
+    const { id, res } = await claimAs(d);
+    gh.onRequest = () => undefined;
+    expect(during).toBeNull();
+    expect(res.status).toBe(403);
+    expect(((await res.json()) as { error: string }).error).toBe("the GitHub App installation of acme/infra is no longer linked to this tenant.");
+    expect((await h.runsOf(23)).find((r) => r.id === id)).toMatchObject({ status: "failed" });
+    gh.installations.set(9, { login: "acme", type: "Organization" });
+    gh.installation = 9;
+    const install = await h.api<{ url: string }>("POST", "/api/v1/tenants/acme/github/install", h.adminKey, { account: "acme" });
+    expect((await h.finishInstall(new URL(install.body.url).searchParams.get("state")!, 9, "acme-owner")).status).toBe(200);
+    await close(23);
+  });
+
+  it("does not apply on merge a plan made before the default branch changed how it applies", async () => {
+    gh.configs.set("main", ON_MERGE);
+    await opened(24, "p24");
+    // The default branch adds the checks requirement after the plan, and the head's checks pass.
+    const checked = WITH_CHECKS + "apply: on_merge\n";
+    gh.configs.set("main", checked);
+    gh.configs.set("merge24", checked);
+    gh.checkRuns.set("p24", [{ name: "ci", status: "completed", conclusion: "success" }]);
+    Object.assign(gh.pulls.get(24)!, { state: "closed", merged: true, mergedBy: "alice", mergeCommit: "merge24" });
+    const seen = gh.dispatches.length;
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("closed", 24));
+    await until("note on #24", async () =>
+      gh.comment(24).includes("These projects were not applied on merge, because the default branch changed how this pull request applies after they were planned: app."),
+    );
+    // Its plan is discarded, so that it reserves nothing.
+    await until("#24 released", async () => (await h.api<{ transactions: unknown[] }>("GET", "/api/v1/states/acme/app/default/transactions?status=open", h.adminKey)).body.transactions.length === 0);
+    expect(gh.dispatches.length).toBe(seen);
+    expect((await h.runsOf(24)).filter((r) => r.command === "apply")).toEqual([]);
+    gh.configs.delete("main");
+  });
+
+  // Last: the server keeps the App it read for a minute.
+  it("leaves out of the checks the statuses that the App it replaced set", async () => {
+    gh.configs.set("main", WITH_CHECKS);
+    await opened(25, "p25");
+    gh.checkRuns.set("p25", [{ name: "ci", status: "completed", conclusion: "success" }]);
+    expect(gh.statuses.filter((s) => s.sha === "p25" && s.context === "tofugraph/apply").at(-1)).toMatchObject({ state: "pending", creator: "tofugraph-test[bot]" });
+    // The App is replaced, then installed and linked again.
+    gh.appSlug = "tofugraph-next";
+    const setup = await h.api<{ url: string }>("POST", "/api/v1/github/setup", ROOT_KEY, { name: "tofugraph-next", replace: true });
+    const ticket = new URL(setup.body.url).searchParams.get("ticket")!;
+    expect((await fetch(`${h.url}/github/created?code=abc&state=${encodeURIComponent(ticket)}`)).status).toBe(200);
+    gh.installations.set(10, { login: "acme", type: "Organization" });
+    gh.installation = 10;
+    const install = await h.api<{ url: string }>("POST", "/api/v1/tenants/acme/github/install", h.adminKey, { account: "acme" });
+    expect((await h.finishInstall(new URL(install.body.url).searchParams.get("state")!, 10, "acme-owner")).status).toBe(200);
+    // The old App's pending apply status stays on the commit, and is not a check.
+    const seen = gh.dispatches.length;
+    await say(25, "tofugraph apply");
+    await until("the apply's dispatch", async () => gh.dispatches[seen]);
+    const tx = (await h.runsOf(25)).find((r) => r.command === "plan")!.tx_id!;
+    expect((await h.api("POST", T(tx, "/abort"), h.adminKey, {})).status).toBe(200);
+    gh.configs.delete("main");
+    await close(25);
   });
 });

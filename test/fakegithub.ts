@@ -65,6 +65,8 @@ export class FakeGitHub {
   appWithoutClient = false;
   /** The id of the next App the manifest flow creates. */
   nextApp = 42;
+  /** The slug of the App the manifest flow creates, and of the App whose bot user sets the statuses the server sets. */
+  appSlug = "tofugraph-test";
   /** Organization roles by "org/login": "admin" or "member". */
   orgRoles = new Map<string, string>([["acme/acme-owner", "admin"]]);
   /** .tofugraph.yml by commit. */
@@ -177,9 +179,9 @@ export class FakeGitHub {
     if ((r = /^\/app-manifests\/([^/]+)\/conversions$/.exec(path)) && m === "POST") {
       return this.send(res, 201, {
         id: this.nextApp++,
-        slug: "tofugraph-test",
+        slug: this.appSlug,
         owner: { login: "acme" },
-        html_url: `${this.url}/apps/tofugraph-test`,
+        html_url: `${this.url}/apps/${this.appSlug}`,
         pem: this.appKey.privateKey.export({ type: "pkcs1", format: "pem" }),
         webhook_secret: this.webhookSecret,
         client_id: this.appWithoutClient ? undefined : this.clientId,
@@ -265,7 +267,7 @@ export class FakeGitHub {
     if ((r = /^\/commits\/([^/]+)\/check-runs$/.exec(rest))) return this.send(res, 200, { check_runs: this.page(this.checkRuns.get(r[1]!) ?? [], page) });
     if ((r = /^\/statuses\/([^/]+)$/.exec(rest)) && m === "POST") {
       const b = JSON.parse(body) as { state: string; context: string; description: string };
-      this.statuses.push({ sha: r[1]!, ...b, creator: "tofugraph-test[bot]" });
+      this.statuses.push({ sha: r[1]!, ...b, creator: `${this.appSlug}[bot]` });
       return this.send(res, 201, {});
     }
     if ((r = /^\/issues\/(\d+)\/comments$/.exec(rest)) && m === "POST") {
