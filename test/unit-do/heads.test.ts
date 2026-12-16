@@ -41,6 +41,43 @@ function handledInPart(n: number, recorded: object): { t: OrchDb; aborted: strin
   return { t, aborted, planned };
 }
 
+describe("a pull request reopened at the same commit while the default branch's settings cannot be read", () => {
+  /** Pull request n, closed at s2 with its autoplan's plan cancelled, and reopened while the default branch's file is invalid. */
+  async function reopenedBroken(n: number): Promise<{ t: OrchDb; planned: string[][] }> {
+    const { t, planned } = handledInPart(n, settings("s2"));
+    t.db.prepare(`UPDATE pulls SET state = 'closed', projects = '["db"]' WHERE number = ?`).run(n);
+    t.db.prepare("UPDATE runs SET status = 'cancelled' WHERE number = ?").run(n);
+    const read = t.o.loadConfig;
+    t.o.loadConfig = async (_: unknown, pull: { head_sha: string; config: string | null; config_error: string | null }) => {
+      // As reading them does while the file is invalid: settings read at this head are kept.
+      if ((JSON.parse(pull.config ?? "null") as { sha?: string } | null)?.sha !== pull.head_sha) pull.config = null;
+      pull.config_error = "the default branch's file is invalid";
+      return null;
+    };
+    await t.o.handle({ name: "pull_request", payload: { action: "reopened", installation: { id: 1 }, repository: repo, pull_request: open(n, "s2") } });
+    expect(pullRow(t, n).state).toBe("open");
+    expect(planned).toEqual([]);
+    // The file is fixed.
+    t.o.loadConfig = read;
+    return { t, planned };
+  }
+
+  it("has its plans started by the first command once they can be read", async () => {
+    const { t, planned } = await reopenedBroken(22);
+    t.o.permission = async () => "write";
+    t.o.runRefusal = () => null;
+    await t.o.comment(1, repo, 22, "alice", parseCommand("tofugraph apply"));
+    expect(planned).toEqual([["db"]]);
+  });
+
+  it("has its plans started by its reopen event sent again once they can be read", async () => {
+    const { t, planned } = await reopenedBroken(23);
+    await t.o.handle({ name: "pull_request", payload: { action: "reopened", installation: { id: 1 }, repository: repo, pull_request: open(23, "s2") } });
+    expect(planned).toEqual([["db"]]);
+    expect(JSON.parse(pullRow(t, 23).config!).sha).toBe("s2");
+  });
+});
+
 describe("a push whose handling stopped after its head was recorded", () => {
   it("is handled in full when its event comes again: earlier plans discarded, its projects listed and planned", async () => {
     const { t, aborted, planned } = handledInPart(11, settings("s1"));
