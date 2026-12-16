@@ -15,7 +15,9 @@ describe("tofugraph plan", () => {
     addPull(t, 6, "s2");
     // The earlier head changed app; the push to s2, which changes only db, was recorded and never planned.
     t.db.prepare("UPDATE pulls SET config = ?, projects = ? WHERE number = 6").run(JSON.stringify({ ...settings, sha: "s1" }), JSON.stringify(["app"]));
-    t.o.gh = async () => ({ json: async () => ({ number: 6, state: "open", merged: false, head: { sha: "s2", repo: { full_name: "acme/infra" } } }) });
+    t.o.gh = async () => ({
+      json: async () => ({ number: 6, state: "open", merged: false, mergeable: true, head: { sha: "s2", repo: { full_name: "acme/infra" } }, base: { ref: "main", repo: { full_name: "acme/infra" } } }),
+    });
     t.o.permission = async () => "write";
     t.o.loadConfig = async (_: unknown, pull: { config: string | null; config_error: string | null }) => {
       Object.assign(pull, { config: JSON.stringify({ ...settings, sha: "s2" }), config_error: null });
@@ -25,9 +27,13 @@ describe("tofugraph plan", () => {
     t.o.runRefusal = () => null;
     t.o.publish = async () => undefined;
     const planned: string[] = [];
-    t.o.startPlans = async (_: unknown, projects: { name: string }[]) => void planned.push(...projects.map((p) => p.name));
+    t.o.startPlans = async (_: unknown, projects: { name: string }[], __: string, recorded?: () => void) => {
+      planned.push(...projects.map((p) => p.name));
+      recorded?.();
+    };
     await t.o.comment(1, { full_name: "acme/infra", id: 1 }, 6, "alice", parseCommand("tofugraph plan"));
-    expect(planned).toEqual(["db"]);
+    // The head's autoplan, as its push's event would start it, then the comment's plan.
+    expect(planned).toEqual(["db", "db"]);
   });
 });
 

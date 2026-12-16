@@ -171,3 +171,34 @@ describe("the time a workflow has to claim a run, carried over from a build from
     expect(claimBy).toBeGreaterThan(before + CLAIM_TIMEOUT);
   });
 });
+
+describe("runs left waiting with no time to be handed over again, by a server from before every waiting run had one", () => {
+  it("are due after the upgrade, and handed over by the alarm, except a plan that waits for its pull request's applies", async () => {
+    const t = orchDb(() => json({ error: "unexpected" }, 500));
+    t.db.exec("DROP TABLE repairs");
+    for (const n of [30, 31, 32]) addPull(t, n, "s1");
+    // #30: an apply whose handing over was cut short, and a plan that waits for it.
+    addRun(t, { id: "a30", number: 30, project: "app", command: "apply", status: "waiting", tx: "T30" });
+    addRun(t, { id: "q30", number: 30, project: "db", command: "plan", status: "waiting", tx: null });
+    // #31: a plan whose handing over was cut short.
+    addRun(t, { id: "q31", number: 31, project: "app", command: "plan", status: "waiting", tx: null });
+    // #32: a plan that waits for an apply that runs.
+    addRun(t, { id: "a32", number: 32, project: "app", command: "apply", status: "running", tx: "T32" });
+    addRun(t, { id: "q32", number: 32, project: "db", command: "plan", status: "waiting", tx: null });
+    t.db.prepare("UPDATE runs SET deadline = NULL, started_at = NULL, finished_at = NULL WHERE status = 'waiting'").run();
+    const before = Date.now();
+    expect(migrateOrchestration(sqlStorage(t.db)).has("runs.due")).toBe(true);
+    const deadline = (id: string) => t.o.getRun(id).deadline as number | null;
+    expect(deadline("a30")).toBeGreaterThanOrEqual(before);
+    expect(deadline("q31")).toBeGreaterThanOrEqual(before);
+    expect([deadline("q30"), deadline("q32")]).toEqual([null, null]);
+    const handed: string[] = [];
+    t.o.dispatchAgain = async (r: { id: string }) => void handed.push(r.id);
+    await t.o.alarm();
+    expect(handed.sort()).toEqual(["a30", "q31"]);
+    // Once: a run this build leaves waiting with no time is one that waits for something.
+    t.db.prepare("UPDATE runs SET deadline = NULL WHERE id = 'q31'").run();
+    expect(migrateOrchestration(sqlStorage(t.db)).has("runs.due")).toBe(false);
+    expect(deadline("q31")).toBeNull();
+  });
+});

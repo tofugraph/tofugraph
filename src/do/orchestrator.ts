@@ -81,7 +81,8 @@ const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
 
 /**
  * Adds the columns that are missing, and repairs what builds before this one left. Returns the columns added, as
- * "table.column". claimMs is how long a workflow has to claim its run.
+ * "table.column", and "runs.due" when a repair made runs due: the alarm is to be set for them. claimMs is how long a
+ * workflow has to claim its run.
  */
 export function migrateOrchestration(sql: SqlStorage, claimMs = CLAIM_TIMEOUT): Set<string> {
   const added = new Set<string>();
@@ -147,6 +148,16 @@ export function migrateOrchestration(sql: SqlStorage, claimMs = CLAIM_TIMEOUT): 
          WHERE executor = 'actions' AND status = 'waiting' AND installation IS NOT NULL AND dispatch_tries = 0`,
     ),
   );
+  // A run that waits with no time to be handed over again was left by a server from before every waiting run had one,
+  // whose handing it over was cut short: nothing would take it up. It is due now, and the alarm hands it over, or ends
+  // it if it may no longer run. A plan that waits for its pull request's applies to end keeps waiting for them.
+  once("orphaned-runs", () => {
+    const orphaned = `status = 'waiting' AND deadline IS NULL AND NOT (command = 'plan' AND EXISTS (SELECT 1 FROM runs a
+      WHERE a.repo = runs.repo AND a.number = runs.number AND a.command = 'apply' AND a.status IN ('waiting', 'dispatched', 'running')))`;
+    if (!sql.exec(`SELECT 1 FROM runs WHERE ${orphaned}`).toArray().length) return;
+    sql.exec(`UPDATE runs SET deadline = ? WHERE ${orphaned}`, now);
+    added.add("runs.due");
+  });
   if (columns("events").includes("head")) {
     // A build kept the head an apply comment was first read at on its delivery's queued event, and a build after it
     // kept heads apart and did not read it: an attempt that build made after a push recorded the head of that
@@ -1224,8 +1235,10 @@ export class Orchestrator {
       // On the same head, the projects planned by name stay recorded, though none is shown while the settings
       // cannot be read: once they can again, those projects can still be applied, and are applied on merge.
       if (moved) pull.projects = "[]";
-      this.savePull(pull);
-      this.markMoved(false);
+      this.ctx.storage.transactionSync(() => {
+        this.savePull(pull);
+        this.markMoved(false);
+      });
       // One that had statuses keeps getting them, so that a required status does not wait forever on a head without
       // the file.
       if (pull.config_error || this.heldOf(pull).length || pull.statuses !== "{}") await this.publish(pull);
@@ -1247,14 +1260,21 @@ export class Orchestrator {
       delete pending.sha;
       pull.config = JSON.stringify(pending);
     }
-    this.savePull(pull);
+    // The delivery counts as having planned the head together with what it records for it: should this object stop
+    // after, while the plans are handed over, an attempt after this one finds the head handled and keeps its plans.
     if (autoplan.length) {
+      this.savePull(pull);
       await this.startPlans(pull, autoplan, actor, () => {
         pull.config = read;
         this.sql.exec("UPDATE pulls SET config = ? WHERE repo = ? AND number = ?", read, pull.repo, pull.number);
+        this.markMoved(false);
+      });
+    } else {
+      this.ctx.storage.transactionSync(() => {
+        this.savePull(pull);
+        this.markMoved(false);
       });
     }
-    this.markMoved(false);
     await this.publish(pull);
     return true;
   }
@@ -1415,12 +1435,16 @@ export class Orchestrator {
     // Open now, but recorded as closed: it was reopened and the reopen was not handled yet. It is handled here,
     // so that the late reopen event does not discard what this comment starts.
     const reopened = !!known && known.state !== "open";
+    // Settings not read at the head, as when handling its push stopped before its plans were started, leave the
+    // head's discards, projects and autoplan to do: they are done here first, as the push's event would, since
+    // this command may read the settings at the head and that event would then find the head handled.
+    const unread = !!known && this.config(known)?.sha !== pr.head.sha;
     // The head can move, and the pull request close, while its settings are read: the command is not run then. An
     // earlier attempt that moved the pull request and was cut short before it planned it has it planned afresh. The
     // plans the head gets are not the command's: they are not recorded as the delivery's, so that an attempt after
     // one that failed later still runs the command.
     const afresh = reopened || this.deliveryMoved();
-    if (fresh || afresh) {
+    if (fresh || afresh || unread) {
       this.commentRefresh = true;
       let refreshed: boolean;
       try {
@@ -2049,21 +2073,23 @@ export class Orchestrator {
    * their plans, and the transactions in keep are left alone.
    */
   private async discardPlans(pull: PullRow, names: Set<string> | null, why: string, keepApplies = false, keep: Set<string> | null = null): Promise<void> {
-    if (!keepApplies) {
-      // Applies that have not been claimed yet go first, so that the plans they would apply are aborted with them:
-      // those that wait to be dispatched, and those whose workflow or agent has not claimed them yet. An apply of a
-      // kept plan is not.
-      for (const r of this.runs(pull)) {
-        if (r.command === "apply" && (r.status === "waiting" || r.status === "dispatched") && (!names || names.has(r.project)) && !(r.tx_id && keep?.has(r.tx_id))) {
-          r.status = "cancelled";
-          r.error = why;
-          r.finished_at = Date.now();
-          r.deadline = null;
-          this.putRun(r);
-        }
+    // Applies that have not been claimed yet go first, so that the plans they would apply are aborted with them:
+    // those that wait to be dispatched, and those whose workflow or agent has not claimed them yet. An apply of a
+    // kept plan is not. With keepApplies they are kept, except one handed over by a server before this one without
+    // the settings it was approved under: its claim is refused, so it would only keep its plan's reservations
+    // unseen until it fails.
+    for (const r of this.runs(pull)) {
+      const unclaimed = r.status === "waiting" || r.status === "dispatched";
+      const unclaimable = r.status === "dispatched" && !r.policy;
+      if (r.command === "apply" && (keepApplies ? unclaimable : unclaimed) && (!names || names.has(r.project)) && !(r.tx_id && keep?.has(r.tx_id))) {
+        r.status = "cancelled";
+        r.error = why;
+        r.finished_at = Date.now();
+        r.deadline = null;
+        this.putRun(r);
       }
-      this.armAlarm();
     }
+    this.armAlarm();
     // Holds that are settled by now are dropped first, so their plans are discarded below.
     await this.refreshHeld(pull);
     const runs = this.runs(pull);
@@ -3064,6 +3090,11 @@ export class Orchestrator {
    * of them. It is set right away, not after an await, so that it is
    * stored together with the change that made it due.
    */
+  /** Sets the alarm for what is due, as after a migration that made runs due (see migrateOrchestration). */
+  armDue(): Promise<void> | null {
+    return this.armAlarm();
+  }
+
   private armAlarm(): Promise<void> | null {
     const next = this.sql.exec<{ t: number | null }>(
       `SELECT MIN(t) AS t FROM (SELECT MIN(deadline) AS t FROM runs WHERE deadline IS NOT NULL AND status IN ('waiting', 'dispatched', 'running')

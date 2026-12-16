@@ -155,8 +155,11 @@ export class TenantDO extends DurableObject<Env> {
       }
     }
     // Applies that were running when the server learned to fence them are listed until they are confirmed.
-    if (migrateOrchestration(this.sql, claimTimeoutOf(this.env)).has("runs.protocol")) this.orch.adoptLegacyRuns();
+    const migrated = migrateOrchestration(this.sql, claimTimeoutOf(this.env));
+    if (migrated.has("runs.protocol")) this.orch.adoptLegacyRuns();
     this.orch.adoptPendingCloses();
+    // The alarm hands over the runs a repair made due.
+    if (migrated.has("runs.due")) void this.orch.armDue();
     this.sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS audit_by_ref ON audit (ref)");
   }
 

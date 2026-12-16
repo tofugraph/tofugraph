@@ -34,7 +34,10 @@ function handledInPart(n: number, recorded: object): { t: OrchDb; aborted: strin
   t.o.gh = async () => ({ json: async () => open(n, "s2") });
   t.o.publish = async () => undefined;
   const planned: string[][] = [];
-  t.o.startPlans = async (_: unknown, projects: { name: string }[]) => void planned.push(projects.map((p) => p.name));
+  t.o.startPlans = async (_: unknown, projects: { name: string }[], __: string, recorded?: () => void) => {
+    planned.push(projects.map((p) => p.name));
+    recorded?.();
+  };
   return { t, aborted, planned };
 }
 
@@ -59,10 +62,27 @@ describe("a push whose handling stopped after its head was recorded", () => {
     t.o.permission = async () => "write";
     t.o.runRefusal = () => null;
     await t.o.comment(1, repo, 13, "alice", parseCommand("tofugraph plan"));
-    expect(planned).toEqual([["db"]]);
+    // The head's autoplan, as its push's event would start it, then the comment's plan.
+    expect(planned).toEqual([["db"], ["db"]]);
     // The plan of app, which the head no longer lists, is discarded with what it reserved.
     expect(aborted).toEqual(["T13"]);
     expect(JSON.parse(pullRow(t, 13).projects)).toEqual(["db"]);
+  });
+
+  it("discards with them a plan whose apply was handed over by a server before this one, which cannot claim it", async () => {
+    const { t, aborted } = handledInPart(18, settings("s1"));
+    t.o.permission = async () => "write";
+    t.o.runRefusal = () => null;
+    // The apply of app's plan was handed over without the settings it was approved under: its claim is refused.
+    addRun(t, { id: "a18", number: 18, project: "app", command: "apply", status: "dispatched", tx: "T18" });
+    // One of db's plan, handed over under them, is not claimed yet either: it goes too, as when the head moves.
+    addRun(t, { id: "q18", number: 18, project: "db", command: "plan", status: "succeeded", tx: "U18", changes: 1 });
+    addRun(t, { id: "b18", number: 18, project: "db", command: "apply", status: "dispatched", tx: "U18" });
+    t.db.prepare("UPDATE runs SET policy = 'digest' WHERE id = 'b18'").run();
+    await t.o.comment(1, repo, 18, "alice", parseCommand("tofugraph plan -p app"));
+    expect(t.o.getRun("a18")).toMatchObject({ status: "cancelled" });
+    expect(t.o.getRun("b18")).toMatchObject({ status: "cancelled" });
+    expect(aborted).toEqual(["T18", "U18"]);
   });
 
   it("discards the earlier head's plans when someone comments before its event comes again", async () => {
@@ -74,12 +94,32 @@ describe("a push whose handling stopped after its head was recorded", () => {
     addRun(t, { id: "q15", number: 15, project: "db", command: "plan", status: "succeeded", tx: "U15", changes: 1 });
     await t.o.comment(1, repo, 15, "alice", parseCommand("tofugraph plan"));
     expect(aborted).toEqual(["U15"]);
-    expect(planned).toEqual([["db"]]);
+    expect(planned).toEqual([["db"], ["db"]]);
     expect((t.db.prepare("SELECT status FROM runs WHERE id = 'p15'").get() as { status: string }).status).toBe("succeeded");
   });
 });
 
 describe("a push whose handling stopped while its plans were being started", () => {
+  for (const [n, command, after] of [
+    [16, "tofugraph apply", []],
+    [17, "tofugraph plan -p app", [["app"]]],
+  ] as const) {
+    it(`has its plans started by a later \`${command}\` comment, before the comment reads the settings`, async () => {
+      // The push of s2 was handled up to its plans: the settings were read there, but not yet recorded as read.
+      const { t, planned } = handledInPart(n, settings());
+      t.db.prepare(`UPDATE pulls SET projects = '["db"]' WHERE number = ?`).run(n);
+      t.db.prepare("UPDATE runs SET status = 'cancelled' WHERE number = ?").run(n);
+      t.o.permission = async () => "write";
+      t.o.runRefusal = () => null;
+      await t.o.comment(1, repo, n, "alice", parseCommand(command));
+      expect(planned).toEqual([["db"], ...after]);
+      expect(JSON.parse(pullRow(t, n).config!).sha).toBe("s2");
+      // The push's event, coming again, finds the head handled.
+      await t.o.refresh(1, repo, open(n, "s2"), "autoplan");
+      expect(planned).toEqual([["db"], ...after]);
+    });
+  }
+
   it("is handled as a new head when an event for it comes again, and its plans are started then", async () => {
     const { t } = handledInPart(14, settings("s1"));
     // The real startPlans, whose runs are not handed over here; the object stops the first time it reads the policy.
@@ -180,5 +220,61 @@ describe("a pull request whose first run cannot be handed over", () => {
     await t.o.startPlans(pull, [app], "alice");
     await t.o.publish(pull);
     expect(posted).toBe(1);
+  });
+});
+
+describe("a comment that brought a new head, tried again", () => {
+  /** Pull request n recorded at s1, whose comment, delivered as c<n>, is the first the server hears of s2, which changes files. */
+  function newHead(n: number, files: string[]): OrchDb {
+    const t = orchDb((_, path) => json({ error: `unexpected ${path}` }, 500));
+    addPull(t, n, "s1");
+    t.db.prepare(`UPDATE pulls SET config = ?, projects = '["app"]' WHERE number = ?`).run(JSON.stringify(settings("s1")), n);
+    t.o.loadConfig = async (_: unknown, pull: { head_sha: string; config: string | null; config_error: string | null }) => {
+      const cfg = settings(pull.head_sha);
+      pull.config = JSON.stringify(cfg);
+      pull.config_error = null;
+      return cfg;
+    };
+    t.o.gh = async () => ({ json: async () => open(n, "s2") });
+    t.o.changedFiles = async () => files;
+    t.o.publish = async () => undefined;
+    t.o.permission = async () => "write";
+    t.o.runRefusal = () => null;
+    t.db.prepare("INSERT INTO events (delivery, key, name, payload, attempts, next_at, received_at, error) VALUES (?, ?, 'issue_comment', '{}', 1, 0, ?, NULL)").run(`c${n}`, `acme/infra#${n}`, Date.now());
+    t.o.delivery = `c${n}`;
+    return t;
+  }
+
+  it("finds the head handled when the head changed nothing to plan", async () => {
+    const t = newHead(20, ["README.md"]);
+    t.o.dispatch = async () => undefined;
+    await t.o.comment(1, repo, 20, "alice", parseCommand("tofugraph plan -p app"));
+    // Tried again, the delivery does not handle the head afresh, which would discard the plan it started.
+    expect(t.o.deliveryMoved()).toBe(false);
+    expect(t.db.prepare("SELECT status FROM runs WHERE number = 20 AND command = 'plan'").all()).toEqual([{ status: "waiting" }]);
+  });
+
+  it("keeps the head's plans once they were recorded, though handing them over was cut short", async () => {
+    // s2 changes only db.
+    const t = newHead(19, ["infra/db/main.tf"]);
+    // The object stops while it hands over the first plan it recorded.
+    let stop = true;
+    t.o.dispatch = async () => {
+      if (stop) {
+        stop = false;
+        throw new Error("the object stopped");
+      }
+    };
+    const command = parseCommand("tofugraph plan -p app");
+    const plans = () => t.db.prepare("SELECT id, project, status FROM runs WHERE number = 19 AND command = 'plan' ORDER BY created_at, rowid").all() as { id: string; project: string; status: string }[];
+    await expect(t.o.comment(1, repo, 19, "alice", command)).rejects.toThrow("the object stopped");
+    const [autoplan] = plans();
+    expect(plans()).toEqual([{ id: autoplan!.id, project: "db", status: "waiting" }]);
+    // Tried again, the comment keeps the head's plan of db, which the alarm hands over, and runs its command.
+    await t.o.comment(1, repo, 19, "alice", command);
+    expect(plans().map((r) => [r.id === autoplan!.id ? "autoplan" : r.project, r.status])).toEqual([
+      ["autoplan", "waiting"],
+      ["app", "waiting"],
+    ]);
   });
 });
