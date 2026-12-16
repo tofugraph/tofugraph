@@ -260,6 +260,8 @@ function internalHeaders(ref: StateRef, p: Principal): Headers {
   if (p.tx !== undefined) h.set("x-tg-bound-tx", p.tx);
   if (p.recoveryOnly) h.set("x-tg-recovery-only", "1");
   if (p.legacyRun) h.set("x-tg-legacy-run", "1");
+  // A key limited to some states may not read the tenant's settings, its retention policy among them.
+  if (p.states) h.set("x-tg-scoped", "1");
   return h;
 }
 

@@ -99,6 +99,8 @@ interface Caller {
   recoveryOnly: boolean;
   /** For the token of an apply run from before runners asked first: it may be applying without having said so. */
   legacyRun: boolean;
+  /** For a key limited to some states, which may not read the tenant's retention policy. */
+  scoped: boolean;
 }
 
 interface TxLog {
@@ -315,6 +317,7 @@ export class StateDO extends DurableObject<Env> {
         boundTx: req.headers.get("x-tg-bound-tx"),
         recoveryOnly: req.headers.get("x-tg-recovery-only") === "1",
         legacyRun: req.headers.get("x-tg-legacy-run") === "1",
+        scoped: req.headers.get("x-tg-scoped") === "1",
       };
       const [, area, ...rest] = url.pathname.split("/");
       if (area === "backend" && rest.length === 1) return await this.backend(req, url, ref, c, rest[0]!);
@@ -1434,6 +1437,10 @@ export class StateDO extends DurableObject<Env> {
       }
       case "tx.get": {
         const t = this.getTx(id);
+        // A run that stopped reporting may read only the apply it started, as it may use only that one (see mayUse).
+        if (c.recoveryOnly && t.apply_started_by !== c.principal && !(c.legacyRun && c.boundTx === t.id && t.apply_started_by === null)) {
+          throw new HttpError(409, `the run stopped reporting before it started the apply of transaction ${t.id}, so it may no longer use it; nothing was applied`);
+        }
         // What an apply may have left in it, so that callers can tell whether it is safe to abort.
         return json({ ...txView(t), applied: t.status === "open" ? this.appliedPart(t) : null });
       }
@@ -1642,7 +1649,7 @@ export class StateDO extends DurableObject<Env> {
       if ("error" in r) throw new HttpError(400, r.error);
       p = r.policy;
       const tenant = await this.tenantPolicy();
-      const msg = floorError(tenant, p);
+      const msg = floorError(tenant, p, !c.scoped);
       if (msg) throw new HttpError(400, msg);
     }
     // Read again: the tenant call above may have let another request in.
@@ -1672,17 +1679,20 @@ export class StateDO extends DurableObject<Env> {
    * Prunes now. The fields given replace those of the state's policy for this run only; the tenant's keep_days
    * stays a floor, and a max_days given may not be less than the keep_days that applies.
    */
-  private async pruneNow(body: unknown, by: { ref: StateRef; c: Caller }): Promise<{ policy: RetentionPolicy; deleted: number[] }> {
+  private async pruneNow(body: unknown, by: { ref: StateRef; c: Caller }): Promise<{ policy?: RetentionPolicy; deleted: number[] }> {
     const r = parsePolicy(body ?? {});
     if ("error" in r) throw new HttpError(400, r.error);
     const tenant = await this.tenantPolicy();
-    const msg = floorError(tenant, r.policy);
+    // A key limited to some states is not told the tenant's policy, neither in a refusal nor in the policy that applied.
+    const show = !by.c.scoped;
+    const msg = floorError(tenant, r.policy, show);
     if (msg) throw new HttpError(400, msg);
     const policy = this.statePolicy(tenant, r.policy);
     if (r.policy.max_days != null && policy.max_days !== r.policy.max_days) {
-      throw new HttpError(400, `max_days must not be less than keep_days (${policy.keep_days})`);
+      throw new HttpError(400, show ? `max_days must not be less than keep_days (${policy.keep_days})` : "max_days must not be less than the keep_days that applies");
     }
-    return { policy, ...(await this.prune(policy, by)) };
+    const done = await this.prune(policy, by);
+    return show ? { policy, ...done } : done;
   }
 
   // ---- audit outbox ----------------------------------------------------

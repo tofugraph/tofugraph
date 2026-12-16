@@ -135,6 +135,27 @@ describe("keys limited to some states", () => {
     expect((await call("GET", "/api/v1/states/acme/team-a-1/default", k)).status).toBe(200);
   });
 
+  it("is not told the tenant's retention policy by a state's prune or retention", async () => {
+    const tenant = { keep_days: 30, keep_versions: 7, max_days: 400 };
+    expect((await call("PUT", "/api/v1/tenants/acme/retention", ROOT_KEY, tenant)).status).toBe(200);
+    try {
+      const S = "/api/v1/states/acme/team-a-1/default";
+      const pruned = await call("POST", `${S}/prune`, keys["a-admin"]!, {});
+      expect(pruned.status, pruned.text).toBe(200);
+      expect(pruned.json.policy).toBeUndefined();
+      const low = await call("POST", `${S}/prune`, keys["a-admin"]!, { keep_days: 1 });
+      expect(low.status).toBe(400);
+      expect(low.text).not.toContain("30");
+      const set = await call("PUT", `${S}/retention`, keys["a-admin"]!, { keep_days: 1 });
+      expect(set.status).toBe(400);
+      expect(set.text).not.toContain("30");
+      // A key for all states is told.
+      expect((await call("POST", `${S}/prune`, keys.admin!, {})).json.policy).toMatchObject(tenant);
+    } finally {
+      expect((await call("PUT", "/api/v1/tenants/acme/retention", ROOT_KEY, {})).status).toBe(200);
+    }
+  });
+
   it("creates only keys within its own states, and no agent keys", async () => {
     const k = keys["a-admin"]!;
     for (const body of [

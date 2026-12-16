@@ -454,4 +454,24 @@ describe.skipIf(!BIN)("pull requests", () => {
     expect((await api("PUT", "/api/v1/tenants/acme/orchestration", adminKey, cfg)).status).toBe(200);
     gh.configs.delete("main");
   });
+
+  it("publishes passing statuses on a head that removes the configuration file", async () => {
+    gh.onDispatch = () => undefined; // no job picks it up
+    try {
+      h.commit("rm1", "a9", "b1");
+      gh.pulls.set(19, { number: 19, sha: "rm1", ref: "pr19", files: ["infra/app/main.tf"], mergeable: true, reviews: [] });
+      await gh.webhook(url, "pull_request", gh.pullEvent("opened", 19));
+      await until("the first head's statuses", async () => gh.statuses.some((s) => s.sha === "rm1" && s.context === "tofugraph/apply"));
+      // The next commit removes .tofugraph.yml.
+      h.commit("rm2", "a9", "b1");
+      gh.configs.delete("rm2");
+      gh.pulls.get(19)!.sha = "rm2";
+      await gh.webhook(url, "pull_request", gh.pullEvent("synchronize", 19));
+      await until("the new head's statuses", async () =>
+        ["tofugraph/plan", "tofugraph/apply"].every((c) => gh.statuses.some((s) => s.sha === "rm2" && s.context === c && s.state === "success")),
+      );
+    } finally {
+      gh.onDispatch = (d) => void h.actionsJob(d);
+    }
+  });
 });

@@ -276,12 +276,16 @@ describe("an apply that stops sending heartbeats", () => {
     const refused = await start("run:quiet", true);
     expect(refused.status).toBe(409);
     expect(await refused.text()).toContain("stopped reporting before it started the apply");
+    // Nor may it read the transaction, its intent or its log.
+    expect((await stub.fetch(`http://state/api/transactions/${tx}`, { headers: as("run:quiet", true) })).status).toBe(409);
     expect((await start("run:quiet", false)).status).toBe(200);
     // Once it started the apply, it may still read and finish it.
     const read = await stub.fetch(`http://state/api/transactions/${tx}/plan`, { headers: as("run:quiet", true) });
     expect(read.status).toBe(200);
     expect(await read.text()).toBe("PLAN 6");
     expect((await stub.fetch(`http://state/api/transactions/${tx}/plan`, { headers: as("run:other", true) })).status).toBe(409);
+    expect((await stub.fetch(`http://state/api/transactions/${tx}`, { headers: as("run:quiet", true) })).status).toBe(200);
+    expect((await stub.fetch(`http://state/api/transactions/${tx}`, { headers: as("run:other", true) })).status).toBe(409);
     expect((await h.api("POST", T(tx, "/abort"), h.adminKey, { discard_state: true })).status).toBe(200);
   });
 
