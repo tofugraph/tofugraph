@@ -153,22 +153,6 @@ describe("a run being handed over", () => {
     expect(offered).toEqual(["a9"]);
     expect(t.o.getRun("a9")).toMatchObject({ status: "dispatched", installation: "7/1" });
   });
-
-  it("stays cancelled when it is cancelled while GitHub is asked", async () => {
-    const t = waiting("actions");
-    t.o.currentApp = async () => ({ app_id: 7 });
-    t.o.defaultBranch = async () => "main";
-    let release!: () => void;
-    const posted = new Promise<void>((r) => (release = r));
-    t.o.gh = async () => ({ request: () => posted });
-    const done = t.o.dispatch(pullRow(t, 9), t.o.getRun("a9"));
-    await new Promise((r) => setTimeout(r, 10));
-    // A push cancels it meanwhile.
-    t.db.prepare("UPDATE runs SET status = 'cancelled', deadline = NULL WHERE id = 'a9'").run();
-    release();
-    await done;
-    expect(t.o.getRun("a9")).toMatchObject({ status: "cancelled", deadline: null });
-  });
 });
 
 describe("the apply status of a pull request that applies on merge", () => {

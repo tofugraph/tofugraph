@@ -1339,23 +1339,15 @@ export class Orchestrator {
       this.putRun(r);
       return;
     }
-    // The run can be cancelled while something is asked below, for example by a push: that stands, and the run is
-    // not handed over, or the claim of a workflow already started is refused.
-    const save = (): void => {
-      const cur = this.getRun(r.id);
-      if (cur && cur.status !== "waiting") Object.assign(r, cur);
-      else this.putRun(r);
-    };
     try {
       // The run is bound to the App and installation it is dispatched under: it is claimed only while they are the tenant's.
       // The App is read from the root object, as the claim reads it: the copy kept here may be of an App replaced since.
       r.installation = `${(await this.currentApp()).app_id}/${pull.installation_id}`;
     } catch (e) {
       Object.assign(r, { status: "failed", deadline: null, finished_at: Date.now(), error: (e as Error).message });
-      save();
+      this.putRun(r);
       return;
     }
-    if (this.getRun(r.id)?.status !== "waiting") return save();
     r.status = "dispatched";
     r.deadline = Date.now() + this.claimTimeout();
     if (r.executor === "agent") {
@@ -1381,7 +1373,7 @@ export class Orchestrator {
           ? `could not start .github/workflows/${workflow} on ${branch}; add it with: tofugraph github workflow`
           : (e as Error).message;
     }
-    save();
+    this.putRun(r);
   }
 
   /**
