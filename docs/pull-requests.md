@@ -194,6 +194,11 @@ projects:
   late reopen does not discard plans made since the pull request was
   reopened, a late close of a pull request that was reopened and merged
   since is taken for the merge, and each close or merge is handled once.
+  When GitHub cannot say how the pull request is now, a close is taken as
+  its delivery says only if it is about the commit recorded last, and a
+  merged pull request is never taken for closed. A close that a server
+  before this one was still trying again when it was replaced is tried
+  again by this one.
   An apply is refused if the pull request's head moved while it was
   checked, and a comment is dropped if the head moves while the comment
   reads the settings of a new head. A late event for the current head
@@ -237,8 +242,8 @@ apply requirements:
   without any other CI cannot meet this requirement.
 
 An apply comment applies the head it was first read at. If handling it
-fails and it is tried again after a push, it is refused: comment again to
-apply the new head.
+fails and it is tried again after a push, or GitHub sends it again after
+its tries ran out, it is refused: comment again to apply the new head.
 
 Comments on pull requests from forks are ignored.
 
@@ -261,14 +266,21 @@ Comments on pull requests from forks are ignored.
   Otherwise the comment says why nothing was applied, and the plans are
   discarded, as they are when a pull request is closed. A close or merge
   that cannot be handled, for example while GitHub does not answer, is
-  tried again, as every webhook delivery is.
+  tried again, as every webhook delivery is. A merge tried again goes on
+  where it stopped: the applies it already started are kept, and while
+  GitHub does not answer its checks, the plans are kept too, until the last
+  try. Once a merge's checks pass, an earlier error reading
+  `.tofugraph.yml` is no longer shown.
 
 The pull request has one comment that Tofugraph keeps editing, with a row
 per project and each plan's output, and two commit statuses:
 `tofugraph/plan` and `tofugraph/apply`. Make `tofugraph/apply` a required
-status to keep unapplied plans from being merged. A pull request that had
-statuses keeps getting them on every new head, also one that removes
-`.tofugraph.yml`: with no projects, both pass.
+status to keep unapplied plans from being merged. With `apply: on_merge`,
+`tofugraph/apply` stays pending while a plan would not be applied on merge,
+for example because the default branch changed how the pull request
+applies since it was planned; comment `tofugraph plan` to plan again. A
+pull request that had statuses keeps getting them on every new head, also
+one that removes `.tofugraph.yml`: with no projects, both pass.
 
 ## Runs and timeouts
 

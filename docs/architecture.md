@@ -102,8 +102,10 @@ dispatch that was cut short is picked up by the alarm, and a delivery that
 is handled again after it queued its runs, whether tried again or sent
 again, only shows them. The plans that a comment's new head gets are not
 the comment's own: a comment tried again after them still runs its command.
-An apply comment records the head it was first read at, and when it is
-tried again after a push it is refused rather than applying the new head.
+An apply comment records the head it was first read at, kept for as long
+as deliveries are remembered, and when it is tried again after a push, or
+sent again once its tries ran out, it is refused rather than applying the
+new head.
 A plan that waits for a pull request's apply is started when that apply
 ends only if it was never sent; one whose dispatch is to be tried again,
 or whose last attempt's workflow may still claim it, is left to the alarm,

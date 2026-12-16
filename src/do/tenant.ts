@@ -156,6 +156,7 @@ export class TenantDO extends DurableObject<Env> {
     }
     // Applies that were running when the server learned to fence them are listed until they are confirmed.
     if (migrateOrchestration(this.sql).has("runs.protocol")) this.orch.adoptLegacyRuns();
+    this.orch.adoptPendingCloses();
     this.sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS audit_by_ref ON audit (ref)");
   }
 
