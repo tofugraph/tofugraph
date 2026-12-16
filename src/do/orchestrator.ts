@@ -1134,6 +1134,9 @@ export class Orchestrator {
         }
         if (!why.length && ready.length) {
           pull.note = notes.join("\n\n") || null;
+          // The settings were just read again and checked, from the default branch and the tenant: an error left from
+          // an earlier read is over, and must not hide what the merge applies.
+          pull.config_error = null;
           this.audit(`github:${merger}`, "pull.apply", `${pull.repo}#${pull.number}`, `on merge: ${ready.map((v) => v.name).join(", ")}`);
           // The plans that are not applied end with the pull request, so that their reservations do not block other plans.
           const applying = new Set(ready.map((v) => v.name));
@@ -1300,8 +1303,10 @@ export class Orchestrator {
     const failed = await this.requirements(gh, pull, cfg, pr.mergeable);
     if (failed.length) return refuse(failed.join(" "));
     // The pull request can change while GitHub is asked: what was checked must be its head, and it must still be open.
-    const live = await gh.json<PullPayload>("GET", `/repos/${pull.repo}/pulls/${pull.number}`);
+    const live = await gh.json<PullPayload & { mergeable: boolean | null }>("GET", `/repos/${pull.repo}/pulls/${pull.number}`);
     if (live.state !== "open" || live.merged || live.head.sha !== pull.head_sha) return refuse("the pull request changed while the apply was checked; comment again.");
+    // Conflicts GitHub found meanwhile, for example after the base branch moved, refuse it as they would have before.
+    if (new Set([...cfg.require, ...this.central().require]).has("mergeable") && live.mergeable === false) return refuse("The pull request has merge conflicts.");
     // So can the tenant's settings, even and back: what was checked must be what applies.
     if (this.settingsGeneration !== generation || (await this.policyDigest(cfg)) !== policy) {
       return refuse("the tenant's settings changed while the apply was checked; comment again.");
@@ -2799,7 +2804,18 @@ export class Orchestrator {
     const comment = !!(cfg || pull.config_error || pull.note || held.length || pull.comment_id);
     const withStatuses = !!(cfg || pull.config_error || held.length || posted);
     if (!comment && !withStatuses) return unknown;
-    const input: CommentInput = { sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects: this.views(pull), note: pull.note, configError: pull.config_error, held };
+    const views = this.views(pull);
+    // With apply on merge, a plan that a merge would not apply, because how the pull request applies changed since
+    // it was planned, keeps the apply status pending: a required status must not let the merge through.
+    let replan: string[] = [];
+    if (cfg?.apply === "on_merge") {
+      const policy = await this.policyDigest(cfg);
+      replan = views
+        .filter((v) => v.plan?.status === "succeeded" && planHasChanges(v.plan.summary) && !v.apply)
+        .filter((v) => !policy || !this.frozenPlan(pull, v.plan!.tx_id) || this.planPolicy(pull, v.plan!.tx_id) !== policy)
+        .map((v) => v.name);
+    }
+    const input: CommentInput = { sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects: views, note: pull.note, configError: pull.config_error, held, replan };
     const gh = await this.gh(pull.installation_id);
     let failed: unknown = null;
     if (comment) {

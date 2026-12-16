@@ -392,6 +392,30 @@ describe("pull request settings", () => {
 describe("what a command and a claim go by", () => {
   const TWO = TOFUGRAPH_YML + "  - name: app2\n    dir: infra/app2\n    state: app2\n";
 
+  it("refuses an apply when GitHub finds merge conflicts while the apply is checked", async () => {
+    const n = 40;
+    h.commit("p40", "a2", "b1", TOFUGRAPH_YML.replace("require: [approved]", "require: [approved, mergeable]"));
+    gh.pulls.set(n, { number: n, sha: "p40", ref: `pr${n}`, files: ["infra/app/main.tf"], mergeable: true, reviews: [{ user: "alice", state: "APPROVED", commit: "p40" }] });
+    const seen = gh.dispatches.length;
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("opened", n));
+    await planJob(seen);
+    // The base branch moves while the reviews are read, and GitHub finds conflicts with it.
+    let moved = false;
+    gh.onRequest = (m, path) => {
+      if (m === "GET" && path === `/repos/acme/infra/pulls/${n}/reviews`) {
+        gh.pulls.get(n)!.mergeable = false;
+        moved = true;
+      }
+    };
+    const before = gh.dispatches.length;
+    await say(n, "tofugraph apply");
+    await refused(n, "apply", "The pull request has merge conflicts.");
+    gh.onRequest = () => undefined;
+    expect(moved).toBe(true);
+    expect(gh.dispatches.length).toBe(before);
+    await close(n);
+  });
+
   it("starts and claims workflows on the branch GitHub names as the default now, not on the one a late comment names", async () => {
     await opened(20, "p20");
     // The default branch is renamed; a comment sent before that arrives now, and names the old one.
@@ -775,6 +799,9 @@ describe("what a command and a claim go by", () => {
     Object.assign(gh.pulls.get(34)!, { state: "closed", merged: true, mergedBy: "alice", mergeCommit: "merge34" });
     await gh.webhook(h.url, "pull_request", gh.pullEvent("closed", 34));
     const d = await until("the apply's dispatch", async () => gh.dispatches[seen]);
+    // The error is over once the merge read the settings again: the comment and statuses show the apply.
+    await until("#34 without the error", async () => !gh.comment(34).includes("The configuration could not be read") && gh.comment(34).includes("queued"));
+    expect(gh.latestStatuses("p34").find((x) => x.context === "tofugraph/plan")).toMatchObject({ state: "success" });
     const { res } = await claimAs(d);
     expect(res.status).toBe(201);
     const tx = ((await res.json()) as { run: { tx_id: string } }).run.tx_id;
