@@ -531,6 +531,13 @@ export class Orchestrator {
       const planned = this.views(pull).filter((v) => v.plan?.status === "succeeded" && v.plan.summary?.instances && !v.apply);
       const ready = planned.filter((v) => this.frozenPlan(pull, v.plan!.tx_id));
       const legacy = planned.filter((v) => !this.frozenPlan(pull, v.plan!.tx_id)).map((v) => v.name);
+      if (ready.length) {
+        // Plans that are not applied, such as ones from before plans were frozen for their apply, release what they
+        // reserved now: nothing else would before they expire.
+        const applying = new Set(ready.map((v) => v.name));
+        const rest = new Set(this.runs(pull).filter((r) => r.command === "plan" && !applying.has(r.project)).map((r) => r.project));
+        if (rest.size) await this.discardPlans(pull, rest, "the pull request was merged");
+      }
       if (legacy.length) pull.note = `These projects were not applied on merge, because they were planned before plans were frozen for their apply: ${legacy.join(", ")}. Apply them from a new pull request.`;
       this.savePull(pull);
       if (ready.length) {
@@ -1160,13 +1167,12 @@ export class Orchestrator {
    * says how they ended.
    */
   adoptLegacyRuns(): void {
-    // A run that failed lately may still be applying: its runner may not have stopped, as with a run that stopped reporting.
+    // A run that failed may still have changed resources, however long ago, and its transaction may still be open: the
+    // state object says which when the hold is settled, and a transaction that ended since is dropped then.
     const rows = this.sql
       .exec<RunRow>(
-        `SELECT * FROM runs WHERE command = 'apply' AND tx_id IS NOT NULL AND started_at IS NOT NULL
-           AND (status = 'running' OR (status = 'failed' AND finished_at > ?))
+        `SELECT * FROM runs WHERE command = 'apply' AND tx_id IS NOT NULL AND started_at IS NOT NULL AND status IN ('running', 'failed', 'cancelled')
          ORDER BY started_at, created_at, id`,
-        Date.now() - LATE_APPLY,
       )
       .toArray();
     const byTx = new Map<string, RunRow[]>();
@@ -1179,6 +1185,36 @@ export class Orchestrator {
       this.hold(pull, r, r.tx_id!, `apply run ${r.id} was ${r.status === "running" ? "running" : "failing"} when the server was upgraded; check that it finished`);
       this.due(pull);
     }
+  }
+
+  /**
+   * The apply run from before runners asked first that may be applying transaction txId of state/workspace, as run:ID:
+   * the last one that started and did not succeed. Its pull request lists the transaction until someone commits or
+   * discards it. The state object asks before it ends such a transaction, which nothing else tells it about.
+   */
+  async legacyApplyRun(state: string, workspace: string, txId: string): Promise<string | null> {
+    return this.serialize(async () => {
+      const attempts = this.sql
+        .exec<RunRow>(
+          `SELECT * FROM runs WHERE tx_id = ? AND command = 'apply' AND started_at IS NOT NULL AND protocol IS NULL AND status IN ('running', 'failed', 'cancelled')
+           ORDER BY started_at, created_at, id`,
+          txId,
+        )
+        .toArray()
+        .filter((r) => {
+          const p = JSON.parse(r.project_json) as Project;
+          return p.state === state && p.workspace === workspace;
+        });
+      const r = attempts.at(-1);
+      if (!r) return null;
+      this.revokeSuperseded(attempts);
+      const pull = this.pull(r.repo, r.number);
+      if (pull) {
+        this.hold(pull, r, txId, `apply run ${r.id}, from before the server was upgraded, may have changed resources; check that it finished`);
+        this.due(pull);
+      }
+      return `run:${r.id}`;
+    });
   }
 
   /** Takes a transaction that someone committed or discarded off the pull requests that list it, and updates them. */
@@ -1437,9 +1473,11 @@ export class Orchestrator {
       states: [p.state],
       workspace: p.workspace,
       tx: r.tx_id,
-      // A run that stopped reporting may only finish an apply it started; the state object checks which. One from before
-      // runners asked first never said whether it started, so the state object takes it as applying its own transaction.
-      ...(r.status === "failed" ? { recoveryOnly: true, ...(r.protocol === null ? { legacyRun: true } : {}) } : {}),
+      // A run that stopped reporting may only finish an apply it started; the state object checks which. An apply run
+      // from before runners asked first never says whether it started, so the state object takes it as applying its own
+      // transaction once it uses it, also while it still reports.
+      ...(r.status === "failed" ? { recoveryOnly: true } : {}),
+      ...(r.protocol === null && r.command === "apply" ? { legacyRun: true } : {}),
     };
   }
 
