@@ -536,4 +536,26 @@ describe("starting a run's workflow", () => {
       30_000,
     );
   });
+
+  it("hands over a run that a server from before every waiting run had a time left waiting, once it is upgraded", async () => {
+    await opened(16, "d16");
+    // The alarm that shows the plan on the pull request goes off first: nothing else is due after it.
+    await until("#16's plan shown", async () => gh.comment(16).includes("| app | app/default | +0 ~1 -0 |"), 30_000);
+    // That server recorded a plan of #16 and was replaced before it started its workflow: the run waits with no time.
+    await h.restart((persist) =>
+      onTenantDb(persist, (db) => {
+        db.exec("CREATE TEMP TABLE left AS SELECT * FROM runs WHERE number = 16 AND command = 'plan'");
+        db.exec(`UPDATE left SET id = 'left16', status = 'waiting', deadline = NULL, dispatch_tries = 0, installation = NULL, claim_by = NULL,
+          tx_id = NULL, token_hash = NULL, summary = NULL, plan_sha256 = NULL, policy = NULL, gh_run_id = NULL, started_at = NULL, finished_at = NULL`);
+        db.exec("INSERT INTO runs SELECT * FROM left");
+        db.exec("DELETE FROM repairs WHERE name = 'orphaned-runs'");
+        // Nothing else was due: no alarm is set (the object keeps it under key 1).
+        db.exec("DELETE FROM _cf_METADATA WHERE key = 1");
+      }),
+    );
+    // The next request wakes the tenant's object, whose alarm then hands the run over.
+    await h.runsOf(16);
+    await until("the left run's dispatch", async () => gh.dispatches.some((d) => d.inputs.run === "acme/left16"), 30_000);
+    await close(16);
+  });
 });

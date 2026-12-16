@@ -79,7 +79,8 @@ const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
 
 /**
  * Adds the columns that are missing, and repairs what builds before this one left. Returns the columns added, as
- * "table.column". claimMs is how long a workflow has to claim its run.
+ * "table.column", and "runs.due" when a repair made runs due: the alarm is to be set for them. claimMs is how long a
+ * workflow has to claim its run.
  */
 export function migrateOrchestration(sql: SqlStorage, claimMs = CLAIM_TIMEOUT): Set<string> {
   const added = new Set<string>();
@@ -145,6 +146,16 @@ export function migrateOrchestration(sql: SqlStorage, claimMs = CLAIM_TIMEOUT): 
          WHERE executor = 'actions' AND status = 'waiting' AND installation IS NOT NULL AND dispatch_tries = 0`,
     ),
   );
+  // A run that waits with no time to be handed over again was left by a server from before every waiting run had one,
+  // whose handing it over was cut short: nothing would take it up. It is due now, and the alarm hands it over, or ends
+  // it if it may no longer run. A plan that waits for its pull request's applies to end keeps waiting for them.
+  once("orphaned-runs", () => {
+    const orphaned = `status = 'waiting' AND deadline IS NULL AND NOT (command = 'plan' AND EXISTS (SELECT 1 FROM runs a
+      WHERE a.repo = runs.repo AND a.number = runs.number AND a.command = 'apply' AND a.status IN ('waiting', 'dispatched', 'running')))`;
+    if (!sql.exec(`SELECT 1 FROM runs WHERE ${orphaned}`).toArray().length) return;
+    sql.exec(`UPDATE runs SET deadline = ? WHERE ${orphaned}`, now);
+    added.add("runs.due");
+  });
   if (columns("events").includes("head")) {
     // A build kept the head an apply comment was first read at on its delivery's queued event, and a build after it
     // kept heads apart and did not read it: an attempt that build made after a push recorded the head of that
@@ -2926,6 +2937,11 @@ export class Orchestrator {
    * of them. It is set right away, not after an await, so that it is
    * stored together with the change that made it due.
    */
+  /** Sets the alarm for what is due, as after a migration that made runs due (see migrateOrchestration). */
+  armDue(): Promise<void> | null {
+    return this.armAlarm();
+  }
+
   private armAlarm(): Promise<void> | null {
     const next = this.sql.exec<{ t: number | null }>(
       `SELECT MIN(t) AS t FROM (SELECT MIN(deadline) AS t FROM runs WHERE deadline IS NOT NULL AND status IN ('waiting', 'dispatched', 'running')

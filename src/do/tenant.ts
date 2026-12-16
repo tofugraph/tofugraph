@@ -88,8 +88,10 @@ export class TenantDO extends DurableObject<Env> {
         }
       }
       // Applies that were running when the server learned to fence them are listed until they are confirmed.
-      if (migrateOrchestration(this.sql, claimTimeoutOf(env)).has("runs.protocol")) this.orch.adoptLegacyRuns();
+      const migrated = migrateOrchestration(this.sql, claimTimeoutOf(env));
+      if (migrated.has("runs.protocol")) this.orch.adoptLegacyRuns();
       this.orch.adoptPendingCloses();
+      if (migrated.has("runs.due")) await this.orch.armDue();
       this.sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS audit_by_ref ON audit (ref)");
     });
     // Agents ping to keep their connection open; the answer needs no wake-up.
