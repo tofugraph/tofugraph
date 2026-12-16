@@ -20,12 +20,17 @@ const PERMISSIONS = {
   checks: "read",
 };
 
-const appCache = { app: null as GitHubApp | null, exp: 0 };
+const appCache = { app: null as GitHubApp | null, exp: 0, read: 0 };
 
-async function gitHubApp(env: Env): Promise<GitHubApp | null> {
-  if (appCache.exp > Date.now()) return appCache.app;
+/**
+ * The GitHub App, kept for a minute. Another isolate may have replaced it since: fresh reads it from the root
+ * object, for the steps that must check a link against the App as it is now.
+ */
+async function gitHubApp(env: Env, fresh = false): Promise<GitHubApp | null> {
+  if (!fresh && appCache.exp > Date.now()) return appCache.app;
   appCache.app = await env.ROOT.getByName("root").gitHubApp();
-  appCache.exp = Date.now() + 60_000;
+  appCache.read = Date.now();
+  appCache.exp = appCache.read + 60_000;
   return appCache.app;
 }
 
@@ -106,10 +111,14 @@ export async function handleGitHub(req: Request, url: URL, env: Env): Promise<Re
   const path = url.pathname;
 
   if (path === "/github/webhook" && req.method === "POST") {
-    const app = await gitHubApp(env);
-    if (!app) return error(404, "no GitHub App is set up");
+    let app = await gitHubApp(env);
     const body = new Uint8Array(await req.arrayBuffer());
-    if (!(await verifyWebhook(app.webhook_secret, body, req.headers.get("x-hub-signature-256")))) return error(401, "bad signature");
+    const signature = req.headers.get("x-hub-signature-256");
+    // A delivery signed with another secret may come from an App that replaced the one kept here. It is read again
+    // at most every few seconds, so that bad signatures do not each reach the root object.
+    if ((!app || !(await verifyWebhook(app.webhook_secret, body, signature))) && Date.now() - appCache.read > 5_000) app = await gitHubApp(env, true);
+    if (!app) return error(404, "no GitHub App is set up");
+    if (!(await verifyWebhook(app.webhook_secret, body, signature))) return error(401, "bad signature");
     const name = req.headers.get("x-github-event") ?? "";
     const delivery = req.headers.get("x-github-delivery") ?? "";
     const payload = JSON.parse(new TextDecoder().decode(body)) as Record<string, unknown>;
@@ -192,7 +201,7 @@ export async function handleGitHub(req: Request, url: URL, env: Env): Promise<Re
     const t = await ticketData(env, ticket, "install", false);
     if (!t) return page("Almost done", "<p>To use this installation, link it to a tenant with <code>tofugraph github install --tenant NAME --account ACCOUNT</code> and open the link it prints.</p>", 400);
     if (!Number.isInteger(id) || id <= 0) return page("Missing installation", "<p>GitHub did not say which installation this is.</p>", 400);
-    const app = await gitHubApp(env);
+    const app = await gitHubApp(env, true);
     if (!app) return page("No GitHub App", "<p>Run <code>tofugraph github setup</code> first.</p>", 400);
     if (t.app_id !== app.app_id) return page("Link expired", "<p>The GitHub App was replaced since this link was made. Open the link from <code>tofugraph github install</code> again.</p>", 400);
     if (!app.client_id || !app.client_secret) {
@@ -229,7 +238,7 @@ export async function handleGitHub(req: Request, url: URL, env: Env): Promise<Re
     if (!bind || (await sha256Hex(bind)) !== auth.bind) return NOT_LINKED();
     const id = Number(auth.installation_id);
     const code = url.searchParams.get("code") ?? "";
-    const app = await gitHubApp(env);
+    const app = await gitHubApp(env, true);
     if (!code || !app?.client_id || !app.client_secret || app.app_id !== auth.app_id) return NOT_LINKED();
     let user: string;
     let account: string;

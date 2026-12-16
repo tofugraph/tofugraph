@@ -359,6 +359,11 @@ export class TenantDO extends DurableObject<Env> {
     await this.orch.txResolved(state, workspace, txId);
   }
 
+  /** The apply run from before runners asked first that may be applying transaction txId, as run:ID, or null. */
+  async legacyApplyRun(state: string, workspace: string, txId: string): Promise<string | null> {
+    return this.orch.legacyApplyRun(state, workspace, txId);
+  }
+
   async listRuns(q: { repo?: string | null; number?: number; limit: number; states?: string[] | null }) {
     return this.orch.listRuns(q).map(runView);
   }

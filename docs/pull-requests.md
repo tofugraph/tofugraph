@@ -138,7 +138,11 @@ projects:
   what conditions they apply. The file at the pull request's head may only
   add requirements. A change to these settings takes effect once it is
   merged into the default branch. Projects are read from the head. While
-  the file on the default branch is invalid, nothing is planned or applied.
+  the file on the default branch is invalid, nothing is planned or applied;
+  the settings last read at the same head are kept meanwhile, so that its
+  plans stay listed and a merge after the file is fixed is still applied.
+  A plan or apply run also starts only on the runner the default branch
+  names when its job claims it.
 - A `tofugraph plan` or `tofugraph apply` comment reads the default
   branch's file again once the commenter's access was checked. Each plan
   records the settings it was planned under: the runner, apply mode and
@@ -206,7 +210,8 @@ Comment on the pull request:
 | `tofugraph unlock` | discards the pull request's plans and releases their reservations |
 | `tofugraph help` | lists the commands |
 
-Planning needs write access to the repository. Applying needs write access,
+Planning and unlocking need write access to the repository; unlocking works
+also while the settings cannot be read. Applying needs write access,
 membership of one of the tenant's `apply_teams` when it has any, and the
 apply requirements:
 
@@ -225,6 +230,8 @@ Comments on pull requests from forks are ignored.
 
 - **Opened, reopened or pushed:** the plans of older commits are discarded
   (never one that is being applied), and the changed projects are planned.
+  A pull request recorded as closed is planned again by whichever event
+  finds it open first, a push or a comment as much as its reopen.
 - **Plan:** the runner opens the project's transaction, plans, reserves the
   instances the plan changes, and saves the plan file on the transaction. A
   plan whose changes overlap another open plan fails and names it. A plan
@@ -234,9 +241,11 @@ Comments on pull requests from forks are ignored.
 - **Merged:** with `apply: on_merge`, the plans made at the merged commit
   are applied, if the person who merged it is a member of one of the
   tenant's `apply_teams` (when it has any) and the apply requirements are
-  met, `mergeable` aside. Otherwise the comment says why nothing was
-  applied, and the plans are discarded, as they are when a pull request is
-  closed.
+  met, `mergeable` aside, and the pull request's other plans are discarded.
+  Otherwise the comment says why nothing was applied, and the plans are
+  discarded, as they are when a pull request is closed. A close or merge
+  that cannot be handled, for example while GitHub does not answer, is
+  tried again, as every webhook delivery is.
 
 The pull request has one comment that Tofugraph keeps editing, with a row
 per project and each plan's output, and two commit statuses:

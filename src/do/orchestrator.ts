@@ -158,7 +158,8 @@ const POLICY = 1;
  * base_require those of the default branch alone, so that one it drops
  * changes the policy digest although the head still names it.
  */
-type StoredConfig = RepoConfig & { policy?: number; base_require?: RepoConfig["require"] };
+/** The settings of a pull request, as read at its head commit sha. */
+type StoredConfig = RepoConfig & { policy?: number; base_require?: RepoConfig["require"]; sha?: string };
 
 /** The pull request was closed or merged after the event that is being handled. */
 class Stale extends Error {}
@@ -639,11 +640,12 @@ export class Orchestrator {
         const live = await (await this.gh(installation)).json<PullPayload>("GET", `/repos/${repo.full_name}/pulls/${pr.number}`);
         // Closed or merged since: its "closed" event decides what happens.
         if (live.state !== "open" || live.merged) return;
-        // A reopen plans again only if the close was handled: a late reopen must not discard plans made since.
+        // Open now, but recorded as closed: it was reopened, whichever event says so first, and is planned again. A
+        // late reopen, after the pull request was recorded as open again, must not discard plans made since.
         const known = this.pull(repo.full_name, live.number);
         // An earlier attempt that moved the pull request to this head may have been cut short before it planned it,
         // so it is planned afresh; a late event for the head as it is changes nothing that was started for it.
-        await this.refresh(installation, repo, live, "autoplan", (action === "reopened" && !!known && known.state !== "open") || this.deliveryMoved());
+        await this.refresh(installation, repo, live, "autoplan", (!!known && known.state !== "open") || this.deliveryMoved());
       } else if (action === "closed") await this.closed(installation, repo, pr, retry, last);
     } else if (e.name === "issue_comment" && p.action === "created") {
       const issue = p.issue as { number: number; pull_request?: unknown };
@@ -929,12 +931,16 @@ export class Orchestrator {
       cfg.require = [...new Set([...policy.require, ...cfg.require])];
       cfg.base_require = policy.require;
       cfg.policy = POLICY;
+      cfg.sha = pull.head_sha;
       pull.config = JSON.stringify(cfg);
       pull.config_error = null;
       return cfg;
     } catch (e) {
       if (!(e instanceof ConfigError)) throw e;
-      pull.config = null;
+      // The settings last read at this head are kept while the error lasts, for example while the default branch's
+      // file is being fixed: nothing runs under them, but a merge is still checked against them, and their plans
+      // stay listed, instead of being discarded as if the pull request had none.
+      if (this.config(pull)?.sha !== pull.head_sha) pull.config = null;
       pull.config_error = e.message;
       return null;
     }
@@ -1028,6 +1034,8 @@ export class Orchestrator {
   private async closed(installation: number, repo: Repo, event: PullPayload, retry: boolean, last: boolean): Promise<void> {
     const cur = this.pull(repo.full_name, event.number);
     if (!cur) return;
+    // As for a comment, a merge applies only if the tenant's settings did not change at all while it was checked.
+    const generation = this.settingsGeneration;
     // Deliveries can arrive late and out of order. The pull request is taken as it is now: a late delivery of the
     // event that closed a pull request that was reopened since changes nothing, and one that closed it before it
     // was reopened and merged is taken for the merge. When GitHub cannot say on the last try, the event is taken
@@ -1047,7 +1055,6 @@ export class Orchestrator {
     if (pr.merged && cfg?.apply === "on_merge") {
       const planned = this.views(pull).filter((v) => v.plan?.status === "succeeded" && planHasChanges(v.plan.summary) && !v.apply);
       const notes: string[] = [];
-      const generation = this.settingsGeneration;
       const policy = await this.policyDigest(cfg);
       let ready = planned;
       if (planned.length && !policy) {
@@ -1136,6 +1143,9 @@ export class Orchestrator {
   // ---- comments ----------------------------------------------------------------
 
   private async comment(installation: number, repo: Repo, number: number, user: string, parsed: NonNullable<ReturnType<typeof parseCommand>>): Promise<void> {
+    // The tenant's settings can change, even and back, while anything below is asked: an apply goes ahead only if
+    // they did not change at all since the comment was taken up.
+    const generation = this.settingsGeneration;
     const gh = await this.gh(installation);
     const pr = await gh.json<PullPayload & { mergeable: boolean | null }>("GET", `/repos/${repo.full_name}/pulls/${number}`);
     if (pr.state !== "open") return;
@@ -1194,7 +1204,7 @@ export class Orchestrator {
       // The default branch's settings, and through them how this pull request applies, may have changed since
       // they were read, even while the commenter's access was: a plan or apply goes by them as they are now.
       // Reading them also checks that the head is still the one this comment is for.
-      const had = pull.config !== null;
+      const had = pull.config !== null && !pull.config_error;
       let now: RepoConfig | null;
       try {
         now = await this.loadConfig(gh, pull);
@@ -1211,11 +1221,10 @@ export class Orchestrator {
       }
       this.savePull(pull);
     }
-    const cfg = this.config(pull);
-    if (!cfg) return refuse(pull.config_error ? "the configuration is invalid." : `the repository has no ${CONFIG_FILE}.`);
-    pull.note = null;
+    // Unlocking needs no settings: it only discards, and must work while they cannot be read.
     if (cmd.name === "unlock") {
       if (this.activeRuns(pull, "apply").length) return refuse("an apply is running.");
+      pull.note = null;
       await this.discardPlans(pull, null, `unlocked by ${user}`);
       this.audit(`github:${user}`, "pull.unlock", `${pull.repo}#${pull.number}`, "");
       pull.note = `@${user} discarded this pull request's plans.`;
@@ -1223,6 +1232,9 @@ export class Orchestrator {
       await this.publish(pull);
       return;
     }
+    const cfg = this.config(pull);
+    if (!cfg || pull.config_error) return refuse(pull.config_error ? "the configuration is invalid." : `the repository has no ${CONFIG_FILE}.`);
+    pull.note = null;
     const selected = this.select(cfg, pull, cmd);
     if ("error" in selected) return refuse(selected.error);
     if (cmd.name === "plan") {
@@ -1250,7 +1262,6 @@ export class Orchestrator {
     if (!todo.length) return refuse("there is nothing to apply.");
     const unfrozen = todo.filter((v) => !this.frozenPlan(pull, v.plan!.tx_id)).map((v) => v.name);
     if (unfrozen.length) return refuse(`these projects were planned before plans were frozen for their apply; plan them again: ${unfrozen.join(", ")}.`);
-    const generation = this.settingsGeneration;
     const policy = await this.policyDigest(cfg);
     if (!policy) return refuse(`this pull request's settings were read before the default branch decided how it applies; comment \`tofugraph plan\` to read them again.`);
     const stale = todo.filter((v) => this.planPolicy(pull, v.plan!.tx_id) !== policy).map((v) => v.name);
@@ -2004,13 +2015,12 @@ export class Orchestrator {
    * says how they ended.
    */
   adoptLegacyRuns(): void {
-    // A run that failed lately may still be applying: its runner may not have stopped, as with a run that stopped reporting.
+    // A run that failed may still have changed resources, however long ago, and its transaction may still be open: the
+    // state object says which when the hold is settled, and a transaction that ended since is dropped then.
     const rows = this.sql
       .exec<RunRow>(
-        `SELECT * FROM runs WHERE command = 'apply' AND tx_id IS NOT NULL AND started_at IS NOT NULL
-           AND (status = 'running' OR (status = 'failed' AND finished_at > ?))
+        `SELECT * FROM runs WHERE command = 'apply' AND tx_id IS NOT NULL AND started_at IS NOT NULL AND status IN ('running', 'failed', 'cancelled')
          ORDER BY started_at, created_at, id`,
-        Date.now() - LATE_APPLY,
       )
       .toArray();
     const byTx = new Map<string, RunRow[]>();
@@ -2023,6 +2033,36 @@ export class Orchestrator {
       this.hold(pull, r, r.tx_id!, `apply run ${r.id} was ${r.status === "running" ? "running" : "failing"} when the server was upgraded; check that it finished`);
       this.due(pull);
     }
+  }
+
+  /**
+   * The apply run from before runners asked first that may be applying transaction txId of state/workspace, as run:ID:
+   * the last one that started and did not succeed. Its pull request lists the transaction until someone commits or
+   * discards it. The state object asks before it ends such a transaction, which nothing else tells it about.
+   */
+  async legacyApplyRun(state: string, workspace: string, txId: string): Promise<string | null> {
+    return this.serialize(async () => {
+      const attempts = this.sql
+        .exec<RunRow>(
+          `SELECT * FROM runs WHERE tx_id = ? AND command = 'apply' AND started_at IS NOT NULL AND protocol IS NULL AND status IN ('running', 'failed', 'cancelled')
+           ORDER BY started_at, created_at, id`,
+          txId,
+        )
+        .toArray()
+        .filter((r) => {
+          const p = JSON.parse(r.project_json) as Project;
+          return p.state === state && p.workspace === workspace;
+        });
+      const r = attempts.at(-1);
+      if (!r) return null;
+      this.revokeSuperseded(attempts);
+      const pull = this.pull(r.repo, r.number);
+      if (pull) {
+        this.hold(pull, r, txId, `apply run ${r.id}, from before the server was upgraded, may have changed resources; check that it finished`);
+        this.due(pull);
+      }
+      return `run:${r.id}`;
+    });
   }
 
   /** Takes a transaction that someone committed or discarded off the pull requests that list it, and updates them. */
@@ -2160,28 +2200,31 @@ export class Orchestrator {
     if (!refusal) {
       refusal = r.command === "plan" ? this.runRefusal(r.repo, [p]) : cfg ? this.applyRefusal(pull, cfg, [p]) : "the pull request no longer has a valid configuration.";
     }
-    // An apply starts only under the settings it was approved under: requirements or apply teams added since
-    // were not checked for it. The default branch's runner, apply mode and requirements are read again, since
-    // the pull request's stored configuration holds them as they were when it was last read.
-    if (!refusal && r.command === "apply") {
+    // A run starts only on the runner the default branch names now: it may have changed since the run was queued,
+    // for example while a commenter's access was read. An apply also starts only under the settings it was approved
+    // under: requirements or apply teams added since were not checked for it. The default branch's runner, apply
+    // mode and requirements are read again, since the pull request's stored configuration holds them as they were
+    // when it was last read.
+    if (!refusal) {
       let now: StoredConfig | null = null;
       try {
         // An Actions claim reads the settings of the branch its workflow was checked on, which must still be the
         // default once they are read: the workflow and the settings are then the same branch's.
         const live = await this.defaultBranchPolicy(await this.gh(pull.installation_id), pull, branch);
         if (branch !== null && (await this.defaultBranch(pull)) !== branch) refusal = "the repository's default branch changed while the run was claimed; run the command again.";
-        now = { ...cfg!, runner: live.runner, apply: live.apply, require: [...new Set([...live.require, ...cfg!.require])], base_require: live.require };
+        else if (live.runner !== r.executor) refusal = `the default branch now runs commands on ${live.runner === "agent" ? "a self-hosted agent" : "GitHub Actions"}; run the command again.`;
+        if (r.command === "apply") now = { ...cfg!, runner: live.runner, apply: live.apply, require: [...new Set([...live.require, ...cfg!.require])], base_require: live.require };
       } catch (e) {
         if (!(e instanceof ConfigError)) throw e;
         refusal = `${e.message}.`;
       }
-      if (!refusal && (!r.policy || this.settingsGeneration !== generation || (await this.policyDigest(now!)) !== r.policy)) {
+      if (!refusal && r.command === "apply" && (!r.policy || this.settingsGeneration !== generation || (await this.policyDigest(now!)) !== r.policy)) {
         refusal = "how this pull request applies changed after the apply was approved; comment `tofugraph apply` again.";
       }
       // The pull request, the person who approved the apply and the requirements are checked again as they are now,
       // as for an apply whose dispatch is tried again: the workflow that a request whose answer was lost started
       // claims the run later, after any of them may have changed.
-      if (!refusal) {
+      if (!refusal && r.command === "apply") {
         try {
           refusal = await this.applyGate(pull, r, true);
         } catch (e) {
@@ -2360,9 +2403,11 @@ export class Orchestrator {
       states: [p.state],
       workspace: p.workspace,
       tx: r.tx_id,
-      // A run that stopped reporting may only finish an apply it started; the state object checks which. One from before
-      // runners asked first never said whether it started, so the state object takes it as applying its own transaction.
-      ...(r.status === "failed" ? { recoveryOnly: true, ...(r.protocol === null ? { legacyRun: true } : {}) } : {}),
+      // A run that stopped reporting may only finish an apply it started; the state object checks which. An apply run
+      // from before runners asked first never says whether it started, so the state object takes it as applying its own
+      // transaction once it uses it, also while it still reports.
+      ...(r.status === "failed" ? { recoveryOnly: true } : {}),
+      ...(r.protocol === null && r.command === "apply" ? { legacyRun: true } : {}),
     };
   }
 
