@@ -1315,12 +1315,20 @@ export class Orchestrator {
   /** Queues apply runs, approved under the settings whose digest is policy. */
   private async startApplies(pull: PullRow, names: string[], actor: string, policy: string): Promise<void> {
     const cfg = this.config(pull)!;
-    for (const v of this.views(pull).filter((x) => names.includes(x.name))) {
-      const p = cfg.projects.find((x) => x.name === v.name)!;
-      const r = this.newRun(pull, p, "apply", actor, v.plan!.tx_id!, policy);
-      this.putRun(r);
-      await this.dispatch(pull, r);
-    }
+    const runs = this.views(pull)
+      .filter((x) => names.includes(x.name))
+      .map((v) => this.newRun(pull, cfg.projects.find((x) => x.name === v.name)!, "apply", actor, v.plan!.tx_id!, policy));
+    // All are recorded, due at once, before any is handed over: should this object stop while it hands one over, a
+    // merge tried again finds them all started and keeps them (see closed), and the alarm hands them over.
+    const now = Date.now();
+    this.ctx.storage.transactionSync(() => {
+      for (const r of runs) {
+        r.deadline = now;
+        this.putRun(r);
+      }
+    });
+    this.armAlarm();
+    for (const r of runs) await this.dispatch(pull, r);
     this.armAlarm();
   }
 
@@ -1333,33 +1341,36 @@ export class Orchestrator {
     this.armAlarm();
     const central = this.central();
     const workflow = central.workflow;
+    // A run that cannot be handed over fails as any run does that ends without reporting: an apply that was the last
+    // one lets the plans that waited for it start (see fail).
     if (!central.runners.includes(r.executor as RunnerKind)) {
-      Object.assign(r, { status: "failed", deadline: null, finished_at: Date.now(), error: `runner ${r.executor} is not allowed in this tenant; allowed: ${central.runners.join(", ")}` });
-      this.putRun(r);
-      return;
+      return this.fail(r, `runner ${r.executor} is not allowed in this tenant; allowed: ${central.runners.join(", ")}`);
     }
     const refusal = this.runRefusal(r.repo, [JSON.parse(r.project_json) as Project]);
-    if (refusal) {
-      Object.assign(r, { status: "failed", deadline: null, finished_at: Date.now(), error: refusal });
-      this.putRun(r);
-      return;
-    }
+    if (refusal) return this.fail(r, refusal.replace(/\.$/, ""));
     try {
-      // The run is bound to the App and installation it is dispatched under: it is claimed only while they are the tenant's.
-      // The App is read from the root object, as the claim reads it: the copy kept here may be of an App replaced since.
-      r.installation = `${(await this.currentApp()).app_id}/${pull.installation_id}`;
+      // The run is bound to the App and installation it is first dispatched under: it is claimed only while they are
+      // the tenant's. The App is read from the root object, as the claim reads it: the copy kept here may be of an App
+      // replaced since. A workflow that an earlier attempt started runs under the binding that attempt saved, so a
+      // run is not handed over again under others.
+      const binding = `${(await this.currentApp()).app_id}/${pull.installation_id}`;
+      if (r.installation !== null && r.installation !== binding) {
+        throw new Error("the GitHub App or its installation changed after the run was handed over; run the command again");
+      }
+      r.installation = binding;
     } catch (e) {
-      Object.assign(r, { status: "failed", deadline: null, finished_at: Date.now(), error: (e as Error).message });
-      this.putRun(r);
-      return;
+      return this.fail(r, (e as Error).message);
     }
-    r.status = "dispatched";
-    r.deadline = Date.now() + this.claimTimeout();
     if (r.executor === "agent") {
+      r.status = "dispatched";
+      r.deadline = Date.now() + this.claimTimeout();
       this.putRun(r);
       this.offer([r]);
       return;
     }
+    // The binding is saved before the workflow is started, while the run still waits: should this object stop before
+    // GitHub answers, the alarm hands the run over again under the same binding.
+    this.putRun(r);
     let branch = pull.default_branch ?? "the default branch";
     try {
       const gh = await this.gh(pull.installation_id);
@@ -1370,14 +1381,15 @@ export class Orchestrator {
         inputs: { run: `${this.tenant()}/${r.id}`, sha: r.sha },
       });
     } catch (e) {
-      r.status = "failed";
-      r.deadline = null;
-      r.finished_at = Date.now();
-      r.error =
+      return this.fail(
+        r,
         e instanceof GitHubError && e.status === 404
           ? `could not start .github/workflows/${workflow} on ${branch}; add it with: tofugraph github workflow`
-          : (e as Error).message;
+          : (e as Error).message,
+      );
     }
+    r.status = "dispatched";
+    r.deadline = Date.now() + this.claimTimeout();
     this.putRun(r);
   }
 
