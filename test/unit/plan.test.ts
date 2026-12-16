@@ -126,6 +126,18 @@ describe("a saved plan whose path another plan is saved to", () => {
     expect(readPlanFile("shared.tfplan")).toMatchObject({ tx_id: "B", plan_sha256: sha("b") });
   });
 
+  it("waits for a hold whose takeover was cut short, and gives up when it stays", () => {
+    const ended = spawnSync("true").pid!;
+    const raw = JSON.stringify({ pid: ended, host: hostname(), token: "t" });
+    writeFileSync(planHold("shared.tfplan"), raw);
+    // A takeover of that hold stopped after it created its guard: no process may take the hold over now.
+    writeFileSync(`${planHold("shared.tfplan")}.takeover-${sha(raw).slice(0, 16)}`, "");
+    const started = Date.now();
+    expect(() => publishPlan(made("a"), "shared.tfplan", renameSync, 200)).toThrow(/another tofugraph process holds .*delete that file/);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(200);
+    expect(existsSync("shared.tfplan")).toBe(false);
+  });
+
   it("takes over a hold on its path left by a process that is no longer running", () => {
     const ended = spawnSync("true").pid!;
     writeFileSync(planHold("shared.tfplan"), JSON.stringify({ pid: ended, host: hostname(), token: "t" }));
@@ -167,6 +179,10 @@ describe("a saved plan whose path another plan is saved to", () => {
     // Nothing is left aside, and a sidecar already gone is no error.
     dropSidecar(resolve("shared.tfplan"), "B");
     expect(readdirSync(".")).toEqual(["shared.tfplan"]);
+  });
+
+  it("is no error to keep when its path cannot be held, as in a directory it cannot write", () => {
+    expect(() => dropSidecar(resolve("gone/shared.tfplan"), "B", 50)).not.toThrow();
   });
 
   it("removes its sidecar only while no other process holds the path", () => {

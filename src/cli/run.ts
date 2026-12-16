@@ -753,7 +753,9 @@ export function holdPlanPath<T>(planPath: string, fn: () => T, waitMs = 10_000):
     }
     if (raw && other.host === host && typeof other.pid === "number" && !running(other.pid)) {
       takeOverStale(file, raw);
-      continue;
+      // Tried again at once only once the hold is gone or changed: another process may be taking it over, or a
+      // takeover cut short may have left its guard, and then the hold is waited for like any other.
+      if (!holds(file, raw)) continue;
     }
     if (Date.now() >= until) return undefined;
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
@@ -766,6 +768,15 @@ export function holdPlanPath<T>(planPath: string, fn: () => T, waitMs = 10_000):
     } catch {
       /* gone already */
     }
+  }
+}
+
+/** Whether file still holds exactly raw. */
+function holds(file: string, raw: string): boolean {
+  try {
+    return readFileSync(file, "utf8") === raw;
+  } catch {
+    return false;
   }
 }
 
@@ -804,24 +815,29 @@ export function checkSaved(planPath: string, txId: string, planSha: string): voi
 /**
  * Removes the sidecar of planPath once the plan of transaction txId is applied, but only while it is that plan's:
  * another plan saved to the same path meanwhile keeps its own. The path is held while the sidecar is read and removed
- * (see holdPlanPath), so that no plan is saved there in between. A sidecar that cannot be removed now stays: it names
- * a transaction that was committed, which cannot be applied again.
+ * (see holdPlanPath), so that no plan is saved there in between. A sidecar that cannot be removed, because the path
+ * stays held or cannot be held or changed at all, as in a read-only directory, stays: it names a transaction that
+ * was committed, which cannot be applied again.
  */
 export function dropSidecar(planPath: string, txId: string, waitMs?: number): void {
   const file = sidecar(planPath);
-  holdPlanPath(
-    planPath,
-    () => {
-      let tx: unknown;
-      try {
-        tx = (JSON.parse(readFileSync(file, "utf8")) as Partial<PlanFile>).tx_id;
-      } catch {
-        return; // gone already, or not a sidecar tofugraph wrote
-      }
-      if (tx === txId) rmSync(file, { force: true });
-    },
-    waitMs,
-  );
+  try {
+    holdPlanPath(
+      planPath,
+      () => {
+        let tx: unknown;
+        try {
+          tx = (JSON.parse(readFileSync(file, "utf8")) as Partial<PlanFile>).tx_id;
+        } catch {
+          return; // gone already, or not a sidecar tofugraph wrote
+        }
+        if (tx === txId) rmSync(file, { force: true });
+      },
+      waitMs,
+    );
+  } catch {
+    /* the sidecar stays */
+  }
 }
 
 /** Reads the sidecar of a saved plan. */
