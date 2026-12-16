@@ -869,16 +869,13 @@ export class Orchestrator {
     // which the state object may not know was applied: it is not aborted here. Its plan is discarded once the hold
     // is dropped with nothing applied.
     const held = this.heldOf(pull);
-    let marked = false;
+    const marks = new Set<string>();
     for (const r of runs) {
       if (r.command !== "plan" || (names && !names.has(r.project))) continue;
       if (r.tx_id && (applying.has(r.tx_id) || applied.has(r.tx_id))) continue;
       const h = r.tx_id ? held.find((x) => x.tx_id === r.tx_id) : undefined;
       if (h) {
-        if (!h.discard) {
-          h.discard = why;
-          marked = true;
-        }
+        if (!h.discard) marks.add(h.tx_id);
         continue;
       }
       // Only unfinished plans and plans with changes can hold an open transaction.
@@ -892,8 +889,11 @@ export class Orchestrator {
       this.putRun(r);
       if (r.tx_id) await this.abortTx(pull, r, r.tx_id, why);
     }
-    if (marked) {
-      pull.held = JSON.stringify(held);
+    if (marks.size) {
+      // Marked on the list as it is now: aborting the plans above may have added transactions to it.
+      const latest = this.heldOf(pull);
+      for (const h of latest) if (marks.has(h.tx_id) && !h.discard) h.discard = why;
+      pull.held = JSON.stringify(latest);
       this.savePull(pull);
     }
     for (const r of runs) {
@@ -927,20 +927,39 @@ export class Orchestrator {
    */
   private async abortTx(pull: PullRow, r: RunRow, txId: string, why: string): Promise<void> {
     const p = JSON.parse(r.project_json) as Project;
-    const res = await this.stateCall(this.stateRef(p), "POST", `transactions/${encodeURIComponent(txId)}/abort`, { reason: why });
-    if (res.ok) return;
-    const body = (await res.json().catch(() => ({}))) as { error?: string; applied?: string };
-    if (res.status === 409 && body.applied) this.hold(pull, r, txId, `it was not aborted when ${why}: ${body.error ?? ""}`);
-    else if (res.status !== 409 && res.status !== 404) console.error("aborting transaction", txId, res.status, body.error);
+    let failed: string;
+    try {
+      const res = await this.stateCall(this.stateRef(p), "POST", `transactions/${encodeURIComponent(txId)}/abort`, { reason: why });
+      if (res.ok || res.status === 404) return;
+      const body = (await res.json().catch(() => ({}))) as { error?: string; applied?: string };
+      if (res.status === 409 && body.applied) return this.hold(pull, r, txId, `it was not aborted when ${why}: ${body.error ?? ""}`);
+      // Committed or aborted already.
+      if (res.status === 409) return;
+      failed = `${res.status} ${body.error ?? ""}`;
+    } catch (e) {
+      failed = (e as Error).message;
+    }
+    // Its plan is gone, but the transaction still reserves what it planned: it is aborted when the pull request is
+    // next published, and until then kept on the list, out of sight.
+    console.error("aborting transaction", txId, failed);
+    this.hold(pull, r, txId, `it could not be aborted yet when ${why}`, why);
   }
 
-  /** Lists a transaction that an apply may have changed on its pull request, until someone commits or discards it. */
-  private hold(pull: PullRow, r: RunRow, txId: string, why: string): void {
+  /**
+   * Lists a transaction that an apply may have changed on its pull request, until someone commits or discards it.
+   * With aborting, the transaction is only waiting to be aborted, for that reason: it is not shown, and is aborted
+   * once the state object says nothing was applied in it.
+   */
+  private hold(pull: PullRow, r: RunRow, txId: string, why: string, aborting?: string): void {
     const p = JSON.parse(r.project_json) as Project;
     const held = JSON.parse(pull.held) as HeldTx[];
     const entry: HeldTx = { tx_id: txId, project: p.name, tenant: this.tenant(), state: p.state, workspace: p.workspace, why };
+    if (aborting) Object.assign(entry, { discard: aborting, aborting: true });
     const i = held.findIndex((h) => h.tx_id === txId && h.state === p.state && h.workspace === p.workspace);
-    if (i >= 0) held[i] = held[i]!.discard ? { ...entry, discard: held[i]!.discard } : entry;
+    const old = held[i];
+    // A transaction shown on the pull request stays shown, with why.
+    if (old && aborting && !old.aborting) held[i] = { ...old, discard: old.discard ?? aborting };
+    else if (old) held[i] = old.discard ? { ...entry, discard: old.discard } : entry;
     else held.push(entry);
     pull.held = JSON.stringify(held);
     this.savePull(pull);
@@ -983,6 +1002,7 @@ export class Orchestrator {
     if (!held.length) return { held, unknown: false };
     const keep: HeldTx[] = [];
     let unknown = false;
+    let changed = false;
     for (const h of held) {
       const t = await this.txStatus({ tenant: this.tenant(), state: h.state, workspace: h.workspace }, h.tx_id);
       if (t === null) {
@@ -992,6 +1012,11 @@ export class Orchestrator {
       }
       if (t === "gone" || t.status !== "open") continue;
       if (t.applied !== null) {
+        if (h.aborting) {
+          delete h.aborting;
+          h.why = `it was not aborted when ${h.discard}: an apply may have changed it`;
+          changed = true;
+        }
         keep.push(h);
         continue;
       }
@@ -1009,7 +1034,7 @@ export class Orchestrator {
         keep.push(h);
       }
     }
-    if (keep.length !== held.length) {
+    if (changed || keep.length !== held.length) {
       pull.held = JSON.stringify(keep);
       this.savePull(pull);
     }
@@ -1024,13 +1049,28 @@ export class Orchestrator {
    * the state object records it as applying.
    */
   private lateRuns(txId: string): RunRow[] {
-    return this.sql
+    const rows = this.sql
       .exec<RunRow>(
         `SELECT * FROM runs WHERE tx_id = ? AND command = 'apply' AND started_at IS NOT NULL
-           AND (protocol IS NULL OR (token_hash IS NOT NULL AND status = 'failed' AND finished_at > ?))`,
+           AND (protocol IS NULL OR (token_hash IS NOT NULL AND status = 'failed' AND finished_at > ?))
+         ORDER BY started_at, created_at, id`,
         txId, Date.now() - LATE_APPLY,
       )
       .toArray();
+    // Of the attempts from before the upgrade, only the last one may be applying: an earlier one was given up for it.
+    const legacy = rows.filter((r) => r.protocol === null);
+    const superseded = new Set(legacy.slice(0, -1).map((r) => r.id));
+    this.revokeSuperseded(legacy);
+    return rows.filter((r) => !superseded.has(r.id));
+  }
+
+  /** Revokes the tokens of all but the last of these apply attempts from before the upgrade. */
+  private revokeSuperseded(legacy: RunRow[]): void {
+    for (const r of legacy.slice(0, -1)) {
+      if (r.token_hash === null) continue;
+      this.sql.exec("UPDATE runs SET token_hash = NULL WHERE id = ?", r.id);
+      r.token_hash = null;
+    }
   }
 
   /**
@@ -1118,10 +1158,23 @@ export class Orchestrator {
    * says how they ended.
    */
   adoptLegacyRuns(): void {
-    for (const r of this.sql.exec<RunRow>("SELECT * FROM runs WHERE status = 'running' AND command = 'apply' AND tx_id IS NOT NULL").toArray()) {
+    // A run that failed lately may still be applying: its runner may not have stopped, as with a run that stopped reporting.
+    const rows = this.sql
+      .exec<RunRow>(
+        `SELECT * FROM runs WHERE command = 'apply' AND tx_id IS NOT NULL AND started_at IS NOT NULL
+           AND (status = 'running' OR (status = 'failed' AND finished_at > ?))
+         ORDER BY started_at, created_at, id`,
+        Date.now() - LATE_APPLY,
+      )
+      .toArray();
+    const byTx = new Map<string, RunRow[]>();
+    for (const r of rows) byTx.set(r.tx_id!, [...(byTx.get(r.tx_id!) ?? []), r]);
+    for (const attempts of byTx.values()) {
+      this.revokeSuperseded(attempts);
+      const r = attempts.at(-1)!;
       const pull = this.pull(r.repo, r.number);
       if (!pull) continue;
-      this.hold(pull, r, r.tx_id!, `apply run ${r.id} was running when the server was upgraded; check that it finished`);
+      this.hold(pull, r, r.tx_id!, `apply run ${r.id} was ${r.status === "running" ? "running" : "failing"} when the server was upgraded; check that it finished`);
       this.due(pull);
     }
   }
@@ -1688,7 +1741,9 @@ export class Orchestrator {
    */
   private async publishNow(pull: PullRow): Promise<boolean> {
     const cfg = this.config(pull);
-    const { held, unknown } = await this.refreshHeld(pull);
+    const { held: kept, unknown } = await this.refreshHeld(pull);
+    // Transactions that are only waiting to be aborted are not shown.
+    const held = kept.filter((h) => !h.aborting);
     const sent = JSON.parse(pull.statuses) as Record<string, string>;
     // A comment or statuses already posted are kept up to date, for example once the last held transaction is resolved.
     const posted = Object.keys(sent).some((k) => k.startsWith(pull.head_sha + ":"));
