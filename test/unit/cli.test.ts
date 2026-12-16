@@ -67,6 +67,9 @@ describe("planSummary", () => {
     expect(planHasChanges(s)).toBe(true);
     expect(planCell({ status: "succeeded", summary: s } as never)).toBe("+0 ~0 -0, 1 output changed");
     expect(planCell({ status: "succeeded", summary: planSummary("{}", 0, false) } as never)).toBe("no changes");
+    // A plan waits for an apply under way, or to be dispatched again.
+    expect(planCell({ status: "waiting" } as never, true)).toBe("waiting for the running apply");
+    expect(planCell({ status: "waiting" } as never, false)).toBe("queued");
     // A summary from a runner that does not report changes is judged by its instances.
     expect(planHasChanges({ add: 1, change: 0, destroy: 0, instances: 1 })).toBe(true);
     expect(planHasChanges({ add: 0, change: 0, destroy: 0, instances: 0 })).toBe(false);

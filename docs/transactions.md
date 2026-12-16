@@ -76,8 +76,14 @@ changed instance into the latest revision:
 - Other instances in the intent take the transaction's version.
 - Instances changed outside the intent (refresh drift) take the
   transaction's version, unless another commit changed them or another open
-  transaction reserved them. Then the current version is kept and a warning
+  transaction reserved them. Then the current version is kept, and one
+  warning for each of the two cases, listing the first of those instances,
   is logged on the transaction.
+- A resource's provider and `for_each` mode belong to all its instances.
+  When taking the transaction's instances would change them for an instance
+  the transaction did not take, the commit is refused with 409 and those
+  instances are listed as conflicts: plan the resource's instances together,
+  or after the other transactions finish.
 - A transaction without an intent counts every instance it changed as
   planned, so changing one that another open transaction reserved is a
   conflict too.
@@ -94,6 +100,11 @@ was committed since, so two runs that create the first resources of a state
 can both commit. A transaction that began before the state was deleted
 cannot apply or commit, even once the state is written again; a
 transaction that begins after the delete starts from an empty state.
+Deleting a state releases every reservation, so the transactions that began
+before it hold up none that begin after; the state such a transaction holds
+stays readable with `tofugraph tx state ID`. A server upgraded from a
+version that did not count deletes treats the transactions that were open
+before the last delete the same way.
 
 ## Interplay with plain runs
 

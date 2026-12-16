@@ -106,11 +106,12 @@ function summaryText(s: PlanSummary | null): string {
   return t;
 }
 
-export function planCell(r: RunView | null): string {
+/** applying says whether an apply of the pull request is under way, which plans wait for. */
+export function planCell(r: RunView | null, applying = false): string {
   if (!r) return "not planned";
   switch (r.status) {
     case "waiting":
-      return "waiting for the running apply";
+      return applying ? "waiting for the running apply" : "queued";
     case "dispatched":
       return "queued";
     case "running":
@@ -221,8 +222,9 @@ export function renderComment(c: CommentInput): string {
     return fit(lines);
   }
   lines.push(`Commit ${c.sha.slice(0, 7)}`, "", "| Project | State | Plan | Apply |", "| --- | --- | --- | --- |");
+  const applying = c.projects.some((p) => p.apply && ["waiting", "dispatched", "running"].includes(p.apply.status));
   for (const p of c.projects) {
-    const plan = link(planCell(p.plan), p.plan?.log_url ?? null);
+    const plan = link(planCell(p.plan, applying), p.plan?.log_url ?? null);
     const apply = link(applyCell(p, c.apply), p.apply?.log_url ?? null);
     lines.push(`| ${p.name} | ${p.state}/${p.workspace} | ${plan} | ${apply} |`);
   }

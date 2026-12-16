@@ -97,7 +97,7 @@ describe("state integrity", () => {
     const c2 = await commit("fast", t2);
     expect(c2.status, c2.text).toBe(200);
     expect(await head("fast")).toEqual({ a: "a1", b: "b2" });
-    expect((await call("GET", S("fast", `/transactions/${t2}`))).text).toContain(`reserved by open transaction ${t1}`);
+    expect((await call("GET", S("fast", `/transactions/${t2}`))).text).toContain(`(transaction ${t1}) changed outside the plan (refresh drift) but are reserved by open transactions`);
     await write("fast", t1, stateFile(2, { a: "a2", b: "b1" }));
     const c1 = await commit("fast", t1);
     expect(c1.status, c1.text).toBe(200);
@@ -271,6 +271,12 @@ describe("retention floor", () => {
     }
     expect((await call("PUT", R, { keep_days: 120, max_days: 100 })).status).toBe(400);
     expect((await call("PUT", R, { max_days: 30, keepdays: 400 })).json.error).toContain("unknown policy fields: keepdays");
+    // A number out of range is refused, not passed on as null.
+    for (const path of [R, P, "/api/v1/tenants/acme/retention"]) {
+      const big = await call(path === P ? "POST" : "PUT", path, '{"keep_days":1e400}');
+      expect(big.status, path).toBe(400);
+      expect(big.json.error).toContain("out of range");
+    }
     expect((await call("GET", R)).json.policy).toBeNull();
   });
 

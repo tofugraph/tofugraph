@@ -224,6 +224,19 @@ export class StateDO extends DurableObject<Env> {
           "holds state written before this server kept track of applies; check what it holds, then commit it or discard it",
         );
       }
+      // Deletes made before generations were counted. A transaction that began before the last one belongs to no
+      // generation, so it can never commit and its reservations go, though the state it holds is kept for a
+      // person to read; and the instances left from before that delete no longer count as changes.
+      if (added.has("transactions.generation")) {
+        const last = this.sql
+          .exec<{ rowid: number; base_revision: number }>("SELECT rowid, base_revision FROM transactions WHERE kind = 'delete' ORDER BY rowid DESC LIMIT 1")
+          .toArray()[0];
+        if (last) {
+          this.sql.exec("UPDATE transactions SET generation = -1 WHERE status = 'open' AND rowid < ?", last.rowid);
+          this.sql.exec("DELETE FROM reservations WHERE tx_id IN (SELECT id FROM transactions WHERE generation = -1)");
+          this.sql.exec("DELETE FROM instances WHERE deleted = 1 AND (last_tx = 'delete' OR last_rev <= ?)", last.base_revision);
+        }
+      }
     });
   }
 
@@ -1255,7 +1268,10 @@ export class StateDO extends DurableObject<Env> {
     // Unplanned changes that are kept; another transaction must not reserve them before the commit is written.
     const drift: string[] = [];
     const conflicts: Conflict[] = [];
-    let left = 0;
+    // Unplanned changes that are not kept, for one warning each: kept for what another commit wrote, or for what
+    // another transaction reserved.
+    const keptCommitted: string[] = [];
+    const keptReserved: string[] = [];
     for (const ch of diff(base, pending)) {
       const addr = keyAddress(ch.key);
       const other = committed.get(addr);
@@ -1265,13 +1281,9 @@ export class StateDO extends DurableObject<Env> {
       // Only a transaction without an intent can change an instance that another one reserved.
       else if (planned && holder) conflicts.push({ address: addr, tx_id: holder, reason: "open" });
       else if (planned) take.push(ch.key);
-      else if (other) {
-        this.log(t, "warn", `${ch.key} changed outside the plan (refresh drift) and was also changed by transaction ${other}; keeping the committed version`);
-        left++;
-      } else if (holder) {
-        this.log(t, "warn", `${ch.key} changed outside the plan (refresh drift) but is reserved by open transaction ${holder}; keeping the current version for it`);
-        left++;
-      } else {
+      else if (other) keptCommitted.push(`${ch.key} (transaction ${other})`);
+      else if (holder) keptReserved.push(`${ch.key} (transaction ${holder})`);
+      else {
         take.push(ch.key);
         drift.push(addr);
       }
@@ -1279,6 +1291,13 @@ export class StateDO extends DurableObject<Env> {
     if (conflicts.length) {
       conflicts.sort((a, b) => (a.address < b.address ? -1 : 1));
       throw new ConflictError("resources in this transaction were changed by other commits", this.labelled(conflicts));
+    }
+    const left = keptCommitted.length + keptReserved.length;
+    if (keptCommitted.length) {
+      this.log(t, "warn", `${listSome(keptCommitted)} changed outside the plan (refresh drift) and were also changed by other commits; keeping the committed versions`);
+    }
+    if (keptReserved.length) {
+      this.log(t, "warn", `${listSome(keptReserved)} changed outside the plan (refresh drift) but are reserved by open transactions; keeping the current versions for them`);
     }
     let text = pendingRaw;
     if (moved || left) {
@@ -1925,8 +1944,9 @@ export class StateDO extends DurableObject<Env> {
     let pruned = false;
     if (m) {
       try {
-        const tenantPolicy = await this.env.TENANT.getByName(m.tenant).retention();
-        await this.serialize(() => this.prune(this.statePolicy(tenantPolicy)));
+        // Both policies are read in the same turn of the queue, so that a change that moves protection from the
+        // state's override to the tenant's floor is seen whole or not at all.
+        await this.serialize(async () => this.prune(this.statePolicy(await this.tenantPolicy())));
         pruned = true;
       } catch (e) {
         console.error("retention", e);
@@ -2003,6 +2023,19 @@ export class StateDO extends DurableObject<Env> {
 /** The length of s in UTF-8, as SQLite stores it. */
 function utf8Bytes(s: string): number {
   return new TextEncoder().encode(s).length;
+}
+
+/** The first of items, up to about 4 KB of them, and how many more there are. */
+function listSome(items: string[]): string {
+  const shown: string[] = [];
+  let size = 0;
+  for (const i of items) {
+    if (shown.length && size + i.length > 4096) break;
+    shown.push(i.length > 512 ? i.slice(0, 509) + "..." : i);
+    size += i.length + 2;
+  }
+  const more = items.length - shown.length;
+  return `${items.length} ${items.length === 1 ? "instance" : "instances"}: ${shown.join(", ")}${more ? `, and ${more} more` : ""}`;
 }
 
 /** A request's JSON body, or empty if there is none; 400 if it is not JSON. */

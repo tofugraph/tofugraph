@@ -90,6 +90,8 @@ export class FakeGitHub {
   outage = false;
   /** How many of the next workflow dispatches get 503. */
   failDispatches = 0;
+  /** Dispatches that start their workflow but answer as if they failed, as a request whose answer was lost. */
+  loseDispatches = 0;
 
   async start(): Promise<void> {
     this.server = createServer((req, res) => {
@@ -291,6 +293,10 @@ export class FakeGitHub {
       const d = { repo: repo.full_name, workflow: r[1]!, ref: b.ref, inputs: b.inputs };
       this.dispatches.push(d);
       setImmediate(() => this.onDispatch(d));
+      if (this.loseDispatches > 0) {
+        this.loseDispatches--;
+        return this.send(res, 502, { message: "Bad Gateway" });
+      }
       return this.send(res, 204);
     }
     return this.send(res, 404, { message: `Not Found: ${m} ${path}` });
