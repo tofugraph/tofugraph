@@ -227,6 +227,20 @@ describe("runs left waiting with no time to be handed over again, by a server fr
     expect(handed).toEqual([]);
   });
 
+  it("count also the attempt that server may have made for a plan that now waits for an apply started after it", () => {
+    const t = orchDb(() => json({ error: "unexpected" }, 500));
+    t.db.exec("DROP TABLE repairs");
+    addPull(t, 37, "s1");
+    // db's plan, whose handing over was cut short, then an apply of app, which runs.
+    addRun(t, { id: "q37", number: 37, project: "db", command: "plan", status: "waiting", tx: null });
+    addRun(t, { id: "a37", number: 37, project: "app", command: "apply", status: "running", tx: "T37" });
+    t.db.prepare("UPDATE runs SET deadline = NULL, started_at = NULL, finished_at = NULL, dispatch_tries = 0, installation = NULL, claim_by = NULL WHERE id = 'q37'").run();
+    expect(migrateOrchestration(sqlStorage(t.db)).has("runs.due")).toBe(false);
+    // It still waits for the apply, which hands it over when it ends; the workflow that may have started may claim it.
+    expect(t.o.getRun("q37")).toMatchObject({ dispatch_tries: 1, deadline: null });
+    expect(t.o.claimable("q37", "actions")).toMatchObject({ id: "q37" });
+  });
+
   it("count the attempt that server may have made: its workflow may claim the run, and its end alone does not end the run handed over again", async () => {
     const t = orchDb(() => json({ error: "unexpected" }, 500));
     t.db.exec("DROP TABLE repairs");

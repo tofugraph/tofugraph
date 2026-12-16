@@ -160,16 +160,23 @@ export function migrateOrchestration(sql: SqlStorage, claimMs = CLAIM_TIMEOUT): 
            AND EXISTS (SELECT 1 FROM pulls p WHERE p.repo = runs.repo AND p.number = runs.number AND p.state IN ('merged', 'closed'))`,
       now,
     );
+    // That server may have started the workflow of a run it left waiting before its handing over was cut short,
+    // without recording it, also of a plan that now waits for an apply started after it: that counts as an attempt,
+    // so that the workflow may still claim the run, and its end alone does not end the run once it is handed over
+    // again (see workflowRunCompleted). Only a plan queued after an apply that has not ended was never handed over:
+    // that server hands a plan over only once its pull request's applies end. Runs are recorded when they are made,
+    // so the table's order is the order they were made in.
+    sql.exec(
+      `UPDATE runs SET dispatch_tries = 1, claim_by = MAX(COALESCE(claim_by, 0), ?)
+         WHERE executor = 'actions' AND status = 'waiting' AND deadline IS NULL AND dispatch_tries = 0
+           AND NOT (command = 'plan' AND EXISTS (SELECT 1 FROM runs a WHERE a.repo = runs.repo AND a.number = runs.number AND a.command = 'apply'
+             AND a.status IN ('waiting', 'dispatched', 'running') AND a.rowid < runs.rowid))`,
+      now + claimMs,
+    );
+    // A plan keeps waiting while its pull request has an apply that has not ended, which hands it over when it ends.
     const orphaned = `status = 'waiting' AND deadline IS NULL AND NOT (command = 'plan' AND EXISTS (SELECT 1 FROM runs a
       WHERE a.repo = runs.repo AND a.number = runs.number AND a.command = 'apply' AND a.status IN ('waiting', 'dispatched', 'running')))`;
     if (!sql.exec(`SELECT 1 FROM runs WHERE ${orphaned}`).toArray().length) return;
-    // That server may have started the workflow of such a run before its handing over was cut short, without counting
-    // it: it counts as an attempt, so that the workflow may still claim the run, and its end alone does not end the
-    // run once it is handed over again (see workflowRunCompleted).
-    sql.exec(
-      `UPDATE runs SET dispatch_tries = 1, claim_by = MAX(COALESCE(claim_by, 0), ?) WHERE executor = 'actions' AND dispatch_tries = 0 AND ${orphaned}`,
-      now + claimMs,
-    );
     sql.exec(`UPDATE runs SET deadline = ? WHERE ${orphaned}`, now);
     added.add("runs.due");
   });
