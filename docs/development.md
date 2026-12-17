@@ -20,14 +20,10 @@ deploys what you built.
 To release, raise `version` in `package.json` on `main`, then push a tag
 `v` followed by that version, such as `v0.1.1`, on a commit of `main`. The
 `release` workflow checks that the tag matches the version and is on
-`main`, runs the type check and the tests, and publishes `@tofugraph/cli` to
-npm with provenance. npm accepts the publish through trusted publishing,
-which is set up for this repository and `release.yml`, so the workflow
-needs no npm token.
-
-The end-to-end tests drive real `tofu` and `terraform` binaries, found
-through `TOFU_BIN` and `TERRAFORM_BIN` or on `PATH`. Tests for a missing
-binary are skipped.
+`main` and runs the type check and the tests. A separate job then publishes
+`@tofugraph/cli` to npm. It holds no npm token: npm accepts the publish only
+through a trusted publisher configured on npm for this repository and
+`release.yml`.
 
 ## Layout
 
