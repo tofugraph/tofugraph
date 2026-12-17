@@ -28,22 +28,24 @@ in your own Cloudflare account. It works on the Workers Free plan.
 
 You need Node.js 22.19 or later and a Cloudflare account.
 
-1. Run the `tofugraph` command with `npx`, which fetches it from npm:
+1. Run the `tofugraph` command with `npx`, which fetches the
+   `@tofugraph/cli` package from npm:
 
    ```sh
-   npx tofugraph --help
+   npx @tofugraph/cli --help
    ```
 
-   Or install it with `npm install -g tofugraph`. The examples below call it
-   `tofugraph`. Pull request jobs need no install: they download the runner
-   from your server.
+   Or install it with `npm install -g @tofugraph/cli`, which adds the
+   `tofugraph` command that the examples below use; with `npx`, write
+   `npx @tofugraph/cli` in its place. Pull request jobs need no install:
+   they download the runner from your server.
 
 2. Create a Cloudflare API token with the **Workers Scripts: Edit**
    permission, and deploy:
 
    ```sh
    export CLOUDFLARE_API_TOKEN=...
-   npx tofugraph deploy
+   npx @tofugraph/cli deploy
    ```
 
    `deploy` uploads the Worker, creates its Durable Objects, turns on its
@@ -62,7 +64,7 @@ You need Node.js 22.19 or later and a Cloudflare account.
    kept:
 
    ```sh
-   npx tofugraph@latest deploy
+   npx @tofugraph/cli@latest deploy
    ```
 
    Then print the pull request workflow again for each repository that uses
