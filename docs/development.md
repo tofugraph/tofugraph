@@ -20,10 +20,14 @@ deploys what you built.
 To release, raise `version` in `package.json` on `main`, then push a tag
 `v` followed by that version, such as `v0.1.1`, on a commit of `main`. The
 `release` workflow checks that the tag matches the version and is on
-`main` and runs the type check and the tests. A separate job then publishes
-`@tofugraph/cli` to npm. It holds no npm token: npm accepts the publish only
-through a trusted publisher configured on npm for this repository and
-`release.yml`.
+`main` and runs the type check and the tests. A separate job in the
+`release` environment then publishes `@tofugraph/cli` to npm.
+
+That job holds no npm token. npm accepts the publish only through a trusted
+publisher for this repository, `release.yml` and the `release` environment.
+The environment accepts only `v*` tags, and a tag ruleset lets only
+repository admins create, move or delete `v*` tags, so a pushed branch
+cannot publish.
 
 ## Layout
 
