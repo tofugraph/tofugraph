@@ -20,7 +20,7 @@ const ON_MERGE = TOFUGRAPH_YML + "apply: on_merge\n";
 
 /** Claims a dispatched run as its job would, from the workflow on branch ref. */
 async function claimAs(d: Dispatch, ref = "main"): Promise<{ id: string; res: Response }> {
-  const oidc = (await (await fetch(`${gh.url}/oidc-token?audience=${encodeURIComponent(h.url)}&ref=${ref}`)).json()) as { value: string };
+  const oidc = (await (await fetch(`${gh.url}/oidc-token?audience=${encodeURIComponent(h.url)}&ref=${ref}&run_id=${d.run_id}`)).json()) as { value: string };
   const id = d.inputs.run!.split("/")[1]!;
   const res = await fetch(`${h.url}/api/v1/tenants/acme/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${oidc.value}` }, body: JSON.stringify({ protocol: 3 }) });
   return { id, res };
@@ -275,18 +275,25 @@ describe("pull request settings", () => {
     await close(6);
   });
 
-  it("applies a merge into another branch only if the default branch, as it is now, says so", async () => {
+  it("applies nothing when a pull request is merged into another branch than the default one", async () => {
     gh.configs.set("main", ON_MERGE);
-    await opened(10, "p10");
-    // The default branch now also needs checks, which the plan was not made under; the branch the pull request is merged into does not.
-    gh.configs.set("main", WITH_CHECKS + "apply: on_merge\n");
+    h.commit("p10", "a2", "b1");
+    gh.pulls.set(10, { number: 10, sha: "p10", ref: "pr10", base: "release", files: ["infra/app/main.tf"], mergeable: true, reviews: [{ user: "alice", state: "APPROVED", commit: "p10" }] });
+    const seen = gh.dispatches.length;
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("opened", 10));
+    await planJob(seen);
+    // Before the merge, the comment and the apply status say that a merge into this branch applies nothing.
+    await until("#10 says a merge into release applies nothing", async () => gh.comment(10).includes("This pull request merges into `release`. Only a merge into the default branch, `main`, applies"));
+    expect(gh.comment(10)).toContain("| not applied on merge |");
+    expect(gh.latestStatuses("p10").find((s) => s.context === "tofugraph/apply")).toMatchObject({ state: "success", description: "merges into release; only merges into main apply" });
+    // The branch it is merged into says to apply on merge, and so does the default branch; the merge still applies nothing.
     gh.configs.set("merge10", ON_MERGE);
-    Object.assign(gh.pulls.get(10)!, { state: "closed", merged: true, mergedBy: "alice", mergeCommit: "merge10", base: "release" });
+    Object.assign(gh.pulls.get(10)!, { state: "closed", merged: true, mergedBy: "alice", mergeCommit: "merge10" });
     await gh.webhook(h.url, "pull_request", gh.pullEvent("closed", 10));
-    await until("note on #10", async () =>
-      gh.comment(10).includes("These projects were not applied on merge, because the default branch changed how this pull request applies after they were planned: app."),
-    );
+    await until("note on #10", async () => gh.comment(10).includes("Nothing was applied on merge: it was merged into `release`, and only a merge into the default branch, `main`, applies."));
     expect((await h.runsOf(10)).filter((r) => r.command === "apply")).toEqual([]);
+    // Its plan is discarded, so that its reservations do not stay.
+    await until("#10 released", async () => (await h.api<{ transactions: unknown[] }>("GET", "/api/v1/states/acme/app/default/transactions?status=open", h.adminKey)).body.transactions.length === 0);
     gh.configs.delete("main");
   });
 

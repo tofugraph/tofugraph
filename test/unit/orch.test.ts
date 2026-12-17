@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseCommand } from "../../src/lib/orch/commands";
 import { ConfigError, DEFAULT_CENTRAL, parseCentral, parseRepoConfig, projectMatches, repoStateGlobs } from "../../src/lib/orch/config";
 import { checksProblem } from "../../src/lib/orch/checks";
-import { escapeFence, renderComment, statuses, tail, type ProjectView } from "../../src/lib/orch/render";
+import { escapeFence, renderComment, safeLink, statuses, tail, type ProjectView } from "../../src/lib/orch/render";
 
 describe("repository config", () => {
   const yml = `
@@ -136,6 +136,29 @@ describe("rendering", () => {
     const failed = { ...input, projects: [view({ status: "failed", error: "boom" })] };
     expect(statuses(failed)["tofugraph/plan"].state).toBe("failure");
     expect(renderComment(failed)).toContain("Error: boom");
+  });
+
+  it("links only to https addresses, and never lets one end its link", () => {
+    expect(safeLink("https://github.com/acme/infra/actions/runs/1")).toBe("https://github.com/acme/infra/actions/runs/1");
+    for (const bad of ["javascript:alert(1)", "http://example.com/x", "https://user:pw@example.com/", "not a url", "", null, undefined]) expect(safeLink(bad)).toBeNull();
+    const evil = safeLink("https://example.com/a) @acme/admins [b](https://x.example/c `d`")!;
+    expect(evil).not.toMatch(/[()\[\]\s`<>]/);
+    const projects = [view({ summary: { add: 1, change: 0, destroy: 0, instances: 1 }, log_url: "https://example.com/x) **@acme/admins** [y](javascript:alert(1)" })];
+    const body = renderComment({ sha: "abcdef0", apply: "before_merge", projects, note: null, configError: null });
+    expect(body).toContain("| [+1 ~0 -0](https://example.com/x%29%20**@acme/admins**%20%5By%5D%28javascript:alert%281%29) |");
+    const plain = renderComment({ sha: "abcdef0", apply: "before_merge", projects: [view({ summary: { add: 1, change: 0, destroy: 0, instances: 1 }, log_url: "javascript:alert(1)" })], note: null, configError: null });
+    expect(plain).toContain("| +1 ~0 -0 |");
+    expect(plain).not.toContain("javascript");
+  });
+
+  it("says a merge into another branch than the default one applies nothing", () => {
+    const projects = [view({ summary: { add: 1, change: 0, destroy: 0, instances: 1 } })];
+    const input = { sha: "abcdef0", apply: "on_merge" as const, projects, note: null, configError: null, offBase: { base: "release`x", default: "main" } };
+    const body = renderComment(input);
+    expect(body).toContain("| not applied on merge |");
+    expect(body).toContain("This pull request merges into `release'x`. Only a merge into the default branch, `main`, applies; merging it here applies nothing.");
+    expect(statuses(input)["tofugraph/apply"]).toEqual({ state: "success", description: "merges into release`x; only merges into main apply" });
+    expect(statuses({ ...input, offBase: null })["tofugraph/apply"]).toEqual({ state: "success", description: "1 apply on merge" });
   });
 
   it("keeps comments under GitHub's limit", () => {

@@ -22,6 +22,7 @@ async function onMerge(t: OrchDb, n: number, views: object[]): Promise<string> {
   t.o.config = () => stored;
   t.o.views = () => views;
   t.o.gh = async () => ({ json: async () => merged(n) });
+  t.o.defaultBranch = async () => "main";
   t.o.mergedPolicy = async () => ({ require: [], live: { runner: "actions", apply: "on_merge", require: [] } });
   t.o.requirements = async () => [];
   t.o.applyRefusal = () => null;
@@ -252,6 +253,7 @@ describe("a merge whose applies were cut short", () => {
     addRun(t, { id: "p-db", number: 7, project: "db", command: "plan", status: "succeeded", tx: "TB", changes: 1 });
     t.o.config = () => two;
     t.o.gh = async () => ({ json: async () => merged(7) });
+    t.o.defaultBranch = async () => "main";
     t.o.mergedPolicy = async () => ({ require: [], live: { runner: "actions", apply: "on_merge", require: [] } });
     t.o.requirements = async () => [];
     t.o.applyRefusal = () => null;

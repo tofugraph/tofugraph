@@ -3,10 +3,13 @@
 // dist/cli.js (the command line tool).
 import { build } from "esbuild";
 import { createHash } from "node:crypto";
-import { chmod, readFile } from "node:fs/promises";
+import { chmod, readFile, rm } from "node:fs/promises";
 
 const { version } = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
 const define = { __VERSION__: JSON.stringify(version) };
+
+// Nothing from an earlier build is left to be packed or deployed.
+await rm("dist", { recursive: true, force: true });
 
 // The runner has its dependencies bundled, so a job needs only node.
 await build({

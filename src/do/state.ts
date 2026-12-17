@@ -482,9 +482,15 @@ export class StateDO extends DurableObject<Env> {
     return { text, state, chunks, sha256: await sha256Hex(bytes) };
   }
 
+  /**
+   * Refuses a write while someone else holds the lock. A write that names a
+   * lock (?ID=) is refused also when no lock is held: its lock was removed,
+   * for example with force-unlock, and someone may have written since.
+   */
   private checkLock(lockId: string | null): void {
     const l = this.currentLock();
     if (l && l.lock_id !== lockId) throw new LockedError(l.info);
+    if (!l && lockId) throw new HttpError(409, `lock ${lockId.slice(0, 200)} is not held: it was removed, for example with force-unlock, so this write could replace a newer state; lock the state again`);
   }
 
   private async putState(req: Request, url: URL, ref: StateRef, actor: string): Promise<Response> {

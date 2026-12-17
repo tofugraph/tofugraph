@@ -100,7 +100,7 @@ It cannot create agent keys.
 | `GET /tenants/{t}/github/workflow` | admin | the workflow file for repositories |
 | `GET /tenants/{t}/runs[?repo=&pr=&limit=]`, `GET /tenants/{t}/runs/{id}` | viewer | pull request runs, newest first, with the `state` and `workspace` each runs on; a list leaves out each run's `output`, which reading the run gives |
 | `GET, HEAD /runner.js` | none | the runner that pull request jobs run with `node`, as JavaScript with its dependencies bundled; the `x-tofugraph-sha256` header gives its SHA-256 and `x-tofugraph-version` the server version |
-| `POST /tenants/{t}/runs/{id}/claim` `{protocol, log_url}` | GitHub OIDC token or agent key | claim a run; returns a run token, how often to send heartbeats (`heartbeat_seconds`), and for an agent a read-only GitHub token and tarball URL for the run's commit; a runner whose `protocol` is older than the server's gets 426 |
+| `POST /tenants/{t}/runs/{id}/claim` `{protocol}` | GitHub OIDC token or agent key | claim a run; returns a run token, how often to send heartbeats (`heartbeat_seconds`), and for an agent a read-only GitHub token and tarball URL for the run's commit; a runner whose `protocol` is older than the server's gets 426. With an OIDC token, the workflow run the token names must be the one the server started for this run (its title is `tofugraph TENANT/ID`), or the claim gets 403 |
 | `GET /agent/runs` | agent key | the runs waiting for this agent |
 | `GET /agent/connect` | agent key | a WebSocket on which the server sends `{"type": "runs", "runs": [...]}` as runs are queued; send `ping` to keep it open |
 | `GET /tenants/{t}/agents` | viewer | the tenant's agents: open connections, runs in progress, last seen |

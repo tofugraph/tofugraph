@@ -26,55 +26,54 @@ in your own Cloudflare account. It works on the Workers Free plan.
 
 ## Quick start
 
-You need Node.js 22.19 or later, git and a Cloudflare account.
+You need Node.js 22.19 or later and a Cloudflare account.
 
-1. Install the `tofugraph` command from a clone of this repository:
+1. Run the `tofugraph` command with `npx`, which fetches it from npm:
 
    ```sh
-   git clone https://github.com/tofugraph/tofugraph
-   cd tofugraph
-   npm ci
-   npm run build
-   npm link
+   npx tofugraph --help
    ```
 
-   `npm link` puts `tofugraph` on your `PATH`; `node dist/cli.js` works
-   too. Tofugraph is not published to a package registry, so install it
-   only from this repository. Pull request jobs need no install: they
-   download the runner from your server.
+   Or install it with `npm install -g tofugraph`. The examples below call it
+   `tofugraph`. Pull request jobs need no install: they download the runner
+   from your server.
 
 2. Create a Cloudflare API token with the **Workers Scripts: Edit**
    permission, and deploy:
 
    ```sh
    export CLOUDFLARE_API_TOKEN=...
-   tofugraph deploy
+   npx tofugraph deploy
    ```
 
    `deploy` uploads the Worker, creates its Durable Objects, turns on its
    `workers.dev` URL and Workers Logs (`--no-logs` leaves logs off), and
-   prints a root key once. Set `CLOUDFLARE_ACCOUNT_ID` if the token can see
-   more than one account.
+   prints a root key and, on the first deploy, the key that encrypts stored
+   state, each only once.
+   Set `CLOUDFLARE_ACCOUNT_ID` if the token can see more than one account.
 
-   To upgrade, update the clone and build it again before deploying, since
-   `deploy` uploads what the last build left in `dist/`:
+   Tofugraph reads every secret from the environment: the Cloudflare token
+   for `deploy`, and `TOFUGRAPH_API_KEY` for the other commands. Keep the
+   token, the root key and the encryption key in a secret manager, and
+   have it put them in the environment of the commands that need them, for
+   example with its command line tool, rather than in your shell history.
+
+   To upgrade, deploy the new release. The root key and encryption key are
+   kept:
 
    ```sh
-   git pull
-   npm ci
-   npm run build
-   tofugraph deploy
+   npx tofugraph@latest deploy
    ```
 
-   The root key and encryption key are kept. Then print the pull request
-   workflow again for each repository that uses it (see
+   Then print the pull request workflow again for each repository that uses
+   it, and upgrade any self-hosted agents (see
    [docs/pull-requests.md](docs/pull-requests.md)).
 
 3. Create a tenant and an API key:
 
    ```sh
    export TOFUGRAPH_URL=https://tofugraph.<your-subdomain>.workers.dev
-   export TOFUGRAPH_API_KEY=<root key>
+   export TOFUGRAPH_API_KEY=...   # the root key, from your secret manager
    tofugraph tenants create acme
    tofugraph keys create --tenant acme --name ci --role applier
    ```

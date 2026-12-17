@@ -138,6 +138,7 @@ describe("a merge that a late close saw first", () => {
     const merged = { ...closeEvent(9, "s1", true), merged_by: { login: "dave" }, merge_commit_sha: "m9" };
     // The close of an earlier time arrives late, finds the pull request merged, and fails while it checks the merge.
     t.o.gh = async () => github(merged);
+    t.o.defaultBranch = async () => "main";
     t.o.mergedPolicy = async () => {
       throw new Error("GitHub is unavailable");
     };
@@ -148,6 +149,7 @@ describe("a merge that a late close saw first", () => {
     await t.o.closed(1, REPO, closeEvent(9, "s1"), true, false);
     // The merge's own delivery still applies the plan.
     t.o.gh = async () => github(merged);
+    t.o.defaultBranch = async () => "main";
     t.o.mergedPolicy = async () => ({ require: [], live: { runner: "actions", apply: "on_merge", require: [] } });
     const started: string[] = [];
     // Recording the applies records the merge as handled.
@@ -201,6 +203,7 @@ describe("a merge tried again", () => {
     t.db.prepare("UPDATE runs SET started_at = NULL, finished_at = NULL, policy = ? WHERE id = 'a-app'").run(await t.o.policyDigest(two));
     const merged = { ...closeEvent(13, "s1", true), merged_by: { login: "dave" }, merge_commit_sha: "m13" };
     t.o.gh = async () => github(merged);
+    t.o.defaultBranch = async () => "main";
     t.o.mergedPolicy = async () => ({ require: [], live: { runner: "actions", apply: "on_merge", require: [] } });
     t.o.requirements = async () => [];
     t.o.applyRefusal = () => null;
@@ -229,6 +232,7 @@ describe("a merge tried again", () => {
     t.db.prepare("UPDATE runs SET started_at = NULL, finished_at = NULL WHERE id = 'a-app'").run();
     const merged = { ...closeEvent(14, "s1", true), merged_by: { login: "dave" }, merge_commit_sha: "m14" };
     t.o.gh = async () => github(merged);
+    t.o.defaultBranch = async () => "main";
     t.o.mergedPolicy = async () => ({ require: [], live: { runner: "actions", apply: "on_merge", require: [] } });
     t.o.requirements = async () => [];
     t.o.applyRefusal = () => null;
@@ -254,6 +258,7 @@ describe("a merge whose applies were recorded", () => {
     t.db.prepare("UPDATE runs SET plan_sha256 = 'f00d', policy = ? WHERE id = 'p14'").run(await t.o.policyDigest(stored));
     const merged = { ...closeEvent(14, "s1", true), merged_by: { login: "dave" }, merge_commit_sha: "m14" };
     t.o.gh = async () => github(merged);
+    t.o.defaultBranch = async () => "main";
     t.o.mergedPolicy = async () => ({ require: [], live: { runner: "actions", apply: "on_merge", require: [] } });
     t.o.requirements = async () => [];
     t.o.applyRefusal = () => null;
@@ -345,6 +350,7 @@ describe("a close that a server before this one left to be tried again", () => {
     expect(pullRow(t, 20)).toMatchObject({ close_handled: "closed" });
     // Tried again, the merge applies.
     t.o.gh = async () => github(merged);
+    t.o.defaultBranch = async () => "main";
     t.o.mergedPolicy = async () => ({ require: [], live: { runner: "actions", apply: "on_merge", require: [] } });
     t.o.requirements = async () => [];
     t.o.applyRefusal = () => null;

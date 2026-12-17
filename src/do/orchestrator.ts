@@ -28,7 +28,7 @@ import {
   type RunnerKind,
 } from "../lib/orch/config";
 import { checksProblem, MAX_CHECKS, type CheckRun, type CommitStatus } from "../lib/orch/checks";
-import { planHasChanges, renderComment, statuses, tail, type CommentInput, type HeldTx, type PlanSummary, type ProjectView, type RunStatus, type RunView } from "../lib/orch/render";
+import { planHasChanges, renderComment, safeLink, statuses, tail, type CommentInput, type HeldTx, type PlanSummary, type ProjectView, type RunStatus, type RunView } from "../lib/orch/render";
 import { slimPayload } from "../lib/orch/events";
 import { heartbeatEvery, MIN_RUNNER_PROTOCOL } from "../lib/orch/protocol";
 import type { GitHubApp } from "./root";
@@ -446,7 +446,6 @@ export interface RunReport {
   intent_sha256?: string | null;
   output?: string | null;
   error?: string | null;
-  log_url?: string | null;
 }
 
 /** The parts of GitHub webhook payloads that Tofugraph reads. */
@@ -1021,7 +1020,7 @@ export class Orchestrator {
 
   /**
    * What applying on merge must also meet: the settings at the commit the
-   * merge made, and those of the default branch as it is now, whatever
+   * merge made, and those of the default branch as it is now, which is the
    * branch the pull request was merged into. The settings read while the
    * pull request was open are the default branch's as they were then; a
    * change to the default branch since, and the pull request's own changes
@@ -1379,6 +1378,7 @@ export class Orchestrator {
         const merger = pr.merged_by?.login ?? null;
         let why: string[];
         let effective: string | null = null;
+        let base = "";
         try {
           const refusal = this.applyRefusal(pull, cfg, this.projectsOf(cfg, ready.map((v) => v.name)));
           const teams = this.central().apply_teams;
@@ -1386,6 +1386,9 @@ export class Orchestrator {
           if (refusal) why = [refusal];
           else if (!merger) why = ["GitHub did not say who merged it."];
           else if (teams.length && !(await this.inTeams(gh, teams, merger))) why = [`@${merger} merged it and is not a member of ${teams.join(" or ")}.`];
+          // Only a merge into the default branch applies: the rules that protect that branch, such as required
+          // reviews and statuses, need not hold for another branch, where anyone who may push could merge.
+          else if (pr.base.ref !== (base = await this.defaultBranch(pull))) why = [`it was merged into \`${pr.base.ref.replace(/`/g, "'")}\`, and only a merge into the default branch, \`${base.replace(/`/g, "'")}\`, applies.`];
           else {
             const after = await this.mergedPolicy(gh, pull, pr, cfg);
             if ("error" in after) why = [after.error];
@@ -2579,7 +2582,7 @@ export class Orchestrator {
    * runner speaks; an older runner fails the run, since the workflow file
    * must be brought up to date first.
    */
-  async claim(id: string, claims: ActionsClaims, logUrl: string | null, protocol: unknown): Promise<ClaimedRun> {
+  async claim(id: string, claims: ActionsClaims, protocol: unknown): Promise<ClaimedRun> {
     return this.serialize(async () => {
       const r = this.claimable(id, "actions");
       const pull = this.pull(r.repo, r.number)!;
@@ -2594,6 +2597,11 @@ export class Orchestrator {
       if (ref.slice(0, -at.length).toLowerCase() !== pull.repo.toLowerCase() || !ref.endsWith(at)) {
         throw new HttpError(403, `runs must be claimed from .github/workflows/${workflow} on ${branch}`);
       }
+      // Every job of the workflow gets the same kind of token, also one started for another run: the plan of a pull
+      // request nobody approved runs the pull request's code, which can ask for a token too. The workflow run the
+      // token names must be one the server started for this run, as its title says: only the server, and people
+      // who may run workflows in the repository, start them.
+      const logUrl = await this.dispatchedWorkflowRun(pull, r, claims.run_id, workflow, branch);
       if (!compatible(protocol)) {
         const why = `the workflow runs a tofugraph runner older than this server; update .github/workflows/${workflow} with tofugraph github workflow, then run the command again`;
         await this.fail(r, why);
@@ -2601,6 +2609,36 @@ export class Orchestrator {
       }
       return this.start(r, pull, { gh_run_id: String(claims.run_id), log_url: logUrl, protocol: Number(protocol) }, generation, branch);
     });
+  }
+
+  /**
+   * Checks that GitHub Actions workflow run runId of the pull request's
+   * repository was started for run r: started by a dispatch of the tenant's
+   * workflow file on the default branch, with the run's name in its title.
+   * Returns the workflow run's page, the run's log.
+   */
+  private async dispatchedWorkflowRun(pull: PullRow, r: RunRow, runId: string, workflow: string, branch: string): Promise<string | null> {
+    if (!/^[1-9][0-9]{0,19}$/.test(String(runId))) throw new HttpError(403, "the token names no workflow run");
+    const gh = await this.gh(pull.installation_id);
+    let w: WorkflowRun;
+    try {
+      w = await gh.json<WorkflowRun>("GET", `/repos/${pull.repo}/actions/runs/${runId}`);
+    } catch (e) {
+      if (e instanceof GitHubError && e.status === 404) throw new HttpError(403, `workflow run ${runId} is not one of ${pull.repo}'s`);
+      throw e;
+    }
+    const file = `.github/workflows/${workflow}`;
+    const title = `tofugraph ${this.tenant()}/${r.id}`;
+    if (
+      w.display_title !== title ||
+      w.event !== "workflow_dispatch" ||
+      w.head_branch !== branch ||
+      w.head_repository?.full_name?.toLowerCase() !== pull.repo.toLowerCase() ||
+      (w.path !== file && !w.path?.startsWith(file + "@"))
+    ) {
+      throw new HttpError(403, `workflow run ${runId} was not started for run ${r.id}: a run is claimed only by the workflow run that Tofugraph started for it`);
+    }
+    return safeLink(w.html_url);
   }
 
   /**
@@ -2989,7 +3027,7 @@ export class Orchestrator {
       r.output = output?.output ?? null;
       r.output_format = output?.format ?? OUTPUT_TEXT;
       r.error = rep.error ? String(rep.error).slice(0, 4000) : null;
-      if (rep.log_url) r.log_url = String(rep.log_url);
+      // The log is the job's own page, which the server took from GitHub when it was claimed, not one the run names.
       r.finished_at = Date.now();
       // The token stops working, except to repeat this report: a runner whose answer was lost tries again.
       r.reported_token = r.token_hash;
@@ -3096,7 +3134,7 @@ export class Orchestrator {
     // A job that is known to have ended cannot report late.
     if (!applying || ended) r.token_hash = null;
     r.deadline = null;
-    if (logUrl) r.log_url ??= logUrl;
+    if (logUrl) r.log_url ??= safeLink(logUrl);
     const p = JSON.parse(r.project_json) as Project;
     if (r.command === "apply" && r.tx_id && r.started_at === null) r.error += this.neverStarted(r, p);
     else if (r.command === "apply" && r.tx_id) {
@@ -3313,7 +3351,9 @@ export class Orchestrator {
     // Settings recorded at an earlier head, as when handling a push was cut short, or before the head they were read at
     // was recorded, do not say what this head changes.
     const stale = !!cfg && cfg.sha !== pull.head_sha;
-    const input: CommentInput = { sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects, note: pull.note, configError: pull.config_error, unread: stale, held, leftOut, replan };
+    // With apply on merge, a pull request into another branch than the default one applies nothing when merged.
+    const offBase = cfg?.apply === "on_merge" && pull.default_branch && pull.base_ref !== pull.default_branch ? { base: pull.base_ref, default: pull.default_branch } : null;
+    const input: CommentInput = { sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects, note: pull.note, configError: pull.config_error, unread: stale, held, leftOut, replan, offBase };
     let failed: unknown = null;
     if (comment) {
       try {

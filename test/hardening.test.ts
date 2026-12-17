@@ -104,6 +104,39 @@ describe("server edge cases", () => {
     expect(me.json).toMatchObject({ tenant: "a", role: "viewer" });
   });
 
+  it("masks sensitive paths that name inherited keys without touching what other requests share", async () => {
+    const step = (value: unknown) => JSON.stringify({ type: "get_attr", value });
+    const paths = [
+      `[${step("__proto__")}, ${step("toString")}]`,
+      `[${step("constructor")}, ${step("prototype")}, ${step("hasOwnProperty")}]`,
+      `[${step("a")}, ${step("valueOf")}]`,
+      `[null, ${step("a")}]`,
+      `[${step("__proto__")}, ${step("secret")}]`,
+    ];
+    // Written as text: "__proto__" in an object literal would set the prototype instead of making a key.
+    const state = `{"version": 4, "terraform_version": "1.13.11", "serial": 1, "lineage": "proto", "outputs": {},
+      "resources": [{"mode": "managed", "type": "terraform_data", "name": "p", "provider": "provider[\\"terraform.io/builtin/terraform\\"]",
+        "instances": [{"schema_version": 0, "attributes": {"a": {"b": 1}, "__proto__": {"secret": "hunter2"}}, "sensitive_attributes": [${paths.join(", ")}]}]}]}`;
+    const put = await call("POST", "/acme/proto", ROOT_KEY, state);
+    expect(put.status, put.text).toBe(200);
+    const viewer = (await call("POST", "/api/v1/tenants/acme/keys", ROOT_KEY, { name: "proto-viewer", role: "viewer" })).json.secret as string;
+    for (let i = 0; i < 2; i++) {
+      for (const path of ["/api/v1/states/acme/proto/default/resources", "/api/v1/tenants/acme/resources?where=" + encodeURIComponent('type == "terraform_data"')]) {
+        const r = await call("GET", path, viewer);
+        expect(r.status, r.text).toBe(200);
+        const item = (r.json.resources as { address: string; attrs: string }[]).find((x) => x.address === "terraform_data.p")!;
+        expect(r.text).not.toContain("hunter2");
+        expect(JSON.stringify(item)).toContain('"__proto__":{"secret":"(sensitive)"}');
+        expect(item).toBeDefined();
+      }
+    }
+    // The isolate that masked them still serves everything else as before.
+    const me = await call("GET", "/api/v1/whoami", viewer);
+    expect(me.status).toBe(200);
+    expect(me.json).toMatchObject({ tenant: "acme", role: "viewer" });
+    expect((await call("GET", "/api/v1/tenants/acme/resources/summary", viewer)).status).toBe(200);
+  });
+
   it("clears a tenant's retention policy", async () => {
     expect((await call("POST", "/api/v1/tenants", ROOT_KEY, { name: "kept" })).status).toBe(201);
     expect((await call("PUT", "/api/v1/tenants/kept/retention", ROOT_KEY, { keep_versions: 5 })).json.policy).toEqual({ keep_versions: 5 });

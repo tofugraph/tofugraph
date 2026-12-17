@@ -91,6 +91,8 @@ export interface CommentInput {
    * they were planned, or they were planned before plans were frozen: they must be planned again.
    */
   replan?: string[];
+  /** With apply on merge, the branch the pull request merges into when that is not the default branch, which alone applies on merge. */
+  offBase?: { base: string; default: string } | null;
 }
 
 /** Cuts text to at most max characters, keeping the end and starting at a line boundary. */
@@ -149,7 +151,7 @@ export function hasChanges(p: ProjectView): boolean {
   return p.plan?.status === "succeeded" && planHasChanges(p.plan.summary);
 }
 
-export function applyCell(p: ProjectView, mode: ApplyMode, replan = false): string {
+export function applyCell(p: ProjectView, mode: ApplyMode, replan = false, offBase = false): string {
   const r = p.apply;
   if (r) {
     switch (r.status) {
@@ -167,12 +169,30 @@ export function applyCell(p: ProjectView, mode: ApplyMode, replan = false): stri
     }
   }
   if (!hasChanges(p)) return "";
-  if (mode === "on_merge") return replan ? "**plan again**" : "applies on merge";
+  if (mode === "on_merge") return offBase ? "not applied on merge" : replan ? "**plan again**" : "applies on merge";
   return "waiting for `tofugraph apply`";
 }
 
+/**
+ * An https address that is safe to put in a Markdown link, or null. Addresses
+ * come from GitHub, but are checked again where they are shown: one that is
+ * not https, or that carries characters that would end the link, is left out.
+ */
+export function safeLink(url: string | null | undefined): string | null {
+  if (typeof url !== "string" || url.length > 2000) return null;
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "https:" || u.username || u.password) return null;
+  return u.href.replace(/[()<>[\]`"'\\ ]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`);
+}
+
 function link(text: string, url: string | null): string {
-  return url ? `[${text}](${url})` : text;
+  const safe = safeLink(url);
+  return safe ? `[${text}](${safe})` : text;
 }
 
 /**
@@ -250,7 +270,7 @@ export function renderComment(c: CommentInput): string {
   const applying = c.projects.some((p) => p.apply && ["waiting", "dispatched", "running"].includes(p.apply.status));
   for (const p of c.projects) {
     const plan = link(planCell(p.plan, applying), p.plan?.log_url ?? null);
-    const apply = link(applyCell(p, c.apply, !!c.replan?.includes(p.name)), p.apply?.log_url ?? null);
+    const apply = link(applyCell(p, c.apply, !!c.replan?.includes(p.name), !!c.offBase), p.apply?.log_url ?? null);
     lines.push(`| ${p.name} | ${p.state}/${p.workspace} | ${plan} | ${apply} |`);
   }
   const details: { title: string; body: string }[] = [];
@@ -266,7 +286,9 @@ export function renderComment(c: CommentInput): string {
   if (pending.length && c.apply === "before_merge") {
     footer.push("", "Comment `tofugraph apply` to apply these plans, or `tofugraph help` for more.");
   }
-  if (c.replan?.length && c.apply === "on_merge") {
+  if (c.offBase && c.apply === "on_merge") {
+    footer.push("", `This pull request merges into \`${c.offBase.base.replace(/`/g, "'")}\`. Only a merge into the default branch, \`${c.offBase.default.replace(/`/g, "'")}\`, applies; merging it here applies nothing.`);
+  } else if (c.replan?.length && c.apply === "on_merge") {
     footer.push("", `How this pull request applies changed since ${c.replan.join(", ")} ${c.replan.length === 1 ? "was" : "were"} planned, so a merge would not apply ${c.replan.length === 1 ? "that plan" : "those plans"}. Comment \`tofugraph plan\` to plan again before merging.`);
   }
   // The outputs share what is left of the comment's budget; those that would get too little are left out.
@@ -325,6 +347,7 @@ export function statuses(c: CommentInput): Record<"tofugraph/plan" | "tofugraph/
     if (failed) apply = { state: "failure", description: `${failed} of ${changed.length} applies failed` };
     else if (applied === changed.length) apply = { state: "success", description: `${applied} applied` };
     else if (running) apply = { state: "pending", description: `applying ${running} of ${changed.length}` };
+    else if (c.apply === "on_merge" && c.offBase) apply = { state: "success", description: `merges into ${c.offBase.base}; only merges into ${c.offBase.default} apply` };
     else if (c.apply === "on_merge" && c.replan?.length) apply = { state: "pending", description: `${c.replan.length} must be planned again before merging` };
     else if (c.apply === "on_merge") apply = { state: "success", description: `${changed.length - applied} apply on merge` };
     else apply = { state: "pending", description: `${changed.length - applied} waiting for tofugraph apply` };
