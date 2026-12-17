@@ -19,6 +19,20 @@ The end-to-end tests drive real `tofu` and `terraform` binaries, found
 through `TOFU_BIN` and `TERRAFORM_BIN` or on `PATH`. Tests for a missing
 binary are skipped.
 
+## Releases
+
+To release, raise `version` in `package.json` on `main`, then push a tag
+`v` followed by that version, such as `v0.1.1`, on a commit of `main`. The
+`release` workflow checks that the tag matches the version and is on
+`main` and runs the type check and the tests. A separate job in the
+`release` environment then publishes `@tofugraph/cli` to npm.
+
+That job holds no npm token. npm accepts the publish only through a trusted
+publisher for this repository, `release.yml` and the `release` environment.
+The environment accepts only `v*` tags, and a tag ruleset lets only
+repository admins create, move or delete `v*` tags, so a pushed branch
+cannot publish.
+
 ## Layout
 
 | Path | What |
