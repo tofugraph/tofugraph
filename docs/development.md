@@ -15,6 +15,10 @@ deploys what you built.
 `npm pack` and `npm publish` build first, and the package holds only
 `dist/cli.js` and `dist/worker.js` with the README and license.
 
+The end-to-end tests drive real `tofu` and `terraform` binaries, found
+through `TOFU_BIN` and `TERRAFORM_BIN` or on `PATH`. Tests for a missing
+binary are skipped.
+
 ## Releases
 
 To release, raise `version` in `package.json` on `main`, then push a tag
