@@ -692,9 +692,9 @@ async function claimRun(req: Request, env: Env, url: URL, tenant: string, id: st
     if (e instanceof TokenError) return unauthorized(`invalid OIDC token: ${e.message}`);
     throw e;
   }
-  const body = ((await req.json().catch(() => ({}))) ?? {}) as { log_url?: string; protocol?: unknown };
-  const logUrl = typeof body.log_url === "string" && /^https:\/\//.test(body.log_url) ? body.log_url.slice(0, 500) : null;
-  const r = await env.TENANT.getByName(tenant).claimRun(id, claims, logUrl, typeof body.protocol === "number" ? body.protocol : null);
+  // The runner also sends its log's address, which the server takes from GitHub instead.
+  const body = ((await req.json().catch(() => ({}))) ?? {}) as { protocol?: unknown };
+  const r = await env.TENANT.getByName(tenant).claimRun(id, claims, typeof body.protocol === "number" ? body.protocol : null);
   if ("error" in r) return error(r.status, r.error);
   return json(r, 201);
 }

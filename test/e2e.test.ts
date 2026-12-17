@@ -159,6 +159,21 @@ for (const { name, bin } of BINARIES) {
 
       ok(await run(tf, ["force-unlock", "-force", info.ID], dir, env));
       ok(await run(tf, ["apply", "-auto-approve", "-input=false", "-var", "b=b2"], dir, env));
+
+      // Whoever held the removed lock must not replace what was written since.
+      const stateUrl = `${url}/acme/${name}-lock`;
+      const meta = async () => (await api<{ revision: number }>("GET", `/api/v1/states/acme/${name}-lock/default`, keys.viewer!)).body.revision;
+      const cur = (await (await fetch(stateUrl, { headers: auth })).json()) as { serial: number };
+      const before = await meta();
+      const stale = await fetch(`${stateUrl}?ID=${info.ID}`, { method: "POST", headers: auth, body: JSON.stringify({ ...cur, serial: cur.serial + 1 }) });
+      expect(stale.status).toBe(409);
+      expect(((await stale.json()) as { error: string }).error).toContain("is not held");
+      expect(await meta()).toBe(before);
+      // Under the lock taken again, the same write goes through.
+      expect((await fetch(lockUrl, { method: "LOCK", headers: auth, body: JSON.stringify(info) })).status).toBe(200);
+      expect((await fetch(`${stateUrl}?ID=${info.ID}`, { method: "POST", headers: auth, body: JSON.stringify({ ...cur, serial: cur.serial + 1 }) })).status).toBe(200);
+      expect((await fetch(lockUrl, { method: "UNLOCK", headers: auth, body: JSON.stringify(info) })).status).toBe(200);
+      expect(await meta()).toBe(before + 1);
     });
 
     it("enforces roles", async () => {

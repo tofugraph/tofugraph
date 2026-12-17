@@ -73,20 +73,19 @@ function mask(root: unknown, path: PathStep[]): void {
   let cur = root as Record<string, unknown> | unknown[] | null;
   for (let i = 0; i < path.length; i++) {
     if (cur === null || typeof cur !== "object") return;
-    const step = path[i]!;
+    // The paths come from an uploaded state: a step may be anything, and a key may name a property every object
+    // inherits, such as "__proto__" or "constructor". Only the value's own keys and indexes are followed, so that
+    // masking never reaches, or writes to, a prototype shared with the rest of the isolate.
+    const step = path[i] as unknown;
+    if (step === null || typeof step !== "object") return;
     // Index steps carry a typed value: {"value": 0, "type": "number"}.
-    const v = step.value;
-    const k = (v !== null && typeof v === "object" && "value" in v ? (v as { value: unknown }).value : v) as string | number;
-    const last = i === path.length - 1;
-    if (Array.isArray(cur)) {
-      const idx = typeof k === "number" ? k : Number(k);
-      if (!(idx in cur)) return;
-      if (last) cur[idx] = MASKED;
-      else cur = cur[idx] as typeof cur;
-    } else {
-      if (!(String(k) in cur)) return;
-      if (last) cur[String(k)] = MASKED;
-      else cur = cur[String(k)] as typeof cur;
-    }
+    const v = (step as PathStep).value;
+    const k = v !== null && typeof v === "object" && "value" in v ? (v as { value: unknown }).value : v;
+    if (typeof k !== "string" && typeof k !== "number") return;
+    const key = Array.isArray(cur) ? (typeof k === "number" ? k : Number(k)) : String(k);
+    if (Array.isArray(cur) && !(Number.isInteger(key) && (key as number) >= 0)) return;
+    if (!Object.hasOwn(cur, key)) return;
+    if (i === path.length - 1) Object.defineProperty(cur, key, { value: MASKED, writable: true, enumerable: true, configurable: true });
+    else cur = (cur as Record<string | number, unknown>)[key] as typeof cur;
   }
 }

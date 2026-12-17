@@ -95,16 +95,18 @@ Both run the same code, and a run is claimed by exactly one of them.
    steps into it, and commit it. Until then, jobs stop at the download
    because the server's runner no longer matches; the server also refuses
    runners older than itself. Upgrade self-hosted agents with the server
-   too. A workflow printed by an
-   earlier version that runs `npx tofugraph@...` must be replaced: no
-   package of that name is published by this project, so whoever
-   registers it would run code in your jobs.
+   too. A workflow printed by an earlier version that runs
+   `npx tofugraph@...` must be replaced too.
+
+   See [What a plan can reach](#what-a-plan-can-reach) before you add the
+   login steps.
 
    The workflow always runs from the default branch, whatever the pull
    request's base, and the server accepts claims only from that workflow
-   file on that branch. So a pull request cannot change what its own plan
-   or apply runs with, and a workflow started on another branch cannot
-   claim runs, or end a run by failing.
+   file on that branch, and only from the workflow run it started for the
+   run being claimed. So a pull request cannot change what its own plan or
+   apply runs with, a workflow started on another branch cannot claim runs,
+   or end a run by failing, and one run's job cannot claim another run.
 
 4. **Describe the projects** in `.tofugraph.yml` at the repository root.
 
@@ -171,10 +173,15 @@ projects:
   no longer gives the settings the apply was approved under. A change to the
   tenant's settings while a comment or merge is checked refuses it, even
   if the settings were changed back.
+- Only a merge into the default branch applies. A pull request merged into
+  another branch applies nothing and its plans are discarded, since the
+  rules that protect the default branch, such as required reviews and
+  statuses, need not protect that branch; its comment says so before the
+  merge, and its `tofugraph/apply` status passes.
 - On merge, the file is also read at the commit the merge made, and on the
-  default branch as it is now, whatever branch the pull request was merged
-  into: each must still say `apply: on_merge` with the runner the plans ran
-  on, and their requirements are added to those read before the merge.
+  default branch as it is now: each must still say `apply: on_merge` with
+  the runner the plans ran on, and their requirements are added to those
+  read before the merge.
   This catches a change to the default branch that the server did not see
   while the pull request was open. A plan made before the default branch
   changed its runner, apply mode or requirements is not applied on merge,
@@ -249,6 +256,30 @@ its tries ran out, it is refused: comment again to apply the new head.
 
 Comments on pull requests from forks are ignored.
 
+### What a plan can reach
+
+A plan runs the pull request's code before anyone approves it, and that
+code can run programs, for example with the `external` data source or a
+provider of its choosing. A pull request's plans and applies run the same
+way: with GitHub Actions in the same workflow job, after the same login
+steps, and on an agent as the same user. So a plan has the same cloud
+credentials as an apply. Code in a pull request
+that nobody approved can use them to change resources directly, outside
+any transaction. It can also change what its own plan job reports, such as
+the plan output in the comment, though not the saved plan that an apply
+applies, which the server checks by its SHA-256.
+
+So:
+
+- Give the workflow job only credentials that you would trust with every
+  pull request that someone with write access to the repository can open.
+  Pull requests from forks are never planned.
+- Review a pull request's code, not only its plan output, before you
+  approve it.
+- Keep projects whose credentials must not reach unapproved code in a
+  repository that only people you trust with those credentials can push
+  to.
+
 ## What happens
 
 - **Opened, reopened or pushed:** the plans of older commits are discarded
@@ -262,10 +293,10 @@ Comments on pull requests from forks are ignored.
 - **Apply:** the runner downloads the saved plan, applies it, and commits
   the transaction, which merges the changed instances into the latest state.
 - **Merged:** with `apply: on_merge`, the plans made at the merged commit
-  are applied, if the person who merged it is a member of one of the
-  tenant's `apply_teams` (when it has any) and the apply requirements are
-  met, `mergeable` aside, and the pull request's other plans are discarded.
-  Otherwise the comment says why nothing was applied, and the plans are
+  are applied, if the pull request was merged into the default branch, the
+  person who merged it is a member of one of the tenant's `apply_teams`
+  (when it has any) and the apply requirements are met, `mergeable` aside,
+  and the pull request's other plans are discarded. Otherwise the comment says why nothing was applied, and the plans are
   discarded, as they are when a pull request is closed. A close or merge
   that cannot be handled, for example while GitHub does not answer, is
   tried again, as every webhook delivery is. A merge tried again goes on

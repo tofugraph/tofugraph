@@ -24,7 +24,7 @@ const posts = (from: number) => gh.requests.slice(from).filter((r) => DISPATCH.t
 
 /** Claims a dispatched run as its job would. */
 async function claimAs(d: Dispatch): Promise<{ id: string; res: Response }> {
-  const oidc = (await (await fetch(`${gh.url}/oidc-token?audience=${encodeURIComponent(h.url)}`)).json()) as { value: string };
+  const oidc = (await (await fetch(`${gh.url}/oidc-token?audience=${encodeURIComponent(h.url)}&run_id=${d.run_id}`)).json()) as { value: string };
   const id = d.inputs.run!.split("/")[1]!;
   const res = await fetch(`${h.url}/api/v1/tenants/acme/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${oidc.value}` }, body: JSON.stringify({ protocol: 3 }) });
   return { id, res };
@@ -540,7 +540,7 @@ describe("starting a run's workflow", () => {
   it("hands over a run that a server from before every waiting run had a time left waiting, once it is upgraded", async () => {
     await opened(16, "d16");
     // The alarm that shows the plan on the pull request goes off first: nothing else is due after it.
-    await until("#16's plan shown", async () => gh.comment(16).includes("| app | app/default | +0 ~1 -0 |"), 30_000);
+    await until("#16's plan shown", async () => gh.comment(16).includes("| app | app/default | [+0 ~1 -0](https://github.example/"), 30_000);
     // That server recorded a plan of #16 and was replaced before it started its workflow: the run waits with no time.
     await h.restart((persist) =>
       onTenantDb(persist, (db) => {

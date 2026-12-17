@@ -40,6 +40,19 @@ export interface Dispatch {
   workflow: string;
   ref: string;
   inputs: Record<string, string>;
+  /** The id of the workflow run the dispatch started. */
+  run_id: string;
+}
+
+/** A workflow run, as GitHub's API shows it. */
+export interface FakeWorkflowRun {
+  id: number;
+  display_title: string;
+  event: string;
+  head_branch: string;
+  head_repository: { full_name: string };
+  path: string;
+  html_url: string;
 }
 
 export class FakeGitHub {
@@ -85,6 +98,8 @@ export class FakeGitHub {
   checkRuns = new Map<string, { name: string; status: string; conclusion: string | null }[]>();
   comments = new Map<number, { id: number; issue: number; body: string }>();
   dispatches: Dispatch[] = [];
+  /** Workflow runs by id: those the dispatches started, and any a test adds. */
+  workflowRuns = new Map<string, FakeWorkflowRun>();
   onDispatch: (d: Dispatch) => void = () => undefined;
   /** Runs before each request is answered, so that a test can change things while the server waits for GitHub. */
   onRequest: (method: string, path: string) => Promise<void> | void = () => undefined;
@@ -176,7 +191,8 @@ export class FakeGitHub {
         repository: u.searchParams.get("repo") ?? this.repo.full_name,
         repository_id: u.searchParams.get("repo_id") ?? String(this.repo.id),
         repository_owner: "acme",
-        run_id: String(this.nextRun++),
+        // The job's own workflow run: named by run_id, or the latest that a dispatch started for run (TENANT/ID).
+        run_id: u.searchParams.get("run_id") ?? (u.searchParams.get("run") ? this.latestRunFor(u.searchParams.get("run")!) : undefined) ?? String(this.nextRun++),
         workflow_ref: u.searchParams.get("workflow_ref") ?? `${this.repo.full_name}/.github/workflows/${u.searchParams.get("workflow") ?? "tofugraph.yml"}@refs/heads/${u.searchParams.get("ref") ?? "main"}`,
         event_name: "workflow_dispatch",
       };
@@ -296,7 +312,17 @@ export class FakeGitHub {
         return this.send(res, 503, { message: "Service Unavailable" });
       }
       const b = JSON.parse(body) as { ref: string; inputs: Record<string, string> };
-      const d = { repo: repo.full_name, workflow: r[1]!, ref: b.ref, inputs: b.inputs };
+      const id = this.nextRun++;
+      this.workflowRuns.set(String(id), {
+        id,
+        display_title: `tofugraph ${b.inputs.run}`,
+        event: "workflow_dispatch",
+        head_branch: b.ref,
+        head_repository: { full_name: repo.full_name },
+        path: `.github/workflows/${r[1]!}`,
+        html_url: `https://github.example/${repo.full_name}/actions/runs/${id}`,
+      });
+      const d = { repo: repo.full_name, workflow: r[1]!, ref: b.ref, inputs: b.inputs, run_id: String(id) };
       this.dispatches.push(d);
       setImmediate(() => this.onDispatch(d));
       if (this.loseDispatches > 0) {
@@ -305,7 +331,16 @@ export class FakeGitHub {
       }
       return this.send(res, 204);
     }
+    if ((r = /^\/actions\/runs\/(\d+)$/.exec(rest)) && m === "GET") {
+      const w = this.workflowRuns.get(r[1]!);
+      return w && w.head_repository.full_name === repo.full_name ? this.send(res, 200, w) : this.send(res, 404, { message: "Not Found" });
+    }
     return this.send(res, 404, { message: `Not Found: ${m} ${path}` });
+  }
+
+  /** The id of the latest workflow run that a dispatch started for run, as TENANT/ID. */
+  latestRunFor(run: string): string | undefined {
+    return this.dispatches.findLast((d) => d.inputs.run === run)?.run_id;
   }
 
   /** One page of 100 of a list. */

@@ -28,7 +28,7 @@ interface Claimed {
 
 /** Claims a dispatched run as its job would, with a runner that speaks the given protocol. */
 async function claimAs(d: Dispatch, body: unknown): Promise<{ id: string; ghRun: string; res: Response }> {
-  const oidc = (await (await fetch(`${h.gh.url}/oidc-token?audience=${encodeURIComponent(h.url)}`)).json()) as { value: string };
+  const oidc = (await (await fetch(`${h.gh.url}/oidc-token?audience=${encodeURIComponent(h.url)}&run_id=${d.run_id}`)).json()) as { value: string };
   const ghRun = (JSON.parse(Buffer.from(oidc.value.split(".")[1]!, "base64url").toString()) as { run_id: string }).run_id;
   const id = d.inputs.run!.split("/")[1]!;
   const res = await fetch(`${h.url}/api/v1/tenants/acme/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${oidc.value}` }, body: JSON.stringify(body) });

@@ -225,7 +225,7 @@ export class Harness {
     const r = await run(process.execPath, [await this.runner()], dir, {
       TOFUGRAPH_URL: this.url,
       TOFUGRAPH_RUN: d.inputs.run!,
-      ACTIONS_ID_TOKEN_REQUEST_URL: `${this.gh.url}/oidc-token?workflow=${d.workflow}&ref=${encodeURIComponent(d.ref)}`,
+      ACTIONS_ID_TOKEN_REQUEST_URL: `${this.gh.url}/oidc-token?workflow=${d.workflow}&ref=${encodeURIComponent(d.ref)}&run_id=${d.run_id}`,
       ACTIONS_ID_TOKEN_REQUEST_TOKEN: "job-token",
       TF_CMD: BIN!,
       ...this.runnerEnv,

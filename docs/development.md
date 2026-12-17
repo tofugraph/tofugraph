@@ -9,7 +9,11 @@ npm run dev         # a local server on http://127.0.0.1:8787
 ```
 
 The local server and the end-to-end tests run the built Worker in workerd
-through Miniflare, with data kept in memory.
+through Miniflare, with data kept in memory. `node dist/cli.js deploy`
+deploys what you built.
+
+`npm pack` and `npm publish` build first, and the package holds only
+`dist/cli.js` and `dist/worker.js` with the README and license.
 
 The end-to-end tests drive real `tofu` and `terraform` binaries, found
 through `TOFU_BIN` and `TERRAFORM_BIN` or on `PATH`. Tests for a missing

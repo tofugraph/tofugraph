@@ -61,6 +61,34 @@ describe("maskSensitive", () => {
     ];
     expect(maskSensitive(attrs, paths)).toEqual({ password: MASKED, nested: { list: ["a", MASKED] }, open: "x" });
   });
+
+  it("never follows or writes inherited keys", () => {
+    const step = (value: unknown) => ({ type: "get_attr", value });
+    const attrs = JSON.parse('{"a": {"b": 1}, "__proto__": {"x": "kept"}, "list": [1, 2]}') as Record<string, unknown>;
+    const paths = [
+      [step("__proto__"), step("toString")],
+      [step("constructor"), step("prototype"), step("toString")],
+      [step("a"), step("__proto__"), step("valueOf")],
+      [step("list"), step("length")],
+      [step("list"), { type: "index", value: { value: -1, type: "number" } }],
+      [step("a"), step("hasOwnProperty")],
+      [null, step("a")],
+      [step("a"), null],
+      [step({ nested: true })],
+      [step("__proto__"), step("x")],
+    ];
+    const out = maskSensitive(attrs, paths) as Record<string, unknown>;
+    expect(({} as { toString: unknown }).toString).toBe(Object.prototype.toString);
+    expect(Object.prototype.valueOf).toBeTypeOf("function");
+    expect(Object.hasOwn(Object.prototype, "x")).toBe(false);
+    expect(Array.prototype.length).toBe(0);
+    // A key named "__proto__" in the state is an own key like any other, and is masked as one.
+    expect(Object.hasOwn(out, "__proto__")).toBe(true);
+    expect((Object.getOwnPropertyDescriptor(out, "__proto__")!.value as Record<string, unknown>).x).toBe(MASKED);
+    expect(Object.getPrototypeOf(out)).toBe(Object.prototype);
+    expect(out.a).toEqual({ b: 1 });
+    expect(out.list).toEqual([1, 2]);
+  });
 });
 
 describe("roles and names", () => {

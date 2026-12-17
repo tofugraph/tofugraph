@@ -44,7 +44,7 @@ another key's.
 | Method | Path | Does |
 | --- | --- | --- |
 | `GET` | state | returns the current state, or 404 if there is none |
-| `POST` | state | stores a new revision; `?ID=` must name the held lock, if any |
+| `POST` | state | stores a new revision; `?ID=` must name the held lock, if any. A write that names a lock while none is held gets 409: its lock was removed, for example with `force-unlock`, and a newer state may have been written since |
 | `DELETE` | state | deletes the state (admin) |
 | `LOCK` | lock | takes the lock; 423 with the holder's lock info if it is held |
 | `UNLOCK` | lock | releases the lock; an empty body releases any lock (force-unlock) |

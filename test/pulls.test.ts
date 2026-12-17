@@ -203,7 +203,8 @@ describe.skipIf(!BIN)("pull requests", () => {
     expect(p2!.status, p2!.error ?? "").toBe("succeeded");
     // Plans run on the default branch's workflow, with the pull request's commit as input.
     expect(gh.dispatches[0]).toMatchObject({ workflow: "tofugraph.yml", ref: "main", inputs: { sha: "sha1" } });
-    expect(gh.comment(1)).toContain("| app | app/default | +0 ~2 -0 |");
+    // The plan links to its job's page, as GitHub gives it.
+    expect(gh.comment(1)).toMatch(/\| app \| app\/default \| \[\+0 ~2 -0\]\(https:\/\/github\.example\/acme\/infra\/actions\/runs\/\d+\) \|/);
     expect(gh.comment(1)).toContain("waiting for `tofugraph apply`");
     // The plan's output, stored sealed, reads back in the run and the comment; a list of runs leaves it out.
     expect(p1!.output).toBeNull();
@@ -250,7 +251,7 @@ describe.skipIf(!BIN)("pull requests", () => {
     expect(a1!.status, a1!.error ?? "").toBe("succeeded");
     expect(a2!.status, a2!.error ?? "").toBe("succeeded");
     expect(await state()).toEqual({ "terraform_data.a": "a2", "terraform_data.b": "b2", "terraform_data.c": "a2" });
-    expect(gh.comment(1)).toContain("| applied |");
+    expect(gh.comment(1)).toMatch(/\| \[applied\]\(https:\/\/github\.example\/acme\/infra\/actions\/runs\/\d+\) \|/);
     expect(gh.latestStatuses("sha2")).toEqual(expect.arrayContaining([expect.objectContaining({ context: "tofugraph/apply", state: "success" })]));
 
     // #3 can plan again now that #1 released a.
@@ -281,7 +282,7 @@ describe.skipIf(!BIN)("pull requests", () => {
     const d = await until("dispatch for #5", async () => gh.dispatches[before]);
     const [tenant, id] = d.inputs.run!.split("/");
     const claim = (q: string) =>
-      fetch(`${gh.url}/oidc-token?audience=${encodeURIComponent(url)}&${q}`)
+      fetch(`${gh.url}/oidc-token?audience=${encodeURIComponent(url)}&run_id=${d.run_id}&${q}`)
         .then((r) => r.json() as Promise<{ value: string }>)
         .then((t) => fetch(`${url}/api/v1/tenants/${tenant}/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${t.value}` }, body: JSON.stringify({ protocol: 3 }) }));
     expect((await claim("repo=evil/repo&repo_id=666")).status).toBe(403);
@@ -292,6 +293,31 @@ describe.skipIf(!BIN)("pull requests", () => {
     const otherBranch = await claim("ref=own-base");
     expect(otherBranch.status).toBe(403);
     expect(((await otherBranch.json()) as { error: string }).error).toBe("runs must be claimed from .github/workflows/tofugraph.yml on main");
+    // Every job of the workflow can get a token, also the job of another run, such as the plan of a pull request
+    // nobody approved, which runs its code: the workflow run the token names must be the one started for this run.
+    const withRun = (runId: string) =>
+      fetch(`${gh.url}/oidc-token?audience=${encodeURIComponent(url)}&run_id=${runId}`)
+        .then((r) => r.json() as Promise<{ value: string }>)
+        .then((t) => fetch(`${url}/api/v1/tenants/${tenant}/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${t.value}` }, body: JSON.stringify({ protocol: 3 }) }));
+    const another = gh.dispatches.find((x) => x.inputs.run !== d.inputs.run)!;
+    const stolen = await withRun(another.run_id);
+    expect(stolen.status).toBe(403);
+    expect(((await stolen.json()) as { error: string }).error).toContain(`was not started for run ${id}`);
+    // Nor does a workflow run with the right title count unless it was dispatched from the default branch of this
+    // repository, in the tenant's workflow file; nor one GitHub does not know.
+    const started = gh.workflowRuns.get(d.run_id)!;
+    const variants = [
+      { event: "push" },
+      { head_branch: "own-base" },
+      { path: ".github/workflows/other.yml" },
+      { head_repository: { full_name: "mallory/infra" } },
+      { display_title: `tofugraph ${tenant}/${id}x` },
+    ];
+    for (const [i, v] of variants.entries()) {
+      gh.workflowRuns.set(String(90000 + i), { ...started, id: 90000 + i, ...v });
+      expect((await withRun(String(90000 + i))).status, JSON.stringify(v)).toBe(403);
+    }
+    expect((await withRun("987654321")).status).toBe(403);
     // A token for another audience is refused.
     const wrongAud = await fetch(`${gh.url}/oidc-token?audience=https://example.com`).then((r) => r.json() as Promise<{ value: string }>);
     expect((await fetch(`${url}/api/v1/tenants/${tenant}/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${wrongAud.value}` } })).status).toBe(401);
@@ -335,7 +361,12 @@ describe.skipIf(!BIN)("pull requests", () => {
     const seen = await api<{ runs: { id: string; state: string; workspace: string }[] }>("GET", "/api/v1/tenants/acme/runs?limit=1", here);
     expect(seen.body.runs).toEqual([expect.objectContaining({ id, state: "app", workspace: "default" })]);
     expect((await api("GET", `/api/v1/tenants/acme/runs/${id}`, here)).status).toBe(200);
-    expect((await api("POST", `/api/v1/tenants/acme/runs/${id}/report`, token, { ok: false, error: "stopped by the test" })).status).toBe(200);
+    // The run's log is its workflow run's page as GitHub gives it, not an address the runner names.
+    expect((await api<{ log_url: string }>("GET", `/api/v1/tenants/acme/runs/${id}`, adminKey)).body.log_url).toBe(started.html_url);
+    const report = { ok: false, error: "stopped by the test", log_url: "https://evil.example/x) @acme/admins [y](javascript:alert(1)" };
+    expect((await api("POST", `/api/v1/tenants/acme/runs/${id}/report`, token, report)).status).toBe(200);
+    expect((await api<{ log_url: string }>("GET", `/api/v1/tenants/acme/runs/${id}`, adminKey)).body.log_url).toBe(started.html_url);
+    expect(gh.comment(5)).not.toContain("evil.example");
     // The token ends with the run: for a while it may only repeat its report, in case the runner lost the answer.
     expect((await api("GET", "/api/v1/whoami", token)).status).toBe(403);
     expect((await api("GET", `${S}/transactions/${claimed.tx_id}`, token)).status).toBe(403);

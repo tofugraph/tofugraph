@@ -1,15 +1,31 @@
 {
   "name": "tofugraph",
   "version": "0.1.0",
-  "private": true,
   "description": "A state server for OpenTofu and Terraform that runs on Cloudflare Workers.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tofugraph/tofugraph.git"
+  },
+  "homepage": "https://github.com/tofugraph/tofugraph#readme",
+  "bugs": {
+    "url": "https://github.com/tofugraph/tofugraph/issues"
+  },
+  "keywords": [
+    "opentofu",
+    "terraform",
+    "state",
+    "backend",
+    "cloudflare-workers",
+    "durable-objects"
+  ],
   "type": "module",
   "bin": {
     "tofugraph": "dist/cli.js"
   },
   "files": [
-    "dist"
+    "dist/cli.js",
+    "dist/worker.js"
   ],
   "engines": {
     "node": ">=22.19.0"
@@ -18,21 +34,25 @@
     "build": "node scripts/build.mjs",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.cli.json && tsc -p tsconfig.do-tests.json",
     "test": "vitest run",
-    "dev": "node scripts/build.mjs && tsx scripts/dev.ts"
+    "dev": "node scripts/build.mjs && tsx scripts/dev.ts",
+    "prepack": "node scripts/build.mjs"
   },
   "dependencies": {
-    "@bufbuild/cel": "^0.6.2",
     "cloudflare": "^7.5.0",
-    "commander": "^15.1.0",
-    "yaml": "^2.9.1"
+    "commander": "^15.1.0"
   },
   "devDependencies": {
+    "@bufbuild/cel": "^0.6.2",
     "@cloudflare/workers-types": "^5.20261211.1",
     "@types/node": "^26.6.12",
     "esbuild": "^0.28.2",
     "miniflare": "^5.20261208.1",
     "tsx": "^4.23.16",
     "typescript": "^7.0.2",
-    "vitest": "^5.1.2"
+    "vitest": "^5.1.2",
+    "yaml": "^2.9.1"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }
