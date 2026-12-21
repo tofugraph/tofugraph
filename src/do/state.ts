@@ -148,6 +148,15 @@ export interface Conflict {
   label?: string;
 }
 
+/**
+ * The error for a revision that must be stored but is not. It is never a 404: OpenTofu and Terraform take that for an
+ * empty state, and would plan to create every resource again.
+ */
+function missingData(revision: number): HttpError {
+  console.error(`the stored data of revision ${revision} is missing`);
+  return new HttpError(500, `the stored data of revision ${revision} is missing; restore the state from an older revision or a backup with tofugraph states import`);
+}
+
 class ConflictError extends HttpError {
   constructor(message: string, conflicts: Conflict[] = []) {
     super(409, message, { conflicts });
@@ -426,8 +435,10 @@ export class StateDO extends DurableObject<Env> {
   private async getState(url: URL, head: boolean): Promise<Response> {
     const n = intParam(url.searchParams.get("revision"), "revision") ?? this.head();
     if (!n) return error(404, "no such state");
+    const current = n === this.head();
     const data = await this.readRevision(n);
-    if (!data) return error(404, n === this.head() ? "no such state" : "no such revision");
+    if (!data && current) throw missingData(n);
+    if (!data) return error(404, "no such revision");
     return new Response(head ? null : data, {
       headers: {
         "content-type": "application/json",
@@ -1451,7 +1462,7 @@ export class StateDO extends DurableObject<Env> {
     const rows = this.sql.exec<{ data: ArrayBuffer }>("SELECT data FROM tx_state WHERE tx_id = ? ORDER BY i", id).toArray();
     if (rows.length) return gunzip(concat(await Promise.all(rows.map((r) => this.sealer.open(new Uint8Array(r.data))))));
     if (t.status === "committed") {
-      if (!t.revision) return t.base_revision ? this.readRevision(t.base_revision) : null;
+      if (!t.revision) return this.readTxBase(t);
       const data = await this.readRevision(t.revision);
       if (!data) throw new HttpError(410, `revision ${t.revision}, which transaction ${id} committed, was pruned`);
       return data;
@@ -1459,8 +1470,16 @@ export class StateDO extends DurableObject<Env> {
     if (t.status === "aborted" && t.apply_started_at !== null) {
       throw new HttpError(410, `transaction ${id} was discarded, and the state its apply wrote is gone: it is kept for ${DISCARDED_STATE_DAYS} days, if the apply wrote any`);
     }
+    return this.readTxBase(t);
+  }
+
+  /** The state a transaction began on, or null when it began on none. Retention keeps it while the transaction is open. */
+  private async readTxBase(t: TxRow): Promise<Uint8Array | null> {
     if (!t.base_revision) return null;
-    return this.readRevision(t.base_revision);
+    const data = await this.readRevision(t.base_revision);
+    if (data) return data;
+    if (t.status === "open") throw missingData(t.base_revision);
+    throw new HttpError(410, `revision ${t.base_revision}, which transaction ${t.id} began on, was pruned`);
   }
 
   /**

@@ -55,6 +55,11 @@ for clients that set `lock_method` and `unlock_method`.
 `GET` on a state accepts `?revision=N` to read an older revision. Responses
 carry `Content-MD5`; uploads that send `Content-MD5` are checked against it.
 
+If the stored data of the current revision is missing, `GET` answers 500
+rather than 404, which OpenTofu and Terraform would take for an empty state.
+Restore the state from an older revision (`tofugraph states export
+--revision N`) or a backup with `tofugraph states import`.
+
 ## What is checked on write
 
 A new state must be a version 4 state file with a `lineage` and a `serial`,
