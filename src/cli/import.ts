@@ -78,16 +78,26 @@ async function locked<T>(c: Connection, log: (s: string) => void, fn: (lockId: s
     } catch (e) {
       if (e instanceof ApiError && e.status === 423) throw new UsageError(await holder(c));
       // After a lost answer or a server error the lock may have been taken.
-      held = !(e instanceof ApiError) || e.status >= 500;
+      held = e instanceof ApiError ? e.status >= 500 : !neverConnected(e);
       throw e;
     }
     return await fn(id);
   } finally {
     if (held) {
-      await c.client.request("UNLOCK", path, body).catch((e: unknown) => log(`tofugraph: could not release lock ${id} of ${state} (${(e as Error).message}); if it is still held, release it with tofu force-unlock ${id}`));
+      await c.client.request("UNLOCK", path, body).catch((e: unknown) => {
+        // 409: someone else holds the lock, so this one is not held.
+        if (e instanceof ApiError && e.status === 409) return;
+        log(`tofugraph: could not release lock ${id} of ${state} (${(e as Error).message}); if it is still held, release it with tofu force-unlock ${id}`);
+      });
     }
     for (const s of signals) process.removeListener(s, wait);
   }
+}
+
+/** Whether a request failed before it reached the server, so that it cannot have done anything there. */
+function neverConnected(e: unknown): boolean {
+  const code = (e as { cause?: { code?: unknown } }).cause?.code;
+  return ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT"].includes(String(code));
 }
 
 /** Says who holds the state's lock. */
@@ -95,7 +105,7 @@ async function holder(c: Connection): Promise<string> {
   const state = refString(c.state!);
   try {
     const l = await c.client.json<{ id: string; actor: string; info: { Who?: unknown; Operation?: unknown } | null }>("GET", `${apiStatePath(c.state!)}/lock`);
-    return `${state} is locked by ${l.info?.Who || l.actor} (${l.info?.Operation ? `${l.info.Operation}, ` : ""}lock ${l.id}); nothing was imported`;
+    return `${state} is locked by ${l.info?.Who || l.actor} (${l.info?.Operation ? `${l.info.Operation}, ` : ""}lock ${l.id}); nothing was imported. If the holder is gone, release the lock with tofu force-unlock ${l.id}`;
   } catch {
     return `${state} is locked; nothing was imported`;
   }

@@ -142,6 +142,7 @@ describe("states import", () => {
       const r = await importText("held", stateFile(2, ["a", "b"]), args);
       expect(r.code).toBe(1);
       expect(r.stderr).toContain("acme/held/default is locked by ann@laptop (OperationTypeApply, lock their-lock)");
+      expect(r.stderr).toContain("tofu force-unlock their-lock");
     }
     expect(await lockStatus("held")).toBe(200);
     expect(await current("held")).toBe(stateFile(1, ["a"]));
@@ -160,6 +161,48 @@ describe("states import", () => {
     expect(between).toEqual([423]);
     expect(await current("race")).toBe(stateFile(2, ["a", "b"]));
     expect(await lockStatus("race")).toBe(404);
+  });
+
+  it("releases a lock whose answer was lost, and leaves another holder's alone without a word", async () => {
+    // Passes requests on, but answers LOCK by closing the connection, or with a 502.
+    for (const status of [0, 502]) {
+      const lossy = createServer(async (req, res) => {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(c as Buffer);
+        const r = await fetch(url + req.url, { method: req.method, headers: { authorization: req.headers.authorization! }, body: chunks.length ? Buffer.concat(chunks) : undefined });
+        const body = Buffer.from(await r.arrayBuffer());
+        if (req.method !== "LOCK") res.writeHead(r.status).end(body);
+        else if (status) res.writeHead(status).end();
+        else req.socket.destroy();
+      });
+      await new Promise<void>((done) => lossy.listen(0, "127.0.0.1", done));
+      const server = `http://127.0.0.1:${(lossy.address() as AddressInfo).port}`;
+      const state = `lossy${status}`;
+      try {
+        const own = await importText(state, stateFile(1, ["a"]), [], server);
+        expect(own.code).toBe(1);
+        expect(own.stderr).not.toContain("force-unlock");
+        expect(await lockStatus(state)).toBe(404);
+
+        expect((await call("LOCK", `/acme/${state}/lock`, JSON.stringify({ ID: "their-lock" }))).status).toBe(200);
+        const theirs = await importText(state, stateFile(1, ["a"]), [], server);
+        expect(theirs.code).toBe(1);
+        expect(theirs.stderr).not.toContain("force-unlock");
+        expect(await lockStatus(state)).toBe(200);
+      } finally {
+        lossy.close();
+      }
+    }
+  });
+
+  it("does not speak of a lock when the server cannot be reached", async () => {
+    const closed = createServer();
+    await new Promise<void>((done) => closed.listen(0, "127.0.0.1", done));
+    const { port } = closed.address() as AddressInfo;
+    await new Promise((done) => closed.close(done));
+    const r = await importText("unreachable", stateFile(1, ["a"]), [], `http://127.0.0.1:${port}`);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toBe("tofugraph: fetch failed\n");
   });
 
   it("finishes and releases the lock when it is interrupted", async () => {
