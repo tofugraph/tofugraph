@@ -9,6 +9,10 @@ describe("what a plan changes, in words", () => {
     expect(countsText([{ add: 0, change: 0, destroy: 0, instances: 1 }])).toEqual(["Changes no resources"]);
   });
 
+  it("counts only whole numbers above zero", () => {
+    expect(countsText([{ add: -1, change: 0.5, destroy: "1" as unknown as number, instances: 1 }, { add: 2, change: 0, destroy: 0, instances: 2 }])).toEqual(["Creates 2"]);
+  });
+
   it("adds up several plans", () => {
     expect(countsText([{ add: 1, change: 0, destroy: 0, instances: 1 }, { add: 1, change: 0, destroy: 4, outputs: 2, instances: 5 }])).toEqual(["Destroys 4", "creates 2", "changes 2 outputs"]);
   });
@@ -27,6 +31,10 @@ describe("the settings that change", () => {
 
   it("include one that goes away", () => {
     expect(settingChanges('{"old":1,"apply":"on_merge"}', { apply: "on_merge" })).toEqual([{ name: "old", now: "1", next: null }]);
+  });
+
+  it("show characters that would hide or reorder text as their codes", () => {
+    expect(settingChanges("{}", { workflow: "a\u202eb\u200bc" })).toEqual([{ name: "workflow", now: null, next: '"a\\u202eb\\u200bc"' }]);
   });
 
   it("are not known when the stored ones cannot be read", () => {

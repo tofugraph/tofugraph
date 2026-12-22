@@ -411,12 +411,12 @@ describe("the pages", () => {
   });
 
   it("name the pull request with its title as plain text, and its author", async () => {
-    pr.title = `Resize ${EVIL}\u202egpj`;
+    // Nothing of the page's own shares the title's row, so a title cannot pass for it.
+    pr.title = `Resize ${EVIL}\u202egpj”, opened by bob “`;
     await pr.opened(25, "s25");
     pr.title = undefined;
     const { html } = await open(await pr.linkOf(25));
-    expect(html).toContain("Resize &#60;script&#62;alert(1)&#60;/script&#62;gpj");
-    expect(html).toContain("opened by alice");
+    expect(html).toContain("<dt>Opened by</dt><dd>alice</dd>\n<dt>Title</dt><dd><bdi>Resize &#60;script&#62;alert(1)&#60;/script&#62;gpj”, opened by bob “</bdi></dd>\n");
     // A title that changed is read with the pull request's next plan.
     gh.pulls.get(25)!.title = "Resize the web server";
     const at = gh.dispatches.length;
@@ -466,6 +466,19 @@ describe("the pages", () => {
     expect(html).toContain("It can no longer be applied. Comment <code>tofugraph plan</code> on the pull request.");
     expect(html).not.toContain("Nothing is applied yet");
     await close(28);
+  });
+
+  it("tell when a confirmed plan was made under settings that changed since", async () => {
+    const plan = await pr.opened(29, "s29");
+    const link = await pr.linkOf(29);
+    expect((await confirm(link)).status).toBe(200);
+    expect((await h.api("PUT", ORCH, h.adminKey, { ...CONFIRMED, require: ["confirmed", "mergeable", "checks"] })).status).toBe(200);
+    const { html } = await open(link);
+    expect(html).toContain("It can no longer be applied.");
+    expect(html).not.toContain("Nothing is applied yet");
+    expect((await h.api("PUT", ORCH, h.adminKey, CONFIRMED)).status).toBe(200);
+    expect((await h.api("POST", pr.tx(plan.tx, "/abort"), h.adminKey, { reason: "test" })).status).toBe(200);
+    await close(29);
   });
 
   it("say when they show only the end of a plan's output, and where the rest is", async () => {

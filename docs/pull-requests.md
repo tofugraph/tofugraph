@@ -284,7 +284,7 @@ whoever holds one decides what the plans of its repositories contain.
 
 **Confirm.** When a plan has changes, the pull request's comment links to a
 page on your server, and `tofugraph/apply` stays pending. The page shows the
-pull request with its title and author, the commit, and each project's plan
+pull request with its author and title, the commit, and each project's plan
 output, with a link to the diff. It says in words what each plan changes,
 with what it destroys first, and repeats the total above the button, which
 comes after the plans. The server keeps the last 64 KiB of a plan's output,

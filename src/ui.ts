@@ -73,7 +73,7 @@ async function send(path, more) {
   }
   const r = await res.json().catch(() => ({ error: "the server's answer could not be read" }));
   if (res.status === 409 && at.reload) location.replace(at.post + "?changed");
-  if (!res.ok) throw new Error(sentence(r.error) + " " + at.recover);
+  if (!res.ok) throw new Error(sentence(r.error || "the server refused this") + " " + at.recover);
   return r;
 }
 async function ask({ kind, options: o }) {
@@ -231,12 +231,18 @@ const beside = (url: string, html: string) => `<a href="${esc(url)}" target="_bl
 
 const sentence = (s: string) => s.charAt(0).toUpperCase() + s.slice(1) + (/[.!?]$/.test(s) ? "" : ".");
 
-/** Text that anyone may have written, without the characters that hide or reorder what is around them. */
-const plain = (s: string) => s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "");
+/** Characters that hide, or reorder what is around them. */
+const UNSEEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+
+/** Text that anyone may have written, without such characters. */
+const plain = (s: string) => s.replace(UNSEEN, "");
+
+/** A count that a plan's job reported: anything but a whole number above zero counts as none. */
+const count = (n: unknown) => (Number.isSafeInteger(n) && (n as number) > 0 ? (n as number) : 0);
 
 /** What plans change together, in words, with what they destroy first. */
 export function countsText(plans: PlanSummary[]): string[] {
-  const sum = (of: (s: PlanSummary) => number | undefined) => plans.reduce((n, s) => n + (of(s) ?? 0), 0);
+  const sum = (of: (s: PlanSummary) => number | undefined) => plans.reduce((n, s) => n + count(of(s)), 0);
   const outputs = sum((s) => s.outputs);
   const counts: [string, number, string][] = [
     ["destroys", sum((s) => s.destroy), ""],
@@ -252,7 +258,7 @@ export function countsText(plans: PlanSummary[]): string[] {
 
 function countsHtml(plans: PlanSummary[]): string {
   const [first = "", ...rest] = countsText(plans).map(esc);
-  const destroys = plans.some((s) => s.destroy > 0);
+  const destroys = plans.some((s) => count(s.destroy));
   return [destroys ? `<strong class="destroys">${first}</strong>` : first, ...rest].join(" · ");
 }
 
@@ -289,10 +295,10 @@ function confirmPage(tenant: string, p: ConfirmPage, url: URL, github: string): 
   const cameBack = url.searchParams.has("changed") || url.searchParams.has("confirmed");
   const parts: string[] = [];
   if (url.searchParams.has("changed") && p.set) parts.push(`<p class="notice">The plans changed since you opened this page. Review them again.</p>`);
-  const title = p.title === null ? "" : ` <bdi>“${esc(plain(p.title))}”</bdi>`;
   const short = esc(p.sha.slice(0, 7));
-  parts.push(`<dl><dt>Pull request</dt><dd>${beside(pull, `${esc(p.repo)} #${p.number}`)}${title}${p.author === null ? "" : `, opened by ${esc(plain(p.author))}`}</dd>
-<dt>Commit</dt><dd>${p.sha.length > 7 ? `<details><summary><code>${short}</code></summary><code>${esc(p.sha)}</code></details>` : `<code>${short}</code>`}</dd><dt>Tenant</dt><dd>${esc(tenant)}</dd>
+  // The title has a row of its own: whoever wrote it could otherwise make it read as the page's words beside it.
+  parts.push(`<dl><dt>Pull request</dt><dd>${beside(pull, `${esc(p.repo)} #${p.number}`)}</dd>
+${p.author === null ? "" : `<dt>Opened by</dt><dd>${esc(plain(p.author))}</dd>\n`}${p.title === null ? "" : `<dt>Title</dt><dd><bdi>${esc(plain(p.title))}</bdi></dd>\n`}<dt>Commit</dt><dd>${p.sha.length > 7 ? `<details><summary><code>${short}</code></summary><code>${esc(p.sha)}</code></details>` : `<code>${short}</code>`}</dd><dt>Tenant</dt><dd>${esc(tenant)}</dd>
 <dt>Changes</dt><dd>${beside(`${pull}/files`, "Review the diff on GitHub")}</dd></dl>`);
   for (const x of p.projects) {
     const log = safeLink(x.log_url);
@@ -333,9 +339,11 @@ ${missingOutput(x.output, log)}${x.output === null ? "" : `<pre>${esc(x.output)}
 
 // ---- managing passkeys ----------------------------------------------------------
 
-/** JSON on one line, with spaces to break it at, that is the same whatever the order of the keys. */
+/** JSON on one line, with spaces to break it at and unseen characters as codes, the same whatever the order of the keys. */
 const ordered = (v: unknown): string =>
-  JSON.stringify(v, (_, x: unknown) => (x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : 1))) : x), 1).replace(/\n */g, " ");
+  JSON.stringify(v, (_, x: unknown) => (x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : 1))) : x), 1)
+    .replace(/\n */g, " ")
+    .replace(UNSEEN, (c) => [...Array(c.length).keys()].map((i) => `\\u${c.charCodeAt(i).toString(16).padStart(4, "0")}`).join(""));
 
 /** The settings that differ, as JSON, or null when the stored ones cannot be read. A setting that is not there is null. */
 export function settingChanges(stored: string | null, next: object): { name: string; now: string | null; next: string | null }[] | null {

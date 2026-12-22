@@ -72,8 +72,11 @@ describe.skipIf(!CHROME && !process.env.CI)("the passkey pages in a browser", ()
     await pr.commented(1, "These plans are not confirmed with a passkey: app.");
 
     await chrome.verifies(true);
-    await chrome.press("Confirm app with a passkey");
+    // Presses while one is handled do nothing.
+    await chrome.evaluate(`window.fetch = ((f) => (...a) => (sessionStorage.asked = (sessionStorage.asked ?? "") + " " + a[0].split("/").pop(), f(...a)))(window.fetch)`);
+    await chrome.evaluate("(() => { const b = document.querySelector('button'); b.focus(); b.click(); b.click(); b.click(); })()");
     await chrome.shows("Plans confirmed");
+    expect(await chrome.evaluate("sessionStorage.asked")).toBe(" options answer");
     await chrome.shows("Comment tofugraph apply on the pull request to apply.");
     expect(await focused()).toBe("Plans confirmed");
     await pr.commented(1, "confirmed with passkey ` laptop `");
