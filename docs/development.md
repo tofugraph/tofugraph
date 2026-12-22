@@ -33,6 +33,18 @@ The environment accepts only `v*` tags, and a tag ruleset lets only
 repository admins create, move or delete `v*` tags, so a pushed branch
 cannot publish.
 
+## Website
+
+```sh
+cd website
+npm install
+npm run dev         # builds the site and serves it on http://localhost:8787
+```
+
+The home page is written in `website/src/home.mjs`. The pages under `/docs`
+are generated from `README.md` and `docs/`, so edit those files instead.
+The build fails on a link to a page or heading that does not exist.
+
 ## Layout
 
 | Path | What |
@@ -43,6 +55,7 @@ cannot publish.
 | `src/cli/` | the `tofugraph` command, including `deploy` |
 | `src/manifest.ts` | compatibility date, bindings and migrations, shared by deploy and tests |
 | `test/` | unit and end-to-end tests |
+| `website/` | the website, [tofugraph.dev](https://tofugraph.dev) |
 
 ## Durable Object migrations
 

@@ -3,3 +3,4 @@ dist/
 *.tfplan
 *.tfplan.tofugraph.json
 .terraform/
+.wrangler/
