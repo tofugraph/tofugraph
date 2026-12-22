@@ -3,6 +3,7 @@
 
 import { DatabaseSync } from "node:sqlite";
 import { migrateOrchestration, ORCH_SCHEMA, Orchestrator } from "../../src/do/orchestrator";
+import { PASSKEY_SCHEMA, Passkeys } from "../../src/do/passkeys";
 import type { Env } from "../../src/env";
 
 /** The SqlStorage API the orchestrator uses, over node:sqlite. */
@@ -30,6 +31,7 @@ export interface OrchDb {
   /** The orchestrator, with its private methods reachable. */
   o: any;
   db: DatabaseSync;
+  passkeys: Passkeys;
   calls: { state: string; method: string; path: string }[];
   handle: StateHandler;
 }
@@ -37,7 +39,7 @@ export interface OrchDb {
 export function orchDb(handle: StateHandler): OrchDb {
   const db = new DatabaseSync(":memory:");
   const sql = sqlStorage(db);
-  for (const s of ORCH_SCHEMA.split(";").map((x) => x.trim()).filter(Boolean)) sql.exec(s);
+  for (const s of (ORCH_SCHEMA + PASSKEY_SCHEMA).split(";").map((x) => x.trim()).filter(Boolean)) sql.exec(s);
   migrateOrchestration(sql);
   const t = { db, calls: [], handle } as unknown as OrchDb;
   const ctx = {
@@ -56,7 +58,14 @@ export function orchDb(handle: StateHandler): OrchDb {
       }),
     },
   } as unknown as Env;
-  t.orch = new Orchestrator(sql, ctx, env, () => "acme", () => undefined);
+  const passkeys = new Passkeys(sql, () => "acme", {
+    audit: () => undefined,
+    storedConfig: () => t.orch.storedSettings(),
+    setConfig: (c, actor) => void t.orch.setCentral(c, actor),
+    voided: (repo, number) => t.orch.confirmationVoided(repo, number),
+  });
+  t.passkeys = passkeys;
+  t.orch = new Orchestrator(sql, ctx, env, () => "acme", () => undefined, passkeys);
   t.o = t.orch;
   return t;
 }

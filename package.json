@@ -44,6 +44,7 @@
   "devDependencies": {
     "@bufbuild/cel": "^0.6.2",
     "@cloudflare/workers-types": "^5.20261211.1",
+    "@simplewebauthn/server": "^14.2.1",
     "@types/node": "^26.6.12",
     "esbuild": "^0.28.2",
     "miniflare": "^5.20261208.1",

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseCommand } from "../../src/lib/orch/commands";
 import { ConfigError, DEFAULT_CENTRAL, parseCentral, parseRepoConfig, projectMatches, repoStateGlobs } from "../../src/lib/orch/config";
 import { checksProblem } from "../../src/lib/orch/checks";
-import { escapeFence, renderComment, safeLink, statuses, tail, type ProjectView } from "../../src/lib/orch/render";
+import { escapeFence, renderComment, safeLink, statuses, tail, type CommentInput, type Confirmations, type ProjectView } from "../../src/lib/orch/render";
 
 describe("repository config", () => {
   const yml = `
@@ -229,6 +229,46 @@ describe("rendering", () => {
       expect(escapeFence(once)).toBe(once);
       expect(once.replace(/\u200b/g, "")).toBe(text);
     }
+  });
+});
+
+describe("passkey confirmations", () => {
+  const project = (name: string): ProjectView => ({
+    name,
+    dir: name,
+    state: name,
+    workspace: "default",
+    plan: { id: "r1", command: "plan", status: "succeeded", sha: "abc", summary: { add: 1, change: 0, destroy: 0, instances: 1 }, output: null, error: null, log_url: null, tx_id: "t1" },
+    apply: null,
+  });
+  const url = "https://tofugraph.example/ui/confirm/acme/x";
+  const input = (apply: "before_merge" | "on_merge", confirm: Confirmations): CommentInput => ({ sha: "abcdef0", apply, projects: [project("a"), project("b")], note: null, configError: null, confirm });
+
+  it("says which plans wait, and links to the page", () => {
+    const some = input("before_merge", { url, waiting: ["a"], confirmed: [{ project: "b", by: "laptop", at: Date.UTC(2026, 0, 2, 3, 4) }], passkeys: true });
+    const body = renderComment(some);
+    expect(body).toContain(`**[Review and confirm with a passkey](${url})**, then comment \`tofugraph apply\`. Not confirmed: a.`);
+    expect(body).toContain("b: confirmed with passkey ` laptop ` on 2026-01-02 03:04 UTC.");
+    expect(body).toMatch(/\| a \|.*waiting for a passkey confirmation \|/);
+    expect(body).toMatch(/\| b \|.*waiting for `tofugraph apply` \|/);
+    expect(statuses(some)["tofugraph/apply"]).toEqual({ state: "pending", description: "1 waiting for a passkey confirmation" });
+  });
+
+  it("does not ask for an apply comment before they are confirmed", () => {
+    expect(renderComment(input("before_merge", { url, waiting: ["a", "b"], confirmed: [], passkeys: true }))).not.toContain("to apply these plans");
+  });
+
+  it("holds the merge back with apply on merge", () => {
+    const waiting = input("on_merge", { url, waiting: ["a", "b"], confirmed: [], passkeys: true });
+    expect(renderComment(waiting)).toContain(`(${url})** before merging. Not confirmed: a, b.`);
+    expect(statuses(waiting)["tofugraph/apply"].state).toBe("pending");
+    expect(statuses(input("on_merge", { url: null, waiting: [], confirmed: [], passkeys: true }))["tofugraph/apply"].state).toBe("success");
+  });
+
+  it("says when there is no passkey to confirm with", () => {
+    const body = renderComment(input("before_merge", { url: null, waiting: ["a", "b"], confirmed: [], passkeys: false }));
+    expect(body).toContain("no passkey is registered for this tenant");
+    expect(body).not.toContain("/ui/confirm");
   });
 });
 

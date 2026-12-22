@@ -6,7 +6,7 @@ import { globError, pathGlob } from "../glob";
 import { DEFAULT_WORKSPACE, validName } from "../names";
 
 export const CONFIG_FILE = ".tofugraph.yml";
-export const REQUIREMENTS = ["approved", "mergeable", "checks"] as const;
+export const REQUIREMENTS = ["approved", "mergeable", "checks", "confirmed"] as const;
 export type Requirement = (typeof REQUIREMENTS)[number];
 export const APPLY_MODES = ["before_merge", "on_merge"] as const;
 export type ApplyMode = (typeof APPLY_MODES)[number];

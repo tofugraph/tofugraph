@@ -10,14 +10,17 @@ npm run dev         # a local server on http://127.0.0.1:8787
 
 The local server and the end-to-end tests run the built Worker in workerd
 through Miniflare, with data kept in memory. `node dist/cli.js deploy`
-deploys what you built.
+deploys what you built. To use passkeys on the local server, open it at
+`http://localhost:8787`: they do not work on an IP address.
 
 `npm pack` and `npm publish` build first, and the package holds only
 `dist/cli.js` and `dist/worker.js` with the README and license.
 
 The end-to-end tests drive real `tofu` and `terraform` binaries, found
 through `TOFU_BIN` and `TERRAFORM_BIN` or on `PATH`. Tests for a missing
-binary are skipped.
+binary are skipped. `test/browser.test.ts` uses the passkey pages in a
+headless Chrome or Chromium, found through `CHROME_BIN` or in the usual
+places; without one it is skipped, except in CI.
 
 ## Releases
 

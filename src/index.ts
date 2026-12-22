@@ -9,6 +9,7 @@ import { allows, type Permission, type Principal } from "./lib/roles";
 import { backendPermission, pathSegment, pathSegments, stateRoute, validTxId, type BackendOp } from "./lib/access";
 import type { SearchItem } from "./lib/search";
 import { handleGitHub } from "./github";
+import { handleUi, passkeyLink } from "./ui";
 import { githubUrls, TokenError, verifyActionsToken } from "./lib/github";
 import { workflowFile } from "./lib/orch/workflow";
 import type { AgentInfo } from "./do/orchestrator";
@@ -179,6 +180,7 @@ export default {
         });
       }
       if (url.pathname.startsWith("/github/")) return await handleGitHub(req, url, env);
+      if (url.pathname.startsWith("/ui/")) return await handleUi(req, url, env);
       const claim = /^\/api\/v1\/tenants\/([^/]+)\/runs\/([^/]+)\/claim$/.exec(url.pathname);
       if (claim && req.method === "POST") return await claimRun(req, env, url, pathSegment(claim[1]!), pathSegment(claim[2]!));
       if (url.pathname.startsWith("/api/v1/agent/")) return await agentApi(req, env, url);
@@ -402,8 +404,8 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
         if (scope && (body.role === "agent" || !Array.isArray(body.states) || !withinStates(scope, body.states))) {
           return error(403, `this API key is limited to states ${scope.join(", ")}, so it can only create keys limited to those states (the same globs, or state names they match), and no agent keys`);
         }
-        const r = await t.createKey(String(body.name ?? ""), String(body.role ?? ""), body.states ?? null, actor, body.repos ?? null);
-        return "error" in r ? error(400, r.error) : json(r, 201);
+        const r = await t.createKey(String(body.name ?? ""), String(body.role ?? ""), body.states ?? null, actor, body.repos ?? null, p.id === "root");
+        return "error" in r ? error(r.status ?? 400, r.error) : json(r, 201);
       }
       if (parts.length === 4 && m === "DELETE") {
         const id = parts[3]!;
@@ -433,8 +435,28 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
         need(p, "admin", tenant);
         needAllStates(p, "change the tenant's pull request settings");
         await tenantExists(env, p, tenant);
-        const r = await t.setOrchestrationConfig(await readJson(req), actor);
-        return "error" in r ? error(400, r.error) : json({ config: r });
+        const r = await t.setOrchestrationConfig(await readJson(req), actor, p.id === "root");
+        if ("error" in r) return error(r.status, r.error);
+        if (!("ticket" in r)) return json(r);
+        const link = passkeyLink(url.origin, tenant, r.ticket);
+        return error(403, `these settings no longer require passkey confirmations, so a registered passkey must confirm the change; open this link within 10 minutes: ${link}`, { confirm_url: link });
+      }
+    }
+    if (what === "passkeys") {
+      need(p, "admin", tenant);
+      needAllStates(p, "manage the tenant's passkeys");
+      await tenantExists(env, p, tenant);
+      const byRoot = p.id === "root";
+      if (parts.length === 3 && m === "GET") return json({ passkeys: await t.listPasskeys() });
+      if (parts.length === 3 && m === "POST") {
+        const body = await readJson<{ name?: unknown } | null>(req);
+        const r = await t.addPasskey(body?.name, actor, byRoot);
+        return "error" in r ? error(r.status, r.error) : json({ url: passkeyLink(url.origin, tenant, r.ticket) }, 201);
+      }
+      if (parts.length === 4 && m === "DELETE") {
+        const r = await t.removePasskey(parts[3]!, actor, byRoot);
+        if ("error" in r) return error(r.status, r.error);
+        return "ticket" in r ? json({ url: passkeyLink(url.origin, tenant, r.ticket) }, 202) : new Response(null, { status: 204 });
       }
     }
     if (what === "github") {

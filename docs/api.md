@@ -3,7 +3,8 @@
 All endpoints are under `/api/v1` and take an API key as
 `Authorization: Bearer <key>` (or as the password of Basic authentication),
 except `GET /runner.js`, which needs none; the run claim also takes a
-GitHub Actions OIDC token. Responses are JSON, except the runner. Errors look like `{"error": "..."}`, and conflicts add a
+GitHub Actions OIDC token. The passkey pages under `/ui` are for browsers
+and are not part of the API. Responses are JSON, except the runner. Errors look like `{"error": "..."}`, and conflicts add a
 `conflicts` list of `{address, tx_id, reason, label}`, where `label` is the
 other transaction's label when it has one.
 
@@ -49,8 +50,8 @@ a minute, because lookups are cached.
 A tenant key limited to some states reaches only those states, and only
 their pull request runs. It cannot read or change the tenant's retention or
 pull request settings, list its agents, install the GitHub App, read its
-installations or workflow file, or read the audit log, because those cover
-every state. An admin key limited to some states sees, creates
+installations or workflow file, manage passkeys, or read the audit log,
+because those cover every state. An admin key limited to some states sees, creates
 and deletes only keys limited to states within its own: each of their globs
 must be one of its globs, or a plain state name that one of them matches.
 It cannot create agent keys.
@@ -63,7 +64,7 @@ It cannot create agent keys.
 | `GET /tenants` | any | tenants the key can reach |
 | `POST /tenants` `{name}` | root | create a tenant |
 | `GET, POST /admin-keys`, `DELETE /admin-keys/{id}` | root | manage admin keys |
-| `GET, POST /tenants/{t}/keys` `{name, role, states}`, `DELETE /tenants/{t}/keys/{id}` | admin | manage tenant keys; the secret is returned once. Role `agent` with `repos` (1 to 50 OWNER/REPO globs, matched case-insensitively) makes an agent key |
+| `GET, POST /tenants/{t}/keys` `{name, role, states}`, `DELETE /tenants/{t}/keys/{id}` | admin | manage tenant keys; the secret is returned once. Role `agent` with `repos` (1 to 50 OWNER/REPO globs, matched case-insensitively) makes an agent key, which needs the root key while the tenant's `require` has `confirmed` |
 | `GET, PUT /tenants/{t}/retention` | viewer, admin | the tenant's retention policy `{keep_days, keep_versions, max_days}`; a PUT replaces it, and fields left out or null are not set |
 | `GET /tenants/{t}/states[?deleted=true]` | viewer | the tenant's states and workspaces |
 | `GET /tenants/{t}/audit[?limit=&before=]` | admin | audit log, newest first; see below |
@@ -94,7 +95,10 @@ It cannot create agent keys.
 | `POST /states/{t}/{s}/{w}/transactions/{id}/abort` `{reason, discard_state}` | owner or applier | abort; see below |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/freeze` `{plan_sha256, intent_sha256}` | admin | freeze the plan and intent; the orchestrator calls this when a plan run reports |
 | `POST /states/{t}/{s}/{w}/transactions/{id}/fence` `{principal, legacy}` | admin | say whether run `principal` (`run:ID`) started the apply, and if no apply started, stop that run from starting one; with `legacy: true` (a run from a runner that does not call `applying` first), record the apply as started by that run instead; the orchestrator calls this when an apply run stops reporting |
-| `GET, PUT /tenants/{t}/orchestration` | viewer, admin | the tenant's pull request settings. If the saved settings can no longer be read, GET answers 409 with `error` and the `stored` text, and pull request runs stop until an admin sets them again |
+| `GET, PUT /tenants/{t}/orchestration` | viewer, admin | the tenant's pull request settings. If the saved settings can no longer be read, GET answers 409 with `error` and the `stored` text, and pull request runs stop until an admin sets them again. A PUT that drops `confirmed` from `require` changes nothing unless the root key sends it: it answers 403, with `confirm_url`, a single-use link that makes the change once a registered passkey is used, if there is one |
+| `GET /tenants/{t}/passkeys` | admin | the [passkeys](pull-requests.md#passkey-confirmations) that confirm the tenant's applies |
+| `POST /tenants/{t}/passkeys` `{name}` | admin | returns 201 with `{url}`, a single-use link that registers a passkey; 403 for any key but the root key while there is none |
+| `DELETE /tenants/{t}/passkeys/{id}` | admin | removes a passkey and answers 204 for the root key; for any other key, 202 with `{url}`, a single-use link that removes it once a registered passkey is used |
 | `GET /tenants/{t}/github` | admin | the GitHub App and the tenant's installations |
 | `POST /tenants/{t}/github/install` `{account}` | admin | a link that installs the App on a GitHub account for the tenant |
 | `GET /tenants/{t}/github/workflow` | admin | the workflow file for repositories |
@@ -161,8 +165,9 @@ transaction's record is removed 400 days after it ended.
 ### Audit log
 
 The tenant's audit log records changes to the tenant (keys, retention, pull
-request settings, GitHub installations, `tofugraph unlock` and `tofugraph
-apply` comments) and these actions on its states, with the state and
+request settings, GitHub installations, passkeys as `passkey.add` and
+`passkey.remove`, `tofugraph unlock` and `tofugraph apply` comments, and
+plans confirmed with a passkey as `pull.confirm`) and these actions on its states, with the state and
 workspace as the target: `state.delete`, `state.prune`, `state.retention`,
 `state.force_unlock` (a lock released by a key that did not take it) and `tx.abort` (a transaction aborted by a key other
 than its owner, or with what an apply left discarded). A revision deleted by

@@ -249,12 +249,103 @@ apply requirements:
   passed, and at least one has reported. Tofugraph's own statuses,
   `tofugraph/plan` and `tofugraph/apply`, are left out, so a repository
   without any other CI cannot meet this requirement.
+- `confirmed`: a person confirmed exactly these plans with a
+  [passkey](#passkey-confirmations), such as a fingerprint reader.
 
 An apply comment applies the head it was first read at. If handling it
 fails and it is tried again after a push, or GitHub sends it again after
 its tries ran out, it is refused: comment again to apply the new head.
 
 Comments on pull requests from forks are ignored.
+
+### Passkey confirmations
+
+GitHub lets nobody approve their own pull request, and an approval can come
+from anything that holds a person's GitHub login. The `confirmed`
+requirement asks instead for a passkey that the tenant registered: Touch
+ID, Windows Hello, a phone or a security key. It can be used beside
+`approved` or in its place.
+
+**Set it up.** Register a passkey first, then require it:
+
+```sh
+tofugraph passkeys add --tenant acme --name alice-laptop
+```
+
+The command prints a link that works once, for 10 minutes. Open it in the
+browser that will use the passkey, and keep it to yourself: with the root
+key, it registers the passkey of whoever opens it first. A tenant's first
+passkey needs the root key. Then add `confirmed` to the tenant's `require`
+[setting](#tenant-settings), or, for one repository, to `require` in the
+`.tofugraph.yml` on its default branch. While `confirmed` is required and
+the tenant has no passkey, every apply is refused. If the tenant has agent
+keys, look at `tofugraph keys list` first and delete those you do not know:
+whoever holds one decides what the plans of its repositories contain.
+
+**Confirm.** When a plan has changes, the pull request's comment links to a
+page on your server, and `tofugraph/apply` stays pending. The page shows the
+repository, the commit, and each project's changes and plan output, with a
+link to the diff. The server keeps the last 64 KiB of a plan's output, and
+the page says when the start was cut. Its button asks for the passkey, and the comment then says
+which passkey confirmed the plans and when. Confirming applies nothing:
+comment `tofugraph apply`, or merge with `apply: on_merge`, as without it.
+With `apply: on_merge`, confirm before you merge: after the merge, there is
+nothing left to confirm.
+
+A confirmation covers the plans the page showed and nothing else: the
+repository, the pull request, its head commit, and for each project the
+transaction, the SHA-256 of the saved plan and the settings it was planned
+under. After a push, a new plan, a change to those settings or the
+passkey's removal, the plans must be confirmed again, and a plan whose
+transaction expired or was discarded must be made again. This is checked
+when the apply is asked for and again when a runner claims it. Plans made
+while someone has the page open are not confirmed by it; the page shows them
+and asks again.
+
+**Manage passkeys** with a tenant admin key that reaches every state:
+
+| Command | Does |
+| --- | --- |
+| `tofugraph passkeys list` | lists the tenant's passkeys, by whom they were added and when they were last used |
+| `tofugraph passkeys add --name NAME` | prints a link that registers one |
+| `tofugraph passkeys remove ID` | removes one |
+
+An admin key alone changes no passkey and does not drop the requirement.
+With the root key, `add` needs only
+the new passkey and `remove` acts at once. With any other key, both print a
+link that asks for a registered passkey first. So does `tofugraph config set`
+when the new settings drop `confirmed` from the tenant's `require`; without
+a registered passkey, that needs the root key. While the tenant's `require`
+has `confirmed`, creating an [agent](#self-hosted-agents) key needs the root
+key too. All of it, and every
+confirmation, is in the tenant's audit log.
+
+A passkey works only on the host name it was registered on. If the server
+moves to another one, register passkeys there with the root key. The links
+in comments use the address the GitHub App was set up with.
+
+What it does not protect against:
+
+- Plans still run a branch's code without a confirmation, with the same
+  cloud credentials as applies; see
+  [What a plan can reach](#what-a-plan-can-reach). That code can also change
+  the output the page shows, so review the diff before you confirm.
+- An applier key writes states and applies plans with the CLI, without any
+  pull request. Give such keys only to what may apply unconfirmed.
+- With `runner: agent`, whoever holds an agent key for the repository, or
+  controls a machine that has one, decides what a plan contains and what the
+  page shows, whatever the diff says.
+- Whoever can deploy the Worker or holds the root key can change these
+  rules. Where only a repository's `.tofugraph.yml` requires `confirmed`,
+  so can whoever can push to its default branch, and a tenant admin key can
+  still create agent keys.
+- A passkey is as safe as where it is kept. One that a password manager
+  syncs, such as iCloud Keychain, works on every device signed in to that
+  account, and a device may take its password or PIN in place of a
+  fingerprint. A security key keeps its passkey to itself.
+- The page needs no login: whoever has the link from the comment can read
+  the plans on it, whose output the comment may have had to cut. Only a
+  registered passkey can confirm them.
 
 ### What a plan can reach
 
@@ -308,7 +399,9 @@ So:
 The pull request has one comment that Tofugraph keeps editing, with a row
 per project and each plan's output, and two commit statuses:
 `tofugraph/plan` and `tofugraph/apply`. Make `tofugraph/apply` a required
-status to keep unapplied plans from being merged. With `apply: on_merge`,
+status to keep unapplied plans from being merged. With `confirmed` required,
+`tofugraph/apply` stays pending until the plans are confirmed, also with
+`apply: on_merge`. With `apply: on_merge`,
 `tofugraph/apply` stays pending while a plan would not be applied on merge,
 for example because the default branch changed how the pull request
 applies since it was planned, or the tenant no longer lets the repository
@@ -429,7 +522,9 @@ whose `.tofugraph.yml` on the default branch says `runner: agent`. It needs
 projects use, and outbound HTTPS to the Worker and to GitHub's API. Nothing
 connects to it.
 
-1. **Create an agent key** with a tenant admin key. `--repos` limits the
+1. **Create an agent key** with a tenant admin key, or with the root key
+   while the tenant requires
+   [passkey confirmations](#passkey-confirmations). `--repos` limits the
    key to repositories matching up to 50 globs, compared without regard to
    case; the default is all of them.
 
@@ -519,7 +614,7 @@ replace a tenant's settings, as JSON:
 
 | Setting | Default | Repositories may |
 | --- | --- | --- |
-| `require` | `["approved", "mergeable"]` | add requirements |
+| `require` | `["approved", "mergeable"]`; also `checks` and `confirmed` | add requirements |
 | `apply` | `"before_merge"` | choose a mode in `apply_modes` |
 | `apply_modes` | `["before_merge", "on_merge"]` | nothing |
 | `runner` | `"actions"` | choose `actions` or `agent`, if `runners` allows it |
