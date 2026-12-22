@@ -20,6 +20,10 @@ export interface Claimed {
 export class Planned {
   /** What a plan prints besides its run's id. */
   prints = "";
+  /** How many instances a plan destroys. */
+  destroys = 0;
+  /** The next pull request's title, if not the usual one. */
+  title: string | undefined;
 
   constructor(private readonly h: Harness) {}
 
@@ -58,7 +62,7 @@ export class Planned {
     const saved = await fetch(this.h.url + this.tx(tx, "/plan"), { method: "PUT", headers: { authorization: `Bearer ${body.token}` }, body: `PLAN ${id}` });
     const reported = await this.h.api<{ status: string }>("POST", `/api/v1/tenants/acme/runs/${id}/report`, body.token, {
       ok: true,
-      summary: { add: 0, change: changes, destroy: 0, instances: changes },
+      summary: { add: 0, change: changes, destroy: this.destroys, instances: changes },
       output: `~ terraform_data.a ${this.prints} run ${id}`,
       plan_sha256: ((await saved.json()) as { plan_sha256: string }).plan_sha256,
       intent_sha256: sha256(JSON.stringify(reserved.body.intent)),
@@ -77,7 +81,7 @@ export class Planned {
   async open(n: number, sha: string): Promise<void> {
     const { gh } = this.h;
     this.h.commit(sha, "a2", "b1", YML);
-    gh.pulls.set(n, { number: n, sha, ref: `pr${n}`, files: ["infra/app/main.tf"], mergeable: true, reviews: [] });
+    gh.pulls.set(n, { number: n, title: this.title, sha, ref: `pr${n}`, files: ["infra/app/main.tf"], mergeable: true, reviews: [] });
     await gh.webhook(this.h.url, "pull_request", gh.pullEvent("opened", n));
   }
 

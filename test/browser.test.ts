@@ -14,6 +14,8 @@ describe.skipIf(!CHROME && !process.env.CI)("the passkey pages in a browser", ()
   const pr = new Planned(h);
   const chrome = new Chrome();
   const link = async (key: string, name: string) => (await h.api<{ url: string }>("POST", KEYS, key, { name })).body.url;
+  /** The text of what has the keyboard's focus; the button is focused before it is pressed, as a person's press does. */
+  const focused = () => chrome.evaluate<string>("document.activeElement.textContent");
   const names = async () => (await h.api<{ passkeys: { name: string }[] }>("GET", KEYS, h.adminKey)).body.passkeys.map((k) => k.name);
 
   beforeAll(async () => {
@@ -39,14 +41,18 @@ describe.skipIf(!CHROME && !process.env.CI)("the passkey pages in a browser", ()
     await chrome.shows("Passkey laptop was registered.");
     expect(await names()).toEqual(["laptop"]);
     expect(await chrome.credentials()).toMatchObject([{ isResidentCredential: true }]);
+    expect(await focused()).toBe("Passkey registered");
+    expect(await chrome.text()).not.toContain("will confirm");
     await chrome.open(url);
-    await chrome.shows("Link expired");
+    await chrome.shows("Link used or expired");
   });
 
   it("does not register the same device twice", async () => {
     await chrome.open(await link(ROOT_KEY, "again"));
     await chrome.press("Create the passkey");
-    await chrome.shows("This device already has a registered passkey.");
+    await chrome.shows("Nothing more to do here.");
+    expect(await focused()).toBe("Already registered");
+    expect(await chrome.evaluate("document.querySelector('button')")).toBeNull();
     expect(await names()).toEqual(["laptop"]);
   });
 
@@ -59,14 +65,17 @@ describe.skipIf(!CHROME && !process.env.CI)("the passkey pages in a browser", ()
 
     // Without the person's fingerprint, nothing is confirmed, and they can try again.
     await chrome.verifies(false);
-    await chrome.press("Confirm with a passkey");
-    await chrome.shows("The passkey was not used. Try again.");
+    await chrome.press("Confirm app with a passkey");
+    await chrome.shows("No passkey was used. Try again, or open this page on a device that has one.");
+    expect(await focused()).toBe("Confirm app with a passkey");
     await pr.say(1, "tofugraph apply");
     await pr.commented(1, "These plans are not confirmed with a passkey: app.");
 
     await chrome.verifies(true);
-    await chrome.press("Confirm with a passkey");
-    await chrome.shows("Confirmed app at ");
+    await chrome.press("Confirm app with a passkey");
+    await chrome.shows("Plans confirmed");
+    await chrome.shows("Comment tofugraph apply on the pull request to apply.");
+    expect(await focused()).toBe("Plans confirmed");
     await pr.commented(1, "confirmed with passkey ` laptop `");
     const seen = h.gh.dispatches.length;
     await pr.say(1, "tofugraph apply");
@@ -84,21 +93,33 @@ describe.skipIf(!CHROME && !process.env.CI)("the passkey pages in a browser", ()
     const seen = h.gh.dispatches.length;
     await pr.say(2, "tofugraph plan");
     await pr.planJob(seen);
-    await chrome.press("Confirm with a passkey");
+    await chrome.press("Confirm app with a passkey");
     await chrome.shows("The plans changed since you opened this page.");
     await chrome.shows("SECOND");
-    await chrome.press("Confirm with a passkey");
-    await chrome.shows("Confirmed app at ");
+    // The notice is for this once.
+    expect(await chrome.evaluate("location.search")).toBe("");
+    await chrome.press("Confirm app with a passkey");
+    await chrome.shows("Plans confirmed");
   });
 
   it("registers another device's passkey after a registered one was used", async () => {
     await chrome.open(await link(h.adminKey, "phone"));
     await chrome.press("Continue with a passkey");
-    await chrome.shows("Now create the new passkey.");
+    await chrome.shows("Step 2 of 2");
+    expect(await chrome.text()).not.toContain("Step 1 of 2");
     await chrome.otherDevice();
     await chrome.press("Create the new passkey");
     await chrome.shows("Passkey phone was registered.");
     expect((await names()).sort()).toEqual(["laptop", "phone"]);
+  });
+
+  it("shows a long plan whole, on a narrow screen too", async () => {
+    await chrome.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    pr.prints = `${"line\n".repeat(200)}${"wide ".repeat(60)}`;
+    await h.api("POST", pr.tx((await h.runsOf(2))[0]!.tx_id!, "/abort"), h.adminKey, { reason: "test" });
+    await pr.opened(3, "s3");
+    await chrome.open(await pr.linkOf(3));
+    expect(await chrome.evaluate("[document.documentElement, document.querySelector('pre')].map((e) => [e.scrollWidth > e.clientWidth, e.matches('pre') && e.scrollHeight > e.clientHeight])")).toEqual([[false, false], [false, false]]);
   });
 
   it("loads nothing that the pages' policy blocks", () => {

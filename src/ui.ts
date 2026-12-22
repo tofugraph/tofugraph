@@ -3,12 +3,12 @@
 // allowed by the passkey that signs, which the tenant's object checks.
 
 import type { Env } from "./env";
-import type { ConfirmPage } from "./do/orchestrator";
+import type { ConfirmedState, ConfirmPage } from "./do/orchestrator";
 import { randomSecret } from "./lib/crypto";
 import { githubUrls } from "./lib/github";
 import { drainRefused, HttpError, json } from "./lib/http";
 import { validTenant } from "./lib/names";
-import { cutBy, safeLink } from "./lib/orch/render";
+import { cutBy, safeLink, type PlanSummary } from "./lib/orch/render";
 
 /** The page of a passkey link's ticket. */
 export const passkeyLink = (origin: string, tenant: string, ticket: string) => `${origin}/ui/passkeys/${encodeURIComponent(tenant)}?ticket=${encodeURIComponent(ticket)}`;
@@ -19,31 +19,61 @@ const MAX_BODY = 64 * 1024;
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 const STYLE = `
-:root{color-scheme:light dark}
-body{font:16px/1.5 system-ui,sans-serif;max-width:60rem;margin:3rem auto;padding:0 1rem}
-h1{font-size:1.6rem}h2{font-size:1.15rem;margin:2rem 0 .25rem}
-pre{padding:.75rem;border:1px solid #8886;border-radius:.4rem;overflow:auto;max-height:32rem;font-size:.85rem;line-height:1.4}
+:root{color-scheme:light dark;--paper:#fff;--ink:#17241a;--soft:#4c5a4e;--link:#2d5f1c;--on-link:#fff;--link-over:#23490f;--red:#b8311a;--focus:#2450cf;--rule:#d5decb;--wash:#f3f7ea;--warn:#fff4d6;--warn-rule:#d9a520}
+@media (prefers-color-scheme:dark){:root{--paper:#101a13;--ink:#e9f1df;--soft:#aebcab;--link:#b5dc72;--on-link:#101a13;--link-over:#cbec92;--red:#ff8f78;--focus:#8cabff;--rule:#2c3b2f;--wash:#16241a;--warn:#33290c;--warn-rule:#8d6d1a}}
+body{font:16px/1.5 system-ui,sans-serif;max-width:60rem;margin:0 auto;padding:1.25rem 1rem 4rem;background:var(--paper);color:var(--ink)}
+header{color:var(--soft);font-size:.9rem;margin-bottom:2rem}
+h1{font-size:1.6rem;line-height:1.25;margin:0 0 1rem}h1:focus{outline:none}h2{font-size:1.15rem;margin:2.25rem 0 .25rem}
+p{max-width:70ch}a{color:var(--link)}
 code,pre{font-family:ui-monospace,monospace}
-dl{display:grid;grid-template-columns:max-content 1fr;gap:.25rem 1rem}dt{opacity:.7}dd{margin:0;overflow-wrap:anywhere}
-button{font:inherit;font-weight:600;padding:.6rem 1.2rem;cursor:pointer}
-.notice{border-left:.3rem solid #c80;padding:.25rem .75rem}
-.small{opacity:.75;font-size:.9rem}`;
+pre{padding:.75rem;border:1px solid var(--rule);border-radius:.4rem;background:var(--wash);white-space:pre-wrap;overflow-wrap:anywhere;font-size:.85rem;line-height:1.4}
+dl{display:grid;grid-template-columns:max-content 1fr;gap:.25rem 1rem}dt{color:var(--soft)}dd{margin:0;overflow-wrap:anywhere}
+summary{cursor:pointer}details code{overflow-wrap:anywhere}
+table{border-collapse:collapse;width:100%;table-layout:fixed}th,td{text-align:left;vertical-align:top;padding:.5rem .75rem .5rem 0;border-bottom:1px solid var(--rule);overflow-wrap:anywhere}th{font-weight:600}td code,th code{font-size:.9rem}main details{margin:.75rem 0}dd details{margin:0}
+button{font:inherit;font-weight:600;padding:.7rem 1.3rem;border:0;border-radius:.4rem;background:var(--link);color:var(--on-link);cursor:pointer}
+button:hover{background:var(--link-over)}button[aria-disabled=true]{opacity:.6;cursor:progress}
+:is(a,button,summary):focus-visible{outline:3px solid var(--focus);outline-offset:3px;border-radius:.2rem}
+.destroys{color:var(--red)}.total{font-size:1.1rem;margin-top:2.25rem}
+.notice{border:1px solid var(--warn-rule);border-radius:.4rem;background:var(--warn);padding:.6rem .8rem}
+.small{color:var(--soft);font-size:.9rem}
+#says:empty,#step:empty{display:none}#says[data-state]{font-weight:600}#says[data-state=waiting]{color:var(--soft)}#says[data-state=failed]{color:var(--red)}`;
 
 /**
  * Asks the server what to ask the browser, asks the browser's passkey, and sends its answer back. When the server
- * then wants a new passkey made, that waits for another press: browsers ask for a passkey only on one.
+ * then wants a new passkey made, that waits for another press: browsers ask for a passkey only on one. The button is
+ * never disabled, which would take the keyboard's focus from it, but a press while another one is handled does nothing.
  */
 const SCRIPT = `
-const at = document.body.dataset, button = document.querySelector("button"), says = document.querySelector("#says");
+const at = document.body.dataset, $ = (q) => document.querySelector(q), button = $("button"), says = $("#says"), step = $("#step");
 const bytes = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
 const text = (b) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
 const body = JSON.parse(at.body);
-let next = null;
-async function send(step, more) {
-  const res = await fetch(at.post + "/" + step, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...body, ...more }) });
-  const r = await res.json().catch(() => ({ error: "The server's answer could not be read." }));
+let next = null, busy = false;
+const say = (state, s) => { says.dataset.state = state; says.textContent = s; };
+const sentence = (s) => s[0].toUpperCase() + s.slice(1) + (/[.!?]$/.test(s) ? "" : ".");
+function hold(on) {
+  busy = on;
+  button.setAttribute("aria-disabled", on);
+}
+function settle(title, s) {
+  $("h1").textContent = title;
+  document.title = title + " · Tofugraph";
+  $("#ask").hidden = true;
+  button.remove();
+  step?.remove();
+  say("done", s);
+  $("h1").focus();
+}
+async function send(path, more) {
+  let res;
+  try {
+    res = await fetch(at.post + "/" + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...body, ...more }) });
+  } catch {
+    throw new Error("The server could not be reached. Try again.");
+  }
+  const r = await res.json().catch(() => ({ error: "the server's answer could not be read" }));
   if (res.status === 409 && at.reload) location.replace(at.post + "?changed");
-  if (!res.ok) throw new Error(r.error);
+  if (!res.ok) throw new Error(sentence(r.error) + " " + at.recover);
   return r;
 }
 async function ask({ kind, options: o }) {
@@ -58,50 +88,64 @@ async function ask({ kind, options: o }) {
   return { id: c.id, rawId: text(c.rawId), type: c.type, response };
 }
 button.addEventListener("click", async () => {
-  button.disabled = true;
-  says.textContent = "Waiting for the passkey…";
-  let made = null;
+  if (busy) return;
+  hold(true);
+  say("waiting", "Waiting for the passkey…");
+  let made = null, asked = null;
   try {
-    if (!window.PublicKeyCredential) throw new Error("This browser cannot use passkeys here.");
-    const asked = next ?? (await send("options", {}));
+    if (!window.PublicKeyCredential) throw new Error("This browser cannot use passkeys here. Open this page in another browser.");
+    asked = next ?? (await send("options", {}));
     const answer = await ask(asked);
     next = null;
     if (asked.kind === "create") made = { rpId: asked.options.rp.id, credentialId: answer.id };
     const r = await send("answer", { answer });
     if (r.next) {
       next = { kind: "create", options: r.next };
-      says.textContent = "Now create the new passkey.";
+      step.textContent = "Step 2 of 2: create the new passkey on this device. Keep this page open: its link cannot be opened again.";
       button.textContent = "Create the new passkey";
-      button.disabled = false;
-      return;
-    }
-    says.textContent = r.done;
-    button.remove();
+      say("", "");
+      hold(false);
+    } else if (at.reload) location.replace(at.post + "?confirmed");
+    else settle(r.title, r.done);
   } catch (e) {
     // The browser is told to forget a passkey that it made and the server refused.
     if (made && PublicKeyCredential.signalUnknownCredential) PublicKeyCredential.signalUnknownCredential(made).catch(() => {});
-    says.textContent = e.name === "NotAllowedError" ? "The passkey was not used. Try again." : e.name === "InvalidStateError" ? "This device already has a registered passkey." : e.message;
-    button.disabled = false;
+    const creating = asked?.kind === "create";
+    if (creating && e.name === "InvalidStateError") return settle("Already registered", "This device is already registered. Nothing more to do here.");
+    say("failed", e.name !== "NotAllowedError" ? e.message : creating ? "The passkey was not made. Try again." : "No passkey was used. Try again, or open this page on a device that has one.");
+    hold(false);
   }
 });`;
 
-/** What the page's button sends: body with each request, to post; reload opens the page again when what it shows changed. */
+/** For a page that opened itself again: its address says why only once, and the keyboard starts at the heading. */
+const CAME_BACK = `history.replaceState(null, "", location.pathname); document.querySelector("h1").focus();`;
+
+/** What the page's button does. */
 interface Act {
   label: string;
+  /** What is said before the button, and hidden once it is done. */
+  ask: string;
+  /** What each request sends to post. */
   post: string;
   body: Record<string, string>;
+  /** What to do when the server refuses, after the reason. */
+  recover: string;
+  /** Opens the page again when what it shows changed, and when it is done. */
   reload?: boolean;
 }
 
-function page(title: string, body: string, act: Act | null = null, status = 200): Response {
+function page(title: string, body: string, o: { act?: Act; status?: number; cameBack?: boolean } = {}): Response {
   const nonce = randomSecret();
-  const data = act ? ` data-post="${esc(act.post)}" data-body="${esc(JSON.stringify(act.body))}"${act.reload ? ' data-reload="1"' : ""}` : "";
+  const { act } = o;
+  const data = act ? ` data-post="${esc(act.post)}" data-body="${esc(JSON.stringify(act.body))}" data-recover="${esc(act.recover)}"${act.reload ? ' data-reload="1"' : ""}` : "";
+  const script = [o.cameBack ? CAME_BACK : "", act ? SCRIPT : ""].filter(Boolean).join("\n");
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${esc(title)} · Tofugraph</title>
-<style nonce="${nonce}">${STYLE}</style></head><body${data}><h1>${esc(title)}</h1>
-${body}${act ? `\n<p><button type="button">${esc(act.label)}</button></p>\n<p id="says" role="status"></p>\n<script nonce="${nonce}">${SCRIPT}</script>` : ""}
+<style nonce="${nonce}">${STYLE}</style></head><body${data}><header>Tofugraph</header><main><h1 tabindex="-1">${esc(title)}</h1>
+${body}${act ? `\n<div id="ask">${act.ask}</div>\n<p><button type="button">${esc(act.label)}</button></p>\n<p id="says" role="status"></p>` : ""}
+</main>${script ? `\n<script nonce="${nonce}">${script}</script>` : ""}
 </body></html>`;
   return new Response(html, {
-    status,
+    status: o.status ?? 200,
     headers: {
       "content-type": "text/html; charset=utf-8",
       "content-security-policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
@@ -113,7 +157,7 @@ ${body}${act ? `\n<p><button type="button">${esc(act.label)}</button></p>\n<p id
   });
 }
 
-const notFound = () => page("Page not found", "<p>Open the link in the pull request's Tofugraph comment again.</p>", null, 404);
+const notFound = () => page("Page not found", "<p>Open the link in the pull request's Tofugraph comment again.</p>", { status: 404 });
 
 /** Reads what a page sent. Only the page itself may send it: another site's page cannot make the browser say this origin. */
 async function pageBody(req: Request, url: URL): Promise<Record<string, unknown>> {
@@ -162,7 +206,7 @@ export async function handleUi(req: Request, url: URL, env: Env): Promise<Respon
   if (!id) return passkeyPage(tenant, url.searchParams.get("ticket") ?? "", url, env);
   const p = (await t.confirmPage(id, url.origin)) as ConfirmPage | null | { status: number; error: string };
   if (!p) return notFound();
-  if ("error" in p) return page("Not available", `<p>${esc(p.error)}</p>`, null, p.status);
+  if ("error" in p) return page("Not available", `<p>${esc(sentence(p.error))} Reload the page to try again.</p>`, { status: p.status });
   return confirmPage(tenant, p, url, githubUrls(env).web);
 }
 
@@ -177,78 +221,181 @@ function missingOutput(output: string | null, log: string | null): string {
   if (output !== null && !cut) return "";
   const what = output === null ? "This plan's output is not shown here." : `Only the end of this plan's output is shown: at least ${cut} characters before it were cut.`;
   const where = log
-    ? `Read the whole plan in its <a href="${esc(log)}" target="_blank" rel="noopener">log</a> before you confirm it.`
+    ? `Read the whole plan in its ${beside(log, "log")} before you confirm it.`
     : "The server knows no log to read the rest in, so do not confirm this plan unless you have read the rest elsewhere.";
   return `<p class="notice">${what} ${where}</p>\n`;
 }
 
+/** A link that opens beside the page, which stays as it is. */
+const beside = (url: string, html: string) => `<a href="${esc(url)}" target="_blank" rel="noopener">${html}</a>`;
+
+const sentence = (s: string) => s.charAt(0).toUpperCase() + s.slice(1) + (/[.!?]$/.test(s) ? "" : ".");
+
+/** Text that anyone may have written, without the characters that hide or reorder what is around them. */
+const plain = (s: string) => s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "");
+
+/** What plans change together, in words, with what they destroy first. */
+export function countsText(plans: PlanSummary[]): string[] {
+  const sum = (of: (s: PlanSummary) => number | undefined) => plans.reduce((n, s) => n + (of(s) ?? 0), 0);
+  const outputs = sum((s) => s.outputs);
+  const counts: [string, number, string][] = [
+    ["destroys", sum((s) => s.destroy), ""],
+    ["creates", sum((s) => s.add), ""],
+    ["changes", sum((s) => s.change), ""],
+    ["imports", sum((s) => s.import), ""],
+    ["changes", outputs, outputs === 1 ? " output" : " outputs"],
+  ];
+  const said = counts.filter(([, n]) => n > 0).map(([verb, n, what]) => `${verb} ${n}${what}`);
+  const [first = "changes no resources", ...rest] = said;
+  return [first.charAt(0).toUpperCase() + first.slice(1), ...rest];
+}
+
+function countsHtml(plans: PlanSummary[]): string {
+  const [first = "", ...rest] = countsText(plans).map(esc);
+  const destroys = plans.some((s) => s.destroy > 0);
+  return [destroys ? `<strong class="destroys">${first}</strong>` : first, ...rest].join(" · ");
+}
+
+const when = (at: number) => `${new Date(at).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+
+/** What is left to do for plans that are confirmed: one line for each, then the next step. */
+function confirmedPlans(p: ConfirmPage): string[] {
+  const states: Record<ConfirmedState, string> = {
+    waiting: "",
+    applying: "It is being applied.",
+    applied: "It was applied.",
+    failed: "Its apply failed; the pull request's Tofugraph comment says why.",
+    outdated: "It can no longer be applied. Comment <code>tofugraph plan</code> on the pull request.",
+  };
+  const parts = p.confirmed.map((c) => `<p><strong>${esc(c.project)}</strong> was confirmed with passkey ${esc(c.by)} on ${when(c.at)}. ${p.open || c.state !== "outdated" ? states[c.state] : ""}</p>`);
+  const waiting = p.confirmed.filter((c) => c.state === "waiting").length;
+  if (p.open && waiting && !p.projects.length) {
+    const all = waiting === p.confirmed.length;
+    parts.push(`<p>${all ? "Nothing is applied yet. " : ""}${p.on_merge ? "Merge the pull request" : "Comment <code>tofugraph apply</code> on the pull request"} to apply${all ? "" : " what waits"}.</p>
+<p class="small">A new commit, a new plan, changed settings or removing the passkey ends the confirmation.</p>`);
+  }
+  return parts;
+}
+
+/** The heading of a page with nothing left to confirm. */
+function settledTitle(p: ConfirmPage): string {
+  if (p.projects.length || !p.confirmed.length) return "Confirm plans";
+  if (p.confirmed.every((c) => c.state === "applied")) return "Plans applied";
+  return p.confirmed.every((c) => c.state === "outdated") ? "Plans out of date" : "Plans confirmed";
+}
+
 function confirmPage(tenant: string, p: ConfirmPage, url: URL, github: string): Response {
   const pull = `${github}/${p.repo}/pull/${p.number}`;
-  const names = (xs: { name: string }[]) => xs.map((x) => x.name).join(", ");
+  const cameBack = url.searchParams.has("changed") || url.searchParams.has("confirmed");
   const parts: string[] = [];
   if (url.searchParams.has("changed") && p.set) parts.push(`<p class="notice">The plans changed since you opened this page. Review them again.</p>`);
-  parts.push(`<dl><dt>Pull request</dt><dd><a href="${esc(pull)}">${esc(p.repo)} #${p.number}</a></dd>
-<dt>Commit</dt><dd><code>${esc(p.sha)}</code></dd><dt>Tenant</dt><dd>${esc(tenant)}</dd>
-<dt>Changes</dt><dd><a href="${esc(`${pull}/files`)}" target="_blank" rel="noopener">Review the diff on GitHub</a></dd></dl>`);
+  const title = p.title === null ? "" : ` <bdi>“${esc(plain(p.title))}”</bdi>`;
+  const short = esc(p.sha.slice(0, 7));
+  parts.push(`<dl><dt>Pull request</dt><dd>${beside(pull, `${esc(p.repo)} #${p.number}`)}${title}${p.author === null ? "" : `, opened by ${esc(plain(p.author))}`}</dd>
+<dt>Commit</dt><dd>${p.sha.length > 7 ? `<details><summary><code>${short}</code></summary><code>${esc(p.sha)}</code></details>` : `<code>${short}</code>`}</dd><dt>Tenant</dt><dd>${esc(tenant)}</dd>
+<dt>Changes</dt><dd>${beside(`${pull}/files`, "Review the diff on GitHub")}</dd></dl>`);
   for (const x of p.projects) {
-    const s = x.summary;
-    const counts = [`+${s.add} ~${s.change} -${s.destroy}`, s.import ? `${s.import} to import` : "", s.outputs ? `${s.outputs} ${s.outputs === 1 ? "output" : "outputs"} changed` : ""].filter(Boolean).join(", ");
     const log = safeLink(x.log_url);
     parts.push(`<h2>${esc(x.name)}</h2>
-<p>${esc(`${x.state}/${x.workspace}`)}, from <code>${esc(x.dir || ".")}</code>: <strong>${esc(counts)}</strong>${log ? ` (<a href="${esc(log)}" target="_blank" rel="noopener">log</a>)` : ""}</p>
+<p>${countsHtml([x.summary])}${log ? ` (${beside(log, "log")})` : ""}</p>
+<p class="small">State ${esc(`${x.state}/${x.workspace}`)} · folder <code>${esc(x.dir || ".")}</code></p>
 ${x.closed ? `<p class="notice">This plan is no longer open. Comment <code>tofugraph plan</code> on the pull request.</p>` : ""}
-${missingOutput(x.output, log)}${x.output === null ? "" : `<pre tabindex="0">${esc(x.output)}</pre>`}`);
+${missingOutput(x.output, log)}${x.output === null ? "" : `<pre>${esc(x.output)}</pre>`}`);
   }
-  for (const c of p.confirmed) parts.push(`<p>${esc(c.project)} was confirmed with passkey ${esc(c.by)} on ${esc(new Date(c.at).toISOString().slice(0, 16).replace("T", " "))} UTC.</p>`);
+  parts.push(...confirmedPlans(p));
   const rest = p.others.filter((n) => !p.confirmed.some((c) => c.project === n));
   if (rest.length) parts.push(`<p class="small">Not part of this confirmation, because they have no plan that waits for one: ${esc(rest.join(", "))}.</p>`);
   if (!p.set) {
-    parts.push(`<p>${p.open ? (p.projects.length ? "These plans cannot be confirmed as they are." : "No plan waits for a confirmation.") : "This pull request is closed."}</p>`);
-    return page("Confirm plans", parts.join("\n"));
+    if (!p.open) parts.push("<p>This pull request is closed.</p>");
+    else if (p.projects.length) parts.push("<p>These plans cannot be confirmed as they are.</p>");
+    else if (!p.confirmed.length) parts.push("<p>No plan waits for a confirmation.</p>");
+    parts.push(`<p><a href="${esc(pull)}">Back to the pull request</a></p>`);
+    return page(settledTitle(p), parts.join("\n"), { cameBack });
   }
   if (!p.passkeys) {
     parts.push(`<p class="notice">No passkey is registered for ${esc(url.hostname)}. Someone with the root key registers one with <code>tofugraph passkeys add</code>.</p>`);
-    return page("Confirm plans", parts.join("\n"));
+    return page("Confirm plans", parts.join("\n"), { cameBack });
   }
-  parts.push(`<p>Your passkey confirms exactly these plans of this commit: ${esc(names(p.projects))}. A new commit or a new plan needs a new confirmation. Confirming applies nothing yet.</p>
-<p class="small">The plan's output was printed by a job that runs the pull request's code, so review the diff too.</p>`);
-  return page("Confirm plans", parts.join("\n"), { label: "Confirm with a passkey", post: url.pathname, body: { set: p.set }, reload: true });
+  const names = p.projects.map((x) => x.name);
+  const [only] = names;
+  const act: Act = {
+    label: names.length === 1 ? `Confirm ${only} with a passkey` : `Confirm ${names.length} plans with a passkey`,
+    ask: `<p class="total">${countsHtml(p.projects.map((x) => x.summary))}${names.length > 1 ? `, in ${names.length} plans` : ""}</p>
+<p>The output and the counts come from a job that runs the pull request's code, so ${beside(`${pull}/files`, "review the diff on GitHub")} too.</p>
+<p>Your passkey confirms exactly these plans of this commit: ${esc(names.join(", "))}. Confirming applies nothing yet. A new commit, a new plan, changed settings or removing the passkey ends the confirmation.</p>`,
+    post: url.pathname,
+    body: { set: p.set },
+    recover: "Try again, or reload the page.",
+    reload: true,
+  };
+  return page("Confirm plans", parts.join("\n"), { act, cameBack });
 }
 
 // ---- managing passkeys ----------------------------------------------------------
 
+/** JSON on one line, with spaces to break it at, that is the same whatever the order of the keys. */
+const ordered = (v: unknown): string =>
+  JSON.stringify(v, (_, x: unknown) => (x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : 1))) : x), 1).replace(/\n */g, " ");
+
+/** The settings that differ, as JSON, or null when the stored ones cannot be read. A setting that is not there is null. */
+export function settingChanges(stored: string | null, next: object): { name: string; now: string | null; next: string | null }[] | null {
+  let now: unknown;
+  try {
+    now = JSON.parse(stored ?? "{}");
+  } catch {
+    return null;
+  }
+  if (!now || typeof now !== "object" || Array.isArray(now)) return null;
+  const a = new Map(Object.entries(now));
+  const b = new Map(Object.entries(next));
+  const text = (m: Map<string, unknown>, k: string) => (m.get(k) === undefined ? null : ordered(m.get(k)));
+  return [...new Set([...a.keys(), ...b.keys()])].map((name) => ({ name, now: text(a, name), next: text(b, name) })).filter((c) => c.now !== c.next);
+}
+
+/** What a change of the settings changes, with the whole settings to unfold. */
+function settingsHtml(stored: string | null, next: object): string {
+  const changes = settingChanges(stored, next);
+  const cell = (v: string | null) => `<td>${v === null ? "not set" : `<code>${esc(v)}</code>`}</td>`;
+  const what = !changes
+    ? `<p class="notice">The settings now cannot be read, so what changes is not known. Compare them below.</p>`
+    : `<h2>${changes.length} ${changes.length === 1 ? "setting changes" : "settings change"}</h2>
+<table><thead><tr><th scope="col">Setting</th><th scope="col">Now</th><th scope="col">New</th></tr></thead><tbody>
+${changes.map((c) => `<tr><th scope="row"><code>${esc(c.name)}</code></th>${cell(c.now)}${cell(c.next)}</tr>`).join("\n")}
+</tbody></table>`;
+  const whole = changes ? JSON.stringify(JSON.parse(stored ?? "{}"), null, 2) : (stored ?? "");
+  return `${what}
+<details><summary>All settings, now and new</summary><h2>Now</h2><pre>${esc(whole)}</pre><h2>New</h2><pre>${esc(JSON.stringify(next, null, 2))}</pre></details>`;
+}
+
 async function passkeyPage(tenant: string, ticket: string, url: URL, env: Env): Promise<Response> {
   const l = ticket ? await env.TENANT.getByName(tenant).passkeyPage(ticket, url.origin) : null;
-  if (!l) return page("Link expired", "<p>This link expired or was already used. Run the command that printed it again.</p>", null, 410);
+  if (!l) {
+    return page("Link used or expired", "<p>This link was already used, or it expired. If you just finished, you are done. Otherwise run the command that printed it again.</p>", { status: 410 });
+  }
   const a = l.action;
   const parts = [`<dl><dt>Tenant</dt><dd>${esc(tenant)}</dd><dt>Asked by</dt><dd>${esc(l.actor)}</dd>${l.name === null ? "" : `<dt>Passkey</dt><dd>${esc(l.name)}</dd>`}</dl>`];
   let title: string;
-  let label = "Continue with a passkey";
+  let label: string;
+  let ask: string;
   if (a.type === "add") {
     title = "Register a passkey";
-    parts.push(`<p>This passkey will be able to confirm the applies of ${esc(tenant)}'s pull requests, and changes to its passkeys.</p>`);
-    if (l.root) label = "Create the passkey";
-    else parts.push("<p>First use a passkey that is already registered. Then create the new one.</p>");
+    label = l.root ? "Create the passkey" : "Continue with a passkey";
+    ask = `<p>Once it is registered, this passkey will confirm applies for the pull requests of ${esc(tenant)}, and allow changes to its passkeys and settings.</p>${
+      l.root ? "" : `\n<p id="step" role="status">Step 1 of 2: use a passkey that is already registered.</p>`
+    }`;
   } else if (a.type === "remove") {
     title = "Remove a passkey";
-    parts.push("<p>Plans that only this passkey confirmed must be confirmed again. Use a registered passkey to go on.</p>");
     label = "Remove it with a passkey";
+    ask = `${l.last === null ? "" : `<p class="notice">This is the last passkey for ${esc(l.last)}. Without it nothing can be confirmed there, and registering another one needs the root key.</p>\n`}<p>Plans that only this passkey confirmed must be confirmed again. Use a registered passkey to go on.</p>`;
   } else {
     title = "Stop requiring confirmations";
-    const pretty = (s: string | null) => {
-      try {
-        return JSON.stringify(JSON.parse(s ?? "{}"), null, 2);
-      } catch {
-        return s ?? "";
-      }
-    };
-    parts.push(`<p>With these settings, pull requests of ${esc(tenant)} apply without a passkey confirmation, unless their repository asks for one.</p>
-<h2>New settings</h2><pre tabindex="0">${esc(JSON.stringify(a.config, null, 2))}</pre><h2>Settings now</h2><pre tabindex="0">${esc(pretty(a.replaces))}</pre>`);
-    label = "Change the settings with a passkey";
+    label = "Stop requiring confirmations";
+    ask = `<p class="notice">With these settings, pull requests of ${esc(tenant)} apply without a passkey confirmation, unless their repository asks for one.</p>
+${settingsHtml(a.replaces, a.config)}`;
   }
   if (!l.passkeys && !(l.root && a.type === "add")) {
-    parts.push(`<p class="notice">No passkey is registered for ${esc(url.hostname)}, so this needs the root key.</p>`);
+    parts.push(ask, `<p class="notice">No passkey is registered for ${esc(url.hostname)}, so this needs the root key.</p>`);
     return page(title, parts.join("\n"));
   }
-  return page(title, parts.join("\n"), { label, post: url.pathname, body: { ticket } });
+  return page(title, parts.join("\n"), { act: { label, ask, post: url.pathname, body: { ticket }, recover: "Try again, or run the command again for a new link." } });
 }

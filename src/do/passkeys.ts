@@ -87,7 +87,7 @@ export interface PasskeyHooks {
   voided(repo: string, number: number): void;
 }
 
-const GONE = "this request expired or was already used; start again";
+const GONE = "this request expired or was already used";
 
 export class Passkeys {
   constructor(
@@ -214,12 +214,17 @@ export class Passkeys {
     return l;
   }
 
-  /** What a link's page shows, or null when the link is no longer good. Looking does not use the link up. */
-  async linkView(secret: string, origin: string): Promise<{ action: LinkAction; actor: string; root: boolean; name: string | null; passkeys: number } | null> {
+  /**
+   * What a link's page shows, or null when the link is no longer good. Looking does not use the link up. last is the
+   * host name that is left without a passkey when the link removes one.
+   */
+  async linkView(secret: string, origin: string): Promise<{ action: LinkAction; actor: string; root: boolean; name: string | null; passkeys: number; last: string | null } | null> {
     const l = this.link(await sha256Hex(secret));
     if (!l) return null;
-    const name = l.action.type === "add" ? l.action.name : l.action.type === "remove" ? (this.get(l.action.id)?.name ?? null) : null;
-    return { action: l.action, actor: l.actor, root: l.root, name, passkeys: this.count(new URL(origin).hostname) };
+    const removes = l.action.type === "remove" ? this.get(l.action.id) : null;
+    const name = l.action.type === "add" ? l.action.name : (removes?.name ?? null);
+    const last = removes && this.count(removes.rp_id) === 1 ? removes.rp_id : null;
+    return { action: l.action, actor: l.actor, root: l.root, name, passkeys: this.count(new URL(origin).hostname), last };
   }
 
   private createOptions(name: string, rpId: string, data: CreateData) {
@@ -245,17 +250,18 @@ export class Passkeys {
   }
 
   /**
-   * Takes the browser's answer to a link's page. A registered passkey's answer uses the link up and does what it is
-   * for; to add a passkey, that is a second question, which only this answer's browser gets.
+   * Takes the browser's answer to a link's page, and returns what was done, with a title for it. A registered
+   * passkey's answer uses the link up and does what it is for; to add a passkey, that is a second question, which only
+   * this answer's browser gets.
    */
-  async linkAnswer(secret: string, answer: unknown, origin: string): Promise<{ done: string } | { next: { challenge: string } }> {
+  async linkAnswer(secret: string, answer: unknown, origin: string): Promise<{ title: string; done: string } | { next: { challenge: string } }> {
     const rpId = new URL(origin).hostname;
     const hash = await sha256Hex(secret);
     const t = this.take<CreateData>(answer, "link", "create");
     if (t.data.link !== hash) throw new PasskeyError(GONE);
     if (t.kind === "create") {
       const c = await verifyRegistration(answer, { challenge: t.challenge, origin, rpId });
-      return { done: this.register(c, rpId, t.data) };
+      return { title: "Passkey registered", done: this.register(c, rpId, t.data) };
     }
     const k = await this.assert(answer, t.challenge, origin);
     const l = this.takeLink(hash);
@@ -265,11 +271,11 @@ export class Passkeys {
     if (a.type === "remove") {
       const name = this.get(a.id)?.name;
       if (!this.remove(a.id, actor)) throw new PasskeyError("that passkey was already removed");
-      return { done: `Passkey ${name} was removed.` };
+      return { title: "Passkey removed", done: `Passkey ${name} was removed.` };
     }
-    if (this.hooks.storedConfig() !== a.replaces) throw new PasskeyError("the tenant's settings changed after this link was made; make the change again");
+    if (this.hooks.storedConfig() !== a.replaces) throw new PasskeyError("the tenant's settings changed after this link was made");
     this.hooks.setConfig(a.config, actor);
-    return { done: "The settings were changed. Applies no longer need a passkey confirmation." };
+    return { title: "Settings changed", done: "The settings were changed. Applies no longer need a passkey confirmation." };
   }
 
   /** Stores a new passkey, if what allows it still stands. Nothing is awaited here, so a link registers only one. */
