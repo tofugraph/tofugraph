@@ -45,6 +45,17 @@ The home page is written in `website/src/home.mjs`. The pages under `/docs`
 are generated from `README.md` and `docs/`, so edit those files instead.
 The build fails on a link to a page or heading that does not exist.
 
+Every push to `main` deploys the site (`.github/workflows/website.yml`). The job
+runs in the `website` environment, which only `main` can use. It holds
+`CLOUDFLARE_API_TOKEN`, a token with the Workers Editor role on the
+`tofugraph-website` Worker and nothing else, and the variable
+`CLOUDFLARE_ACCOUNT_ID`. To put an older version back, re-run its job, or roll
+back in the Cloudflare dashboard.
+
+The job uploads the site but does not change its domain. After editing `routes`
+in `website/wrangler.jsonc`, run `npm run deploy` with an account that can edit
+the zone.
+
 ## Layout
 
 | Path | What |
