@@ -67,6 +67,17 @@ function edge([from, to]) {
   return `<path d="M${r(x1)} ${r(y1)}L${r(x2)} ${r(y2)}"/>`;
 }
 
+/** The marks for the two states in which a run cannot go on: a conflict on one block, and a lock on the whole board. */
+function overlays() {
+  const web = BLOCKS.find((b) => b.id === "web");
+  const [x, y] = at(web.col * STEP + SIDE, web.row * STEP, HEIGHT).map(r);
+  const [cx, cy] = at(STEP + SIDE / 2, STEP + SIDE / 2, HEIGHT).map(r);
+  return (
+    `<g class="mark-clash" transform="translate(${x - 14} ${y - 34})"><circle r="25"/><path d="M0-12V3M0 12v.1"/></g>` +
+    `<g class="mark-lock" transform="translate(${cx} ${cy - 8})"><path class="shackle" d="M-29-14v-24a29 29 0 0 1 58 0v24"/><rect x="-48" y="-18" width="96" height="76" rx="12"/><path class="keyhole" d="M0 14v17"/></g>`
+  );
+}
+
 export function heroGraph() {
   const lo = -0.62;
   const hi = 2 * STEP + SIDE + 0.62;
@@ -76,5 +87,5 @@ export function heroGraph() {
     `<path class="board-right" d="${path([at(hi, lo), at(hi, hi), at(hi, hi, -d), at(hi, lo, -d)])}"/>` +
     `<path class="board-top" d="${path([at(lo, lo), at(hi, lo), at(hi, hi), at(lo, hi)])}"/>`;
   const sorted = [...BLOCKS].sort((a, b) => a.col + a.row - (b.col + b.row));
-  return `<svg class="graph" viewBox="-20 0 800 530" role="img" aria-labelledby="graph-title"><title id="graph-title">A state drawn as nine blocks of tofu joined by their dependencies. The blocks each pull request changes take its colour.</title>${board}<g class="edges">${EDGES.map(edge).join("")}</g>${sorted.map(block).join("")}</svg>`;
+  return `<svg class="graph" viewBox="-20 0 800 530" role="img" aria-labelledby="graph-title"><title id="graph-title">A state drawn as nine blocks of tofu joined by their dependencies. The blocks each pull request changes take its colour.</title>${board}<g class="edges">${EDGES.map(edge).join("")}</g>${sorted.map(block).join("")}${overlays()}</svg>`;
 }

@@ -5,7 +5,7 @@ import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Marked } from "marked";
-import { code, esc } from "./src/code.mjs";
+import { code, copyBlock, esc } from "./src/code.mjs";
 import { home, REPO } from "./src/home.mjs";
 
 const SITE = "https://tofugraph.dev";
@@ -74,7 +74,7 @@ ${index ? `<link rel="canonical" href="${SITE}${url}">` : `<meta name="robots" c
 <meta property="og:image" content="${SITE}/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Tofugraph: one state, many applies at once">
+<meta property="og:image:alt" content="Tofugraph: one shared state, parallel runs">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
@@ -109,6 +109,8 @@ ${index ? `<link rel="canonical" href="${SITE}${url}">` : `<meta name="robots" c
 /** The anchor GitHub gives a heading, so links written for GitHub work here too. */
 const anchor = (text) => text.toLowerCase().replace(/<[^>]+>/g, "").replace(/[^\p{L}\p{N}\s_-]/gu, "").trim().replace(/\s/g, "-");
 
+const raw = (tokens) => tokens.map((t) => t.raw).join("");
+
 /** Turns a link between Markdown files into a link between pages, and any other file into a link to the source. */
 function docLink(href, from) {
   if (/^(https?:|#)/.test(href)) return href;
@@ -124,6 +126,7 @@ function docPage(doc, i) {
   const toc = [];
   const seen = new Map();
   let tables = 0;
+  let blocks = 0;
   const md = new Marked({
     gfm: true,
     renderer: {
@@ -136,13 +139,17 @@ function docPage(doc, i) {
         if (depth === 2) toc.push({ id, inner });
         return `<h${depth} id="${id}"><a href="#${id}">${inner}</a></h${depth}>\n`;
       },
-      code: ({ text, lang }) => code(text, lang ?? ""),
+      // A command with a placeholder in it cannot run as it stands, so it gets no copy button.
+      code: ({ text, lang }) => (lang === "sh" && !/\.\.\.|<\w|[A-Z]+_ID\b/.test(text) ? copyBlock(`cmd-${++blocks}`, text, lang, `Copy command ${blocks}`) : code(text, lang ?? "")),
       table(token) {
         const row = (cells, tag) => `<tr>${cells.map((c) => `<${tag}>${this.parser.parseInline(c.tokens)}</${tag}>`).join("")}</tr>`;
         return `<div class="scroll" tabindex="0" role="region" aria-label="Table ${++tables}"><table><thead>${row(token.header, "th")}</thead><tbody>${token.rows.map((r) => row(r, "td")).join("")}</tbody></table></div>\n`;
       },
       link({ href, tokens }) {
-        return `<a href="${esc(docLink(href, doc.file))}">${this.parser.parseInline(tokens)}</a>`;
+        const target = DOCS.find((d) => d.url === docLink(href, doc.file));
+        // A link that shows a file's path reads better with the page's name.
+        const text = target && /^`?[\w/-]+\.md`?$/.test(raw(tokens)) ? target.title : this.parser.parseInline(tokens);
+        return `<a href="${esc(docLink(href, doc.file))}">${text}</a>`;
       },
     },
   });
@@ -150,6 +157,7 @@ function docPage(doc, i) {
   const [prev, next] = [DOCS[i - 1], DOCS[i + 1]];
   const body = `
 <div class="docs band">
+  <details class="pages"><summary>Docs: ${doc.title}</summary><nav aria-label="Documentation pages">${DOCS.map((d) => `<a href="${d.url}"${d === doc ? ' aria-current="page"' : ""}>${d.title}</a>`).join("")}</nav></details>
   <nav class="side" aria-label="Documentation pages">${DOCS.map((d) => `<a href="${d.url}"${d === doc ? ' aria-current="page"' : ""}>${d.title}</a>`).join("")}</nav>
   <article class="prose">
     <h1>${doc.title}</h1>
