@@ -58,16 +58,32 @@ carry `Content-MD5`; uploads that send `Content-MD5` are checked against it.
 If the stored data of the current revision is missing, `GET` answers 500
 rather than 404, which OpenTofu and Terraform would take for an empty state.
 Restore the state from an older revision (`tofugraph states export
---revision N`) or a backup with `tofugraph states import`.
+--revision N`) or a backup with `tofugraph states import --force`.
 
 ## What is checked on write
 
 A new state must be a version 4 state file with a `lineage` and a `serial`,
 and each resource instance may appear in it once. Lineage and serial checks
 are left to the client, as with other backends, so `tofu state push -force`
-works. States larger than `TOFUGRAPH_MAX_STATE_BYTES` (8 MiB unless set) are
-refused with 413. A commit that merges holds several parsed copies of a state
-in a Durable Object's 128 MB of memory, so raise the limit with care.
+works; `tofugraph states import` makes them too (see below). States larger
+than `TOFUGRAPH_MAX_STATE_BYTES` (8 MiB unless set) are refused with 413. A
+commit that merges holds several parsed copies of a state in a Durable
+Object's 128 MB of memory, so raise the limit with care.
+
+## Importing a state file
+
+`tofugraph states import FILE --state TENANT/STATE[/WORKSPACE]` uploads a
+state file as the state's next revision. It holds the state's lock while it
+checks and writes, and refuses a file that would undo newer work:
+
+- one of another lineage, which belongs to another state
+- one with a lower serial than the current revision, which is older
+- one with the same serial but different content
+
+`--force` imports the file anyway, for example to go back to an older
+revision or a backup. The revision it replaces is kept until retention
+removes it, like any other. A state that does not exist yet, or was deleted,
+takes any state file.
 
 ## Storage
 

@@ -9,6 +9,7 @@ import { ApiError, type Connection, UsageError, apiStatePath, connect, statePath
 import { deploy } from "./deploy";
 import { Runner, type Tx, exitCode, readPlanFile, tfCommand } from "./run";
 import { Agent, lookupUser } from "./agent";
+import { importState } from "./import";
 import { executeRun, runRunner, type ClaimedRun } from "./runner";
 
 declare const __VERSION__: string;
@@ -326,11 +327,11 @@ states
   .description("upload a .tfstate file as the state's next revision")
   .argument("<file>", "state file, or - for stdin")
   .addOption(stateOption())
-  .action(async (file: string, o: { state?: string }) => {
+  .option("--force", "replace the current state even with an older one, or one of another lineage")
+  .action(async (file: string, o: { state?: string; force?: boolean }) => {
     const c = conn(o, true);
     const data = new Uint8Array(readFileSync(file === "-" ? 0 : file));
-    await c.client.request("POST", statePath(c.state!), data, { "content-type": "application/json" });
-    const m = await c.client.json<{ revision: number; instances: number }>("GET", `${apiStatePath(c.state!)}/meta`);
+    const m = await importState(c, file === "-" ? "the input" : file, data, !!o.force, err);
     err(`Imported ${refString(c.state!)} as revision ${m.revision} (${m.instances} instances).`);
   });
 

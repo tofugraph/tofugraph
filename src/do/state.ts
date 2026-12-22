@@ -154,7 +154,7 @@ export interface Conflict {
  */
 function missingData(revision: number): HttpError {
   console.error(`the stored data of revision ${revision} is missing`);
-  return new HttpError(500, `the stored data of revision ${revision} is missing; restore the state from an older revision or a backup with tofugraph states import`);
+  return new HttpError(500, `the stored data of revision ${revision} is missing; restore the state from an older revision or a backup with tofugraph states import --force`);
 }
 
 class ConflictError extends HttpError {
