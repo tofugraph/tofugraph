@@ -3613,7 +3613,12 @@ export class Orchestrator {
     // A comment or statuses already posted are kept up to date, for example once the last held transaction is resolved,
     // also on a newer head: a required status is not left waiting on a head that removed the configuration file.
     const posted = Object.keys(sent).length > 0;
-    const comment = !!(cfg || pull.config_error || pull.note || held.length || pull.comment_id);
+    // Settings recorded at an earlier head, as when handling a push was cut short, or before the head they were read at
+    // was recorded, do not say what this head changes.
+    const stale = !!cfg && cfg.sha !== pull.head_sha;
+    // A pull request that changes no project gets only the statuses, unless there is something to tell it.
+    const listed = (JSON.parse(pull.projects) as string[]).length > 0;
+    const comment = !!((cfg && (listed || stale)) || pull.config_error || pull.note || held.length || pull.comment_id);
     const withStatuses = !!(cfg || pull.config_error || held.length || posted);
     if (!comment && !withStatuses) return unknown;
     const { projects, leftOut } = await this.openViews(pull);
@@ -3653,9 +3658,6 @@ export class Orchestrator {
         )
         .map((v) => v.name);
     }
-    // Settings recorded at an earlier head, as when handling a push was cut short, or before the head they were read at
-    // was recorded, do not say what this head changes.
-    const stale = !!cfg && cfg.sha !== pull.head_sha;
     // With apply on merge, a pull request into another branch than the default one applies nothing when merged.
     const offBase = cfg?.apply === "on_merge" && pull.default_branch && pull.base_ref !== pull.default_branch ? { base: pull.base_ref, default: pull.default_branch } : null;
     const confirm = await this.commentConfirmations(pull, cfg);
