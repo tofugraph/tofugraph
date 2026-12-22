@@ -76,6 +76,17 @@ seen). Self-hosted agents hold hibernatable WebSockets to the TenantDO,
 which pushes queued runs to them; an idle connection costs no Durable
 Object duration.
 
+[Passkey confirmations](pull-requests.md#passkey-confirmations) are kept
+here too: `passkeys` (each passkey's public key, signature counter and host
+name), `passkey_links` (the hashes of single-use links, with what each may
+do), `passkey_challenges` (what browsers were asked, each answered at most
+once and within five minutes) and `confirmations` (each confirmed plan, by
+transaction, commit, SHA-256 and settings digest). The Worker serves the
+pages under `/ui` that ask for a passkey, with a policy that allows only
+their own script and no framing. A confirmation is recorded only if, after
+its signature was checked, the plans waiting are still the ones its
+challenge was made for.
+
 A webhook delivery is stored, with the alarm that picks it up, before the
 server answers GitHub, then handled, at most 50 at a time; the alarm goes on
 with the rest. Only the fields Tofugraph reads are stored, so every delivery fits

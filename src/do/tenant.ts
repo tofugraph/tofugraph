@@ -12,7 +12,9 @@ import { isRole, type Principal, type Role } from "../lib/roles";
 import type { ActionsClaims } from "../lib/github";
 import { HttpError } from "../lib/http";
 import type { CentralConfig } from "../lib/orch/config";
-import { claimTimeoutOf, migrateOrchestration, ORCH_SCHEMA, Orchestrator, type AgentInfo, type ClaimedRun, type Event, type RunReport } from "./orchestrator";
+import { PasskeyError } from "../lib/webauthn";
+import { PASSKEY_SCHEMA, Passkeys, type LinkAction, type PasskeyInfo } from "./passkeys";
+import { claimTimeoutOf, migrateOrchestration, ORCH_SCHEMA, Orchestrator, type AgentInfo, type ClaimedRun, type ConfirmPage, type Event, type RunReport } from "./orchestrator";
 
 /** The managed instances of a state, counted by type, module and provider. */
 export interface InstanceSummary {
@@ -111,6 +113,8 @@ const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["audit", "ref", "TEXT"],
 ];
 
+const NO_PAGE = { status: 404, error: "no such page" };
+
 /** Agent keys list at most this many repository globs, in at most this many bytes, so the agent fits in its WebSocket's 16 KiB attachment. */
 const MAX_AGENT_REPOS = 50;
 const MAX_AGENT_REPOS_BYTES = 8192;
@@ -123,6 +127,7 @@ export function tenantKeySecret(tenant: string): string {
 export class TenantDO extends DurableObject<Env> {
   private sql: SqlStorage;
   private orch: Orchestrator;
+  private passkeys: Passkeys;
 
   /**
    * True while the object has no tables. Keys name their tenant, so anyone can
@@ -135,7 +140,14 @@ export class TenantDO extends DurableObject<Env> {
     super(ctx, env);
     this.sql = ctx.storage.sql;
     this.fresh = this.sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'info'").toArray().length === 0;
-    this.orch = new Orchestrator(this.sql, ctx, env, () => this.info()?.name ?? "", (a, b, c, d) => this.audit(a, b, c, d));
+    const name = () => this.info()?.name ?? "";
+    this.passkeys = new Passkeys(this.sql, name, {
+      audit: (a, b, c, d) => this.audit(a, b, c, d),
+      storedConfig: () => this.orch.storedSettings(),
+      setConfig: (c, actor) => void this.orch.setCentral(c, actor),
+      voided: (repo, number) => this.orch.confirmationVoided(repo, number),
+    });
+    this.orch = new Orchestrator(this.sql, ctx, env, name, (a, b, c, d) => this.audit(a, b, c, d), this.passkeys);
     if (!this.fresh) {
       ctx.blockConcurrencyWhile(async () => {
         this.migrate();
@@ -148,7 +160,7 @@ export class TenantDO extends DurableObject<Env> {
   }
 
   private migrate(): void {
-    for (const s of (SCHEMA + ORCH_SCHEMA).split(";").map((x) => x.trim()).filter(Boolean)) this.sql.exec(s);
+    for (const s of (SCHEMA + ORCH_SCHEMA + PASSKEY_SCHEMA).split(";").map((x) => x.trim()).filter(Boolean)) this.sql.exec(s);
     for (const [table, column, type] of ADDED_COLUMNS) {
       if (!this.sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().some((c) => c.name === column)) {
         this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
@@ -410,15 +422,79 @@ export class TenantDO extends DurableObject<Env> {
     return this.orch.storedCentral();
   }
 
-  async setOrchestrationConfig(v: unknown, actor: string): Promise<CentralConfig | { error: string }> {
+  /**
+   * Replaces the settings. Settings that no longer require confirmations, where the ones they replace do, need the
+   * root key or a passkey: anyone else gets the ticket of a link that makes the change once a passkey is used.
+   */
+  async setOrchestrationConfig(v: unknown, actor: string, root: boolean): Promise<{ config: CentralConfig } | { ticket: string } | { status: number; error: string }> {
     this.ready();
-    try {
-      return this.orch.setCentral(v, actor);
-    } catch (e) {
-      if (e instanceof HttpError) return { error: e.message };
-      throw e;
-    }
+    return this.wrap(async () => {
+      const replaces = this.orch.storedSettings();
+      if (!root && this.orch.requiresConfirmation()) {
+        const config = this.orch.checkCentral(v);
+        if (!config.require.includes("confirmed")) {
+          if (!this.passkeys.count()) throw new HttpError(403, "removing the confirmed requirement needs the root key, because no passkey is registered for this tenant");
+          return { ticket: await this.passkeys.createLink({ type: "config", config, replaces }, actor, false) };
+        }
+      }
+      return { config: this.orch.setCentral(v, actor) };
+    });
   }
+
+  // ---- passkeys ----------------------------------------------------------
+
+  async listPasskeys(): Promise<PasskeyInfo[]> {
+    this.ready();
+    return this.passkeys.list();
+  }
+
+  /** Makes the ticket of a link that registers a passkey. The first one needs the root key; after that, a passkey does too. */
+  async addPasskey(name: unknown, actor: string, root: boolean): Promise<{ ticket: string } | { status: number; error: string }> {
+    this.ready();
+    return this.wrap(async () => {
+      const action: LinkAction = { type: "add", name: this.passkeys.checkName(name) };
+      if (!root && !this.passkeys.count()) throw new HttpError(403, "registering a tenant's first passkey needs the root key");
+      return { ticket: await this.passkeys.createLink(action, actor, root) };
+    });
+  }
+
+  /** Removes a passkey for the root key. Anyone else gets the ticket of a link that removes it once a passkey is used. */
+  async removePasskey(id: string, actor: string, root: boolean): Promise<{ removed: true } | { ticket: string } | { status: number; error: string }> {
+    this.ready();
+    return this.wrap(async () => {
+      if (root ? !this.passkeys.remove(id, actor) : !this.passkeys.get(id)) throw new HttpError(404, "no such passkey");
+      return root ? { removed: true as const } : { ticket: await this.passkeys.createLink({ type: "remove", id }, actor, false) };
+    });
+  }
+
+  // The pages below are open to anyone, for any tenant name, so they never create the object's storage.
+
+  /** What the page of a passkey link shows, or null when the link is not good. */
+  async passkeyPage(ticket: string, origin: string) {
+    return this.fresh ? null : this.passkeys.linkView(ticket, origin);
+  }
+
+  async passkeyOptions(ticket: string, origin: string) {
+    return this.fresh ? NO_PAGE : this.wrap(() => this.passkeys.linkOptions(ticket, origin));
+  }
+
+  async passkeyAnswer(ticket: string, answer: unknown, origin: string) {
+    return this.fresh ? NO_PAGE : this.wrap(() => this.passkeys.linkAnswer(ticket, answer, origin));
+  }
+
+  async confirmPage(id: string, origin: string): Promise<ConfirmPage | null | { status: number; error: string }> {
+    return this.fresh ? null : this.wrap(() => this.orch.confirmPage(id, new URL(origin).hostname));
+  }
+
+  async confirmOptions(id: string, set: unknown, origin: string) {
+    return this.fresh ? NO_PAGE : this.wrap(() => this.orch.confirmOptions(id, set, origin));
+  }
+
+  async confirmAnswer(id: string, answer: unknown, origin: string) {
+    return this.fresh ? NO_PAGE : this.wrap(() => this.orch.confirm(id, answer, origin));
+  }
+
+  // ---- pull request events and runs ---------------------------------------
 
   async githubEvent(delivery: string, e: Event): Promise<void> {
     this.ready();
@@ -432,6 +508,7 @@ export class TenantDO extends DurableObject<Env> {
       return await fn();
     } catch (e) {
       if (e instanceof HttpError) return { status: e.status, error: e.message };
+      if (e instanceof PasskeyError) return { status: 400, error: e.message };
       throw e;
     }
   }

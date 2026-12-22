@@ -17,7 +17,9 @@ deploys what you built.
 
 The end-to-end tests drive real `tofu` and `terraform` binaries, found
 through `TOFU_BIN` and `TERRAFORM_BIN` or on `PATH`. Tests for a missing
-binary are skipped.
+binary are skipped. `test/browser.test.ts` uses the passkey pages in a
+headless Chrome or Chromium, found through `CHROME_BIN` or in the usual
+places; without one it is skipped, except in CI.
 
 ## Releases
 

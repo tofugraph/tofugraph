@@ -93,6 +93,19 @@ export interface CommentInput {
   replan?: string[];
   /** With apply on merge, the branch the pull request merges into when that is not the default branch, which alone applies on merge. */
   offBase?: { base: string; default: string } | null;
+  /** Set when plans need a passkey confirmation before they apply. */
+  confirm?: Confirmations | null;
+}
+
+/** What passkeys confirmed of a pull request's plans, and what they still have to. */
+export interface Confirmations {
+  /** The page to confirm on; null when no plan waits, or while no passkey is registered. */
+  url: string | null;
+  /** The projects whose plan can be confirmed and is not. */
+  waiting: string[];
+  confirmed: { project: string; by: string; at: number }[];
+  /** Whether the tenant has a passkey. */
+  passkeys: boolean;
 }
 
 /** Cuts text to at most max characters, keeping the end and starting at a line boundary. */
@@ -151,7 +164,7 @@ export function hasChanges(p: ProjectView): boolean {
   return p.plan?.status === "succeeded" && planHasChanges(p.plan.summary);
 }
 
-export function applyCell(p: ProjectView, mode: ApplyMode, replan = false, offBase = false): string {
+export function applyCell(p: ProjectView, mode: ApplyMode, replan = false, offBase = false, unconfirmed = false): string {
   const r = p.apply;
   if (r) {
     switch (r.status) {
@@ -169,7 +182,9 @@ export function applyCell(p: ProjectView, mode: ApplyMode, replan = false, offBa
     }
   }
   if (!hasChanges(p)) return "";
-  if (mode === "on_merge") return offBase ? "not applied on merge" : replan ? "**plan again**" : "applies on merge";
+  if (mode === "on_merge" && (offBase || replan)) return offBase ? "not applied on merge" : "**plan again**";
+  if (unconfirmed) return "waiting for a passkey confirmation";
+  if (mode === "on_merge") return "applies on merge";
   return "waiting for `tofugraph apply`";
 }
 
@@ -202,6 +217,29 @@ function link(text: string, url: string | null): string {
 function inlineCode(text: string, max: number): string {
   const t = text.replace(/`/g, "'").replace(/\s+/g, " ").trim().slice(0, max);
   return t ? `\` ${t} \`` : "(no reason given)";
+}
+
+/** Which plans wait for a passkey, with the page to confirm them on, and which one confirmed the others. */
+function confirmLines(c: Confirmations | null | undefined, mode: ApplyMode): string[] {
+  if (!c) return [];
+  const lines: string[] = [];
+  // Projects confirmed together are named together.
+  const groups = new Map<string, { projects: string[]; by: string; at: number }>();
+  for (const x of c.confirmed) {
+    const key = `${x.at} ${x.by}`;
+    groups.set(key, { ...x, projects: [...(groups.get(key)?.projects ?? []), x.project] });
+  }
+  for (const g of groups.values()) {
+    lines.push("", `${g.projects.join(", ")}: confirmed with passkey ${inlineCode(g.by, 64)} on ${new Date(g.at).toISOString().slice(0, 16).replace("T", " ")} UTC.`);
+  }
+  if (!c.waiting.length) return lines;
+  if (!c.passkeys) {
+    lines.push("", "These plans apply only after a passkey confirmed them, and no passkey is registered for this tenant. Someone with the root key registers one with `tofugraph passkeys add`.");
+  } else if (c.url) {
+    const then = mode === "on_merge" ? "before merging" : "then comment `tofugraph apply`";
+    lines.push("", `**[Review and confirm with a passkey](${c.url})**${mode === "on_merge" ? " " : ", "}${then}. Not confirmed: ${c.waiting.join(", ")}.`);
+  }
+  return lines;
 }
 
 /** The most held transactions the comment lists; the rest are counted. */
@@ -270,7 +308,7 @@ export function renderComment(c: CommentInput): string {
   const applying = c.projects.some((p) => p.apply && ["waiting", "dispatched", "running"].includes(p.apply.status));
   for (const p of c.projects) {
     const plan = link(planCell(p.plan, applying), p.plan?.log_url ?? null);
-    const apply = link(applyCell(p, c.apply, !!c.replan?.includes(p.name), !!c.offBase), p.apply?.log_url ?? null);
+    const apply = link(applyCell(p, c.apply, !!c.replan?.includes(p.name), !!c.offBase, !!c.confirm?.waiting.includes(p.name)), p.apply?.log_url ?? null);
     lines.push(`| ${p.name} | ${p.state}/${p.workspace} | ${plan} | ${apply} |`);
   }
   const details: { title: string; body: string }[] = [];
@@ -281,8 +319,8 @@ export function renderComment(c: CommentInput): string {
       if (text) details.push({ title: `${p.name}: ${r.command} ${r.status === "failed" ? "failed" : "output"}`, body: text });
     }
   }
-  const footer: string[] = [];
-  const pending = c.projects.filter((p) => hasChanges(p) && !p.apply);
+  const footer: string[] = confirmLines(c.confirm, c.apply);
+  const pending = c.projects.filter((p) => hasChanges(p) && !p.apply && !c.confirm?.waiting.includes(p.name));
   if (pending.length && c.apply === "before_merge") {
     footer.push("", "Comment `tofugraph apply` to apply these plans, or `tofugraph help` for more.");
   }
@@ -349,6 +387,7 @@ export function statuses(c: CommentInput): Record<"tofugraph/plan" | "tofugraph/
     else if (running) apply = { state: "pending", description: `applying ${running} of ${changed.length}` };
     else if (c.apply === "on_merge" && c.offBase) apply = { state: "success", description: `merges into ${c.offBase.base}; only merges into ${c.offBase.default} apply` };
     else if (c.apply === "on_merge" && c.replan?.length) apply = { state: "pending", description: `${c.replan.length} must be planned again before merging` };
+    else if (c.confirm?.waiting.length) apply = { state: "pending", description: `${c.confirm.waiting.length} waiting for a passkey confirmation` };
     else if (c.apply === "on_merge") apply = { state: "success", description: `${changed.length - applied} apply on merge` };
     else apply = { state: "pending", description: `${changed.length - applied} waiting for tofugraph apply` };
   }

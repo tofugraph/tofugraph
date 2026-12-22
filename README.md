@@ -16,7 +16,8 @@ in your own Cloudflare account. It works on the Workers Free plan.
 - **Pull requests.** Plans and applies from GitHub pull requests, run by
   GitHub Actions in your repositories or by self-hosted agents on your own
   machines. Pull requests that change different resources plan and apply in
-  parallel, with no directory locks.
+  parallel, with no directory locks. Applies can require a person's passkey,
+  such as Touch ID, for exactly the plan they reviewed.
 - **State queries.** Search resource instances across every state of a
   tenant with [CEL](https://cel.dev) filters, count them by type, module and
   provider, diff revisions, and list what depends on a resource.

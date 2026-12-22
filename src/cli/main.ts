@@ -745,6 +745,44 @@ config
     printJson((await c.client.json<{ config: unknown }>("PUT", `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/orchestration`, v)).config);
   });
 
+// ---- passkeys ------------------------------------------------------------------
+
+const passkeys = program.command("passkeys").description("manage the passkeys that confirm a tenant's applies");
+const passkeysPath = (o: { tenant?: string }, c: Connection) => `/api/v1/tenants/${encodeURIComponent(tenantOf(o.tenant, c))}/passkeys`;
+passkeys
+  .command("list")
+  .addOption(tenantOption())
+  .addOption(jsonOption())
+  .action(async (o: { tenant?: string; json?: boolean }) => {
+    const c = connect(undefined, false);
+    const r = await c.client.json<{ passkeys: Record<string, unknown>[] }>("GET", passkeysPath(o, c));
+    if (o.json) return printJson(r.passkeys);
+    table(r.passkeys, ["id", "name", "rp_id", "created_at", "last_used_at", "created_by"]);
+  });
+passkeys
+  .command("add")
+  .description("print a link that registers a passkey (the first one needs the root key)")
+  .addOption(tenantOption())
+  .requiredOption("--name <name>", "whose passkey it is, or on which device, for example alice-laptop")
+  .action(async (o: { tenant?: string; name: string }) => {
+    const c = connect(undefined, false);
+    const r = await c.client.json<{ url: string }>("POST", passkeysPath(o, c), { name: o.name });
+    err("Open this link within 10 minutes, in the browser that will use the passkey. It works once:");
+    out(r.url);
+  });
+passkeys
+  .command("remove")
+  .description("remove a passkey; without the root key, print a link that removes it once a passkey is used")
+  .argument("<id>")
+  .addOption(tenantOption())
+  .action(async (id: string, o: { tenant?: string }) => {
+    const c = connect(undefined, false);
+    const r = await c.client.json<{ url: string } | undefined>("DELETE", `${passkeysPath(o, c)}/${encodeURIComponent(id)}`);
+    if (!r) return err(`Removed passkey ${id}.`);
+    err("Open this link within 10 minutes and use a registered passkey to remove it:");
+    out(r.url);
+  });
+
 program
   .command("whoami")
   .description("show the API key in use")

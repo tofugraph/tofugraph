@@ -28,9 +28,11 @@ import {
   type RunnerKind,
 } from "../lib/orch/config";
 import { checksProblem, MAX_CHECKS, type CheckRun, type CommitStatus } from "../lib/orch/checks";
-import { planHasChanges, renderComment, safeLink, statuses, tail, type CommentInput, type HeldTx, type PlanSummary, type ProjectView, type RunStatus, type RunView } from "../lib/orch/render";
+import { planHasChanges, renderComment, safeLink, statuses, tail, type CommentInput, type Confirmations, type HeldTx, type PlanSummary, type ProjectView, type RunStatus, type RunView } from "../lib/orch/render";
 import { slimPayload } from "../lib/orch/events";
 import { heartbeatEvery, MIN_RUNNER_PROTOCOL } from "../lib/orch/protocol";
+import { PasskeyError, requestOptions } from "../lib/webauthn";
+import type { ConfirmedPlan, Passkeys } from "./passkeys";
 import type { GitHubApp } from "./root";
 
 export const ORCH_SCHEMA = `
@@ -77,6 +79,8 @@ const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["events", "moved", "INTEGER NOT NULL DEFAULT 0"],
   ["runs", "claim_by", "INTEGER"],
   ["pulls", "close_handled", "TEXT"],
+  // The unguessable id of the page that confirms the pull request's plans, once it needed one.
+  ["pulls", "confirm_id", "TEXT"],
 ];
 
 /**
@@ -217,6 +221,7 @@ export function migrateOrchestration(sql: SqlStorage, claimMs = CLAIM_TIMEOUT): 
   // Output stored as text, which is sealed once the deployment has an encryption key; empty when there is none.
   sql.exec(`CREATE INDEX IF NOT EXISTS runs_with_text_output ON runs (id) WHERE output_format = ${OUTPUT_TEXT} AND output IS NOT NULL`);
   sql.exec("CREATE INDEX IF NOT EXISTS runs_by_delivery ON runs (delivery)");
+  sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS pulls_by_confirm_id ON pulls (confirm_id)");
   // The states that have runs, so that a list of runs limited to some states does not read every run to find them.
   const listed = sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'run_states'").toArray().length > 0;
   sql.exec("CREATE TABLE IF NOT EXISTS run_states (state TEXT PRIMARY KEY)");
@@ -313,6 +318,44 @@ type StoredConfig = RepoConfig & { policy?: number; base_require?: RepoConfig["r
 
 /** The pull request was closed or merged after the event that is being handled. */
 class Stale extends Error {}
+
+/** A project's plan, named by its transaction. */
+interface PlanRef {
+  project: string;
+  tx_id: string;
+}
+
+const PLANS_CHANGED = "the pull request's plans changed since this page showed them; review them again";
+/** The most plan output one confirmation page holds. */
+const CONFIRM_PAGE_BYTES = 8 * 1024 * 1024;
+
+/** What the page that confirms a pull request's plans shows. */
+export interface ConfirmPage {
+  repo: string;
+  number: number;
+  sha: string;
+  open: boolean;
+  /** The plans that wait for a confirmation. */
+  projects: {
+    name: string;
+    dir: string;
+    state: string;
+    workspace: string;
+    summary: PlanSummary;
+    /** null when the page has no room for it. */
+    output: string | null;
+    log_url: string | null;
+    /** Whether the plan's transaction is no longer open, so that it must be planned again. */
+    closed: boolean;
+  }[];
+  confirmed: Confirmations["confirmed"];
+  /** The pull request's other projects: without changes, applied, or without a plan that applies now. */
+  others: string[];
+  /** Names exactly the plans shown; null when there is nothing to confirm. */
+  set: string | null;
+  /** Whether a passkey is registered for this address. */
+  passkeys: boolean;
+}
 
 /** What the state object says about a transaction. */
 interface TxStatus {
@@ -572,6 +615,7 @@ export class Orchestrator {
     private readonly env: Env,
     private readonly tenant: () => string,
     private readonly audit: (actor: string, action: string, target: string, detail: string) => void,
+    private readonly passkeys: Passkeys,
   ) {
     this.sealer = new Sealer(env.TOFUGRAPH_ENCRYPTION_KEY);
   }
@@ -653,12 +697,12 @@ export class Orchestrator {
 
   /** The tenant's settings, or why the stored ones cannot be read, with what is stored so an admin can fix it. */
   storedCentral(): { config: CentralConfig } | { error: string; stored: string } {
-    const r = this.sql.exec<{ data: string }>("SELECT data FROM orch_config WHERE id = 1").toArray()[0];
-    if (!r) return { config: parseCentral(null) };
+    const stored = this.storedSettings();
+    if (stored === null) return { config: parseCentral(null) };
     try {
-      return { config: parseCentral(JSON.parse(r.data), true) };
+      return { config: parseCentral(JSON.parse(stored), true) };
     } catch (e) {
-      return { error: `the tenant's pull request settings cannot be read (${(e as Error).message}); an admin can set them again with tofugraph config set`, stored: r.data };
+      return { error: `the tenant's pull request settings cannot be read (${(e as Error).message}); an admin can set them again with tofugraph config set`, stored };
     }
   }
 
@@ -682,13 +726,28 @@ export class Orchestrator {
    */
   private commentRefresh = false;
 
-  setCentral(v: unknown, actor: string): CentralConfig {
-    let c: CentralConfig;
+  /** The settings as they are stored, or null when the tenant has the defaults. */
+  storedSettings(): string | null {
+    return this.sql.exec<{ data: string }>("SELECT data FROM orch_config WHERE id = 1").toArray()[0]?.data ?? null;
+  }
+
+  /** Whether the stored settings require passkey confirmations. Ones that cannot be read do if they name them at all. */
+  requiresConfirmation(): boolean {
+    const r = this.storedCentral();
+    return "error" in r ? r.stored.includes('"confirmed"') : r.config.require.includes("confirmed");
+  }
+
+  /** New settings, checked and with the defaults filled in. */
+  checkCentral(v: unknown): CentralConfig {
     try {
-      c = parseCentral(v);
+      return parseCentral(v);
     } catch (e) {
       throw new HttpError(400, (e as Error).message);
     }
+  }
+
+  setCentral(v: unknown, actor: string): CentralConfig {
+    const c = this.checkCentral(v);
     this.sql.exec("INSERT INTO orch_config (id, data) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET data = excluded.data", JSON.stringify(c));
     this.settingsGeneration++;
     this.audit(actor, "orchestration.config", "", JSON.stringify(c));
@@ -1408,7 +1467,7 @@ export class Orchestrator {
                 notes.push(`These projects were not applied on merge, because the default branch changed how this pull request applies after they were planned: ${changed.join(", ")}. Apply them from a new pull request.`);
                 ready = ready.filter((v) => !changed.includes(v.name));
               }
-              why = ready.length ? await this.requirements(gh, pull, { ...cfg, require: [...new Set([...cfg.require, ...after.require])] }, true) : [];
+              why = ready.length ? await this.requirements(gh, pull, { ...cfg, require: [...new Set([...cfg.require, ...after.require])] }, true, this.plansOf(ready)) : [];
             }
           }
           // The tenant's settings can change while GitHub is asked, even and back; what was checked must be what applies.
@@ -1626,7 +1685,7 @@ export class Orchestrator {
     if (again.length) return refuse(`an apply of these projects already started and is waiting to be committed or discarded: ${again.join(", ")}.`);
     const teams = this.central().apply_teams;
     if (teams.length && !(await this.inTeams(gh, teams, user))) return refuse(`it needs membership of ${teams.join(" or ")}.`);
-    const failed = await this.requirements(gh, pull, cfg, pr.mergeable);
+    const failed = await this.requirements(gh, pull, cfg, pr.mergeable, this.plansOf(todo));
     if (failed.length) return refuse(failed.join(" "));
     // The pull request can change while GitHub is asked: what was checked must be its head, and it must still be open.
     const live = await gh.json<PullPayload & { mergeable: boolean | null }>("GET", `/repos/${pull.repo}/pulls/${pull.number}`);
@@ -1700,8 +1759,13 @@ export class Orchestrator {
     return false;
   }
 
-  /** Returns why the apply requirements are not met, or an empty list. */
-  private async requirements(gh: GitHub, pull: PullRow, cfg: RepoConfig, mergeable: boolean | null): Promise<string[]> {
+  /** The plans that applying these projects applies. */
+  private plansOf(views: ProjectView[]): PlanRef[] {
+    return views.map((v) => ({ project: v.name, tx_id: v.plan!.tx_id! }));
+  }
+
+  /** Returns why the requirements for applying these plans are not met, or an empty list. */
+  private async requirements(gh: GitHub, pull: PullRow, cfg: RepoConfig, mergeable: boolean | null, plans: PlanRef[]): Promise<string[]> {
     const out: string[] = [];
     // The tenant may have added requirements since the configuration was read.
     const require = new Set([...cfg.require, ...this.central().require]);
@@ -1738,7 +1802,205 @@ export class Orchestrator {
       const problem = checksProblem(statuses, runs, await this.env.ROOT.getByName("root").gitHubAppLogins());
       if (problem) out.push(problem);
     }
+    if (require.has("confirmed")) out.push(...(await this.confirmationProblems(pull, plans)));
     return out;
+  }
+
+  // ---- passkey confirmations -------------------------------------------------------
+
+  /** Whether applying a pull request needs a passkey confirmation, by its settings and the tenant's. */
+  private needsConfirmation(cfg: RepoConfig): boolean {
+    return cfg.require.includes("confirmed") || this.central().require.includes("confirmed");
+  }
+
+  /** What a passkey confirms of a plan run: null unless it is a successful plan, frozen for its apply. */
+  private confirmedPlan(r: RunRow | null | undefined): ConfirmedPlan | null {
+    if (!r || r.command !== "plan" || r.status !== "succeeded" || !r.tx_id || !r.plan_sha256 || !r.policy) return null;
+    return { repo: r.repo, number: r.number, project: r.project, tx_id: r.tx_id, sha: r.sha, plan_sha256: r.plan_sha256, policy: r.policy };
+  }
+
+  /** Why these plans, as they are recorded now, are not confirmed, or null. */
+  private unconfirmed(pull: PullRow, plans: PlanRef[]): string | null {
+    if (!this.passkeys.count()) return "Applies need a passkey confirmation, and no passkey is registered for this tenant; someone with the root key registers one with `tofugraph passkeys add`.";
+    const runs = this.runs(pull);
+    const missing = plans.filter((p) => {
+      const plan = this.confirmedPlan(runs.find((r) => r.command === "plan" && r.project === p.project && r.tx_id === p.tx_id && r.sha === pull.head_sha));
+      return !plan || !this.passkeys.confirmation(plan);
+    });
+    return missing.length ? `These plans are not confirmed with a passkey: ${missing.map((p) => p.project).join(", ")}. Confirm them on the page linked in this comment.` : null;
+  }
+
+  /** Why these plans may not be applied for lack of a confirmation, or an empty list. Throws when a transaction cannot be read. */
+  private async confirmationProblems(pull: PullRow, plans: PlanRef[]): Promise<string[]> {
+    const why = this.unconfirmed(pull, plans);
+    if (why) return [why];
+    // What was confirmed is the plan in its transaction: one that was discarded or that expired is not there to apply.
+    const closed = await this.closedPlans(pull, plans);
+    return closed.length ? [`These plans are no longer open; plan again: ${closed.join(", ")}.`] : [];
+  }
+
+  /** The projects among these whose plan's transaction is no longer open. */
+  private async closedPlans(pull: PullRow, plans: PlanRef[]): Promise<string[]> {
+    const runs = this.runs(pull);
+    const open = await Promise.all(
+      plans.map(async (p) => {
+        const r = runs.find((x) => x.command === "plan" && x.tx_id === p.tx_id);
+        const t = r ? await this.txStatus(this.stateRef(JSON.parse(r.project_json) as Project), p.tx_id) : "gone";
+        if (t === null) throw new Error(`transaction ${p.tx_id} could not be read`);
+        return t !== "gone" && t.status === "open";
+      }),
+    );
+    return plans.filter((_, i) => !open[i]).map((p) => p.project);
+  }
+
+  /**
+   * The plans of an open pull request that an apply could apply now and that a passkey can confirm: at its head, under
+   * its settings and the tenant's as they are now, and not being applied or applied already. policy is their digest,
+   * computed by the caller. Nothing is awaited here, so what is returned holds together.
+   */
+  private confirmable(pull: PullRow, cfg: StoredConfig, policy: string | null): { p: Project; plan: RunRow; what: ConfirmedPlan }[] {
+    if (pull.state !== "open" || pull.fork || pull.config_error || !policy || cfg.sha !== pull.head_sha) return [];
+    const held = new Set(this.heldOf(pull).map((h) => h.tx_id));
+    return this.projectRuns(pull).flatMap(({ p, plan, apply }) => {
+      const what = this.confirmedPlan(plan);
+      if (!plan || !what || what.policy !== policy || held.has(what.tx_id)) return [];
+      if (!planHasChanges(JSON.parse(plan.summary ?? "null") as PlanSummary | null)) return [];
+      if (apply && (ACTIVE.includes(apply.status) || apply.status === "succeeded")) return [];
+      return [{ p, plan, what }];
+    });
+  }
+
+  private pullByConfirmId(id: string): PullRow | null {
+    return this.sql.exec<PullRow>("SELECT * FROM pulls WHERE confirm_id = ?", id).toArray()[0] ?? null;
+  }
+
+  /**
+   * The plans of a pull request that wait for a confirmation now, and set, which names exactly them: the tenant, the
+   * repository, the pull request, its head, and each plan's transaction, SHA-256 and policy digest.
+   */
+  private async waitingPlans(id: string): Promise<{ pull: PullRow; plans: { p: Project; plan: RunRow; what: ConfirmedPlan }[]; set: string } | null> {
+    for (;;) {
+      const generation = this.settingsGeneration;
+      const before = this.pullByConfirmId(id);
+      if (!before) return null;
+      const cfg = this.config(before);
+      const policy = cfg && this.needsConfirmation(cfg) ? await this.policyDigest(cfg) : null;
+      const pull = this.pullByConfirmId(id);
+      // Read again together, unless the digest was computed for settings that changed meanwhile.
+      if (generation !== this.settingsGeneration || !pull || pull.config !== before.config) continue;
+      const plans = cfg ? this.confirmable(pull, cfg, policy).filter((x) => !this.passkeys.confirmation(x.what)) : [];
+      const set = JSON.stringify({ tenant: this.tenant(), repo: pull.repo, number: pull.number, sha: pull.head_sha, plans: plans.map(({ what: w }) => [w.project, w.tx_id, w.plan_sha256, w.policy]) });
+      return { pull, plans, set };
+    }
+  }
+
+  /** What the confirmation page of a pull request shows, or null when there is no such page. */
+  async confirmPage(id: string, rpId: string): Promise<ConfirmPage | null> {
+    const w = await this.waitingPlans(id);
+    if (!w) return null;
+    const { pull, plans } = w;
+    const closed = new Set(await this.closedPlans(pull, plans.map((x) => ({ project: x.p.name, tx_id: x.what.tx_id }))));
+    let bytes = 0;
+    const projects: ConfirmPage["projects"] = [];
+    for (const { p, plan } of plans) {
+      // One answer holds this much; a plan left out says so, and names its log.
+      const fits = bytes + (plan.output?.length ?? 0) <= CONFIRM_PAGE_BYTES;
+      if (fits) bytes += plan.output?.length ?? 0;
+      projects.push({
+        name: p.name,
+        dir: p.dir,
+        state: p.state,
+        workspace: p.workspace,
+        summary: JSON.parse(plan.summary!) as PlanSummary,
+        output: fits ? await this.openOutput(plan) : null,
+        log_url: plan.log_url,
+        closed: closed.has(p.name),
+      });
+    }
+    const waiting = new Set(plans.map((x) => x.p.name));
+    const others = this.views(pull).filter((v) => !waiting.has(v.name));
+    return {
+      repo: pull.repo,
+      number: pull.number,
+      sha: pull.head_sha,
+      open: pull.state === "open",
+      projects,
+      confirmed: this.confirmations(pull).filter((c) => !waiting.has(c.project)),
+      others: others.map((v) => v.name),
+      set: plans.length && !closed.size ? await sha256Hex(w.set) : null,
+      passkeys: this.passkeys.count(rpId) > 0,
+    };
+  }
+
+  /** What the page asks the browser: a passkey's signature for exactly the plans the page showed. */
+  async confirmOptions(id: string, set: unknown, origin: string): Promise<{ options: { challenge: string } }> {
+    const w = await this.waitingPlans(id);
+    if (!w) throw new HttpError(404, "no such page");
+    const rpId = new URL(origin).hostname;
+    if (!w.plans.length || set !== (await sha256Hex(w.set))) throw new HttpError(409, PLANS_CHANGED);
+    if (!this.passkeys.count(rpId)) throw new PasskeyError(`no passkey is registered for ${rpId}`);
+    return { options: requestOptions({ challenge: this.passkeys.challenge("confirm", { set: w.set }), rpId }) };
+  }
+
+  /**
+   * Records a confirmation, once the browser's answer passed every check and the plans that wait now are still those
+   * its challenge was made for.
+   */
+  async confirm(id: string, answer: unknown, origin: string): Promise<{ done: string }> {
+    return this.serialize(async () => {
+      const t = this.passkeys.take<{ set: string }>(answer, "confirm");
+      const k = await this.passkeys.assert(answer, t.challenge, origin);
+      const seen = await this.waitingPlans(id);
+      if (!seen) throw new HttpError(404, "no such page");
+      if ((await this.closedPlans(seen.pull, seen.plans.map((x) => ({ project: x.p.name, tx_id: x.what.tx_id })))).length) throw new HttpError(409, PLANS_CHANGED);
+      // Read last, with nothing awaited between this and the record.
+      const w = await this.waitingPlans(id);
+      if (!w || !w.plans.length || w.set !== t.data.set) throw new HttpError(409, PLANS_CHANGED);
+      if (!this.passkeys.get(k.id)) throw new PasskeyError("this passkey was removed");
+      this.passkeys.confirm(w.plans.map((x) => x.what), k);
+      this.audit(
+        `passkey ${k.name} (${k.id})`,
+        "pull.confirm",
+        `${w.pull.repo}#${w.pull.number}`,
+        `${w.pull.head_sha}: ${w.plans.map(({ what }) => `${what.project} (transaction ${what.tx_id}, plan ${what.plan_sha256})`).join(", ")}`,
+      );
+      this.due(w.pull);
+      await this.publish(w.pull);
+      const next = this.config(w.pull)?.apply === "on_merge" ? "Merge the pull request to apply them." : "Comment tofugraph apply on the pull request to apply them.";
+      return { done: `Confirmed ${w.plans.map((x) => x.p.name).join(", ")} at ${w.pull.head_sha.slice(0, 7)}. ${next}` };
+    });
+  }
+
+  /** The confirmed plans of the pull request's projects at its head, applied or not. */
+  private confirmations(pull: PullRow): Confirmations["confirmed"] {
+    return this.projectRuns(pull).flatMap(({ p, plan }) => {
+      const what = this.confirmedPlan(plan);
+      const c = what && this.passkeys.confirmation(what);
+      return c ? [{ project: p.name, ...c }] : [];
+    });
+  }
+
+  /** What the pull request's comment says about confirmations; null when applying it needs none. */
+  private async commentConfirmations(pull: PullRow, cfg: StoredConfig | null): Promise<Confirmations | null> {
+    // Settings that cannot be read stop every apply anyway, and must not stop the comment.
+    if (!cfg || pull.config_error || "error" in this.storedCentral() || !this.needsConfirmation(cfg)) return null;
+    const policy = await this.policyDigest(cfg);
+    const waiting = this.confirmable(pull, cfg, policy).filter((x) => !this.passkeys.confirmation(x.what));
+    const passkeys = this.passkeys.count() > 0;
+    let url: string | null = null;
+    if (waiting.length && passkeys) {
+      const { app } = await this.gitHubApp();
+      this.sql.exec("UPDATE pulls SET confirm_id = COALESCE(confirm_id, ?) WHERE repo = ? AND number = ?", randomSecret(), pull.repo, pull.number);
+      const id = this.sql.exec<{ confirm_id: string }>("SELECT confirm_id FROM pulls WHERE repo = ? AND number = ?", pull.repo, pull.number).one().confirm_id;
+      url = `${new URL(app.public_url).origin}/ui/confirm/${encodeURIComponent(this.tenant())}/${id}`;
+    }
+    return { url, waiting: waiting.map((x) => x.p.name), confirmed: this.confirmations(pull), passkeys };
+  }
+
+  /** Brings an open pull request up to date after a confirmation of its plans stopped counting. */
+  confirmationVoided(repo: string, number: number): void {
+    const pull = this.pull(repo, number);
+    if (pull?.state === "open") this.due(pull);
   }
 
   // ---- runs --------------------------------------------------------------------
@@ -2088,7 +2350,7 @@ export class Orchestrator {
     if (perm !== "admin" && perm !== "write") return `@${r.actor} no longer has write access to the repository.`;
     const teams = this.central().apply_teams;
     if (teams.length && !(await this.inTeams(gh, teams, r.actor))) return `@${r.actor} is not a member of ${teams.join(" or ")}.`;
-    const failed = await this.requirements(gh, pull, { ...cfg, require }, mergeable);
+    const failed = await this.requirements(gh, pull, { ...cfg, require }, mergeable, [{ project: r.project, tx_id: r.tx_id! }]);
     if (failed.length) return failed.join(" ");
     // The pull request can change while GitHub is asked: what was checked must still be its head, and it must still be
     // open, or merged, as it was.
@@ -2792,7 +3054,9 @@ export class Orchestrator {
     // The App, its installation and the tenant's settings can change while the state object is asked: they are
     // checked again last, and nothing is awaited between that check and the claim. A plan's new transaction is
     // aborted with the run.
-    const late = (await this.bindingRefusal(pull, r)) ?? (this.settingsGeneration !== generation ? "the tenant's settings changed while the run was claimed; run the command again." : null);
+    const late = (await this.bindingRefusal(pull, r)) ?? (this.settingsGeneration !== generation ? "the tenant's settings changed while the run was claimed; run the command again." : null) ??
+      // So can a passkey that confirmed the plan be removed.
+      (r.command === "apply" && cfg && this.needsConfirmation(cfg) ? this.unconfirmed(pull, [{ project: r.project, tx_id: r.tx_id! }]) : null);
     if (late) {
       await this.fail(r, late.replace(/\.$/, ""));
       throw new HttpError(403, late);
@@ -3353,7 +3617,8 @@ export class Orchestrator {
     const stale = !!cfg && cfg.sha !== pull.head_sha;
     // With apply on merge, a pull request into another branch than the default one applies nothing when merged.
     const offBase = cfg?.apply === "on_merge" && pull.default_branch && pull.base_ref !== pull.default_branch ? { base: pull.base_ref, default: pull.default_branch } : null;
-    const input: CommentInput = { sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects, note: pull.note, configError: pull.config_error, unread: stale, held, leftOut, replan, offBase };
+    const confirm = await this.commentConfirmations(pull, cfg);
+    const input: CommentInput = { sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects, note: pull.note, configError: pull.config_error, unread: stale, held, leftOut, replan, offBase, confirm };
     let failed: unknown = null;
     if (comment) {
       try {
