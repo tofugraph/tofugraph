@@ -45,6 +45,11 @@ The home page is written in `website/src/home.mjs`. The pages under `/docs`
 are generated from `README.md` and `docs/`, so edit those files instead.
 The build fails on a link to a page or heading that does not exist.
 
+Every push to `main` publishes the site to GitHub Pages
+(`.github/workflows/website.yml`). The job stores no credentials: GitHub gives
+it a short-lived token for each run. To put an older version back, re-run its
+job.
+
 ## Layout
 
 | Path | What |

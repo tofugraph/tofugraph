@@ -14,6 +14,7 @@ const root = join(here, "..");
 const dist = join(here, "dist");
 const read = (...p) => readFileSync(join(...p), "utf8");
 const { version } = JSON.parse(read(root, "package.json"));
+const CSP = "default-src 'none'; style-src 'self'; script-src 'self'; font-src 'self'; img-src 'self' data:; manifest-src 'self'; base-uri 'none'; form-action 'none'";
 
 const DOCS = [
   { slug: "", file: "README.md", title: "Get started", about: "Deploy Tofugraph, create a tenant and a key, and use it as the backend of an OpenTofu or Terraform configuration." },
@@ -61,6 +62,7 @@ function page({ url, title, about, body, kind = "", section = "", index = true }
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="${CSP}">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>${esc(full)}</title>
