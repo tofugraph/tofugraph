@@ -175,6 +175,7 @@ describe.skipIf(!BIN)("pull requests", () => {
     commit("sha1", "a2", "b1");
     commit("sha2", "a1", "b2");
     commit("sha3", "a3", "b1");
+    commit("sha4", "a1", "b1");
     gh.pulls.set(1, { number: 1, sha: "sha1", ref: "one", files: ["infra/app/main.tf"], mergeable: true, reviews: [{ user: "carol", state: "APPROVED" }] });
     // None of these approvals count: a reader's, a writer's on an earlier commit, and one from an account
     // that is not a collaborator, whose permission is not even looked up.
@@ -193,7 +194,7 @@ describe.skipIf(!BIN)("pull requests", () => {
       ],
     });
     gh.pulls.set(3, { number: 3, sha: "sha3", ref: "three", files: ["infra/app/main.tf"], mergeable: true, reviews: [] });
-    gh.pulls.set(4, { number: 4, sha: "sha1", ref: "four", files: ["README.md"], mergeable: true, reviews: [] });
+    gh.pulls.set(4, { number: 4, sha: "sha4", ref: "four", files: ["README.md"], mergeable: true, reviews: [] });
 
     expect((await gh.webhook(url, "pull_request", gh.pullEvent("opened", 1))).status).toBe(202);
     expect((await gh.webhook(url, "pull_request", gh.pullEvent("opened", 2))).status).toBe(202);
@@ -225,10 +226,26 @@ describe.skipIf(!BIN)("pull requests", () => {
     expect(p3!.error).toContain("terraform_data.a: reserved by acme/infra#1 (app)");
     expect(gh.comment(3)).toContain("acme/infra#1");
 
-    // #4 touches no project.
+    // #4 touches no project: its statuses pass, and it gets a comment only once there is something to tell it.
     await gh.webhook(url, "pull_request", gh.pullEvent("opened", 4));
-    await until("comment on #4", async () => gh.comment(4).includes("No project changed"));
+    await until("statuses of #4", async () => gh.latestStatuses("sha4").length === 2);
+    expect(gh.latestStatuses("sha4")).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ context: "tofugraph/plan", state: "success", description: "no project changed" }),
+        expect.objectContaining({ context: "tofugraph/apply", state: "success" }),
+      ]),
+    );
+    expect(gh.comment(4)).toBe("");
+    // Nor does a new push get one.
+    commit("sha4b", "a1", "b1");
+    gh.pulls.get(4)!.sha = "sha4b";
+    await gh.webhook(url, "pull_request", gh.pullEvent("synchronize", 4));
+    await until("statuses of #4 after a push", async () => gh.latestStatuses("sha4b").length === 2);
+    expect(gh.comment(4)).toBe("");
     expect((await runsOf(4)).length).toBe(0);
+    await gh.webhook(url, "issue_comment", gh.commentEvent(4, "alice", "tofugraph plan"));
+    await until("answer on #4", async () => gh.comment(4).includes("no project changed; name one with -p."));
+    expect(gh.comment(4)).toContain("No project changed at sha4b.");
 
     // Readers cannot apply; #2 is not approved.
     await gh.webhook(url, "issue_comment", gh.commentEvent(1, "bob", "tofugraph apply"));
@@ -271,6 +288,13 @@ describe.skipIf(!BIN)("pull requests", () => {
     await until("unlock on #3", async () => gh.comment(3).includes("discarded this pull request's plans"));
     const txs = await api<{ transactions: { status: string; label: string }[] }>("GET", "/api/v1/states/acme/app/default/transactions?status=open", adminKey);
     expect(txs.body.transactions).toEqual([]);
+
+    // A push that leaves no project changed keeps the comment already posted up to date.
+    commit("sha3c", "a1", "b2");
+    Object.assign(gh.pulls.get(3)!, { sha: "sha3c", files: ["README.md"] });
+    await gh.webhook(url, "pull_request", gh.pullEvent("synchronize", 3));
+    await until("comment on #3 after the push", async () => gh.comment(3).includes("No project changed at sha3c."));
+    expect(gh.comment(3)).not.toContain("| app |");
   });
 
   it("refuses claims from other repositories and workflows", async () => {

@@ -404,7 +404,10 @@ So:
 The pull request has one comment that Tofugraph keeps editing, with a row
 per project and each plan's output, and two commit statuses:
 `tofugraph/plan` and `tofugraph/apply`. Make `tofugraph/apply` a required
-status to keep unapplied plans from being merged. With `confirmed` required,
+status to keep unapplied plans from being merged. A pull request that changes no
+project gets passing statuses and no comment, unless there is something to
+report, such as an invalid `.tofugraph.yml`. A comment already posted stays
+and is kept up to date. With `confirmed` required,
 `tofugraph/apply` stays pending until the plans are confirmed, also with
 `apply: on_merge`. With `apply: on_merge`,
 `tofugraph/apply` stays pending while a plan would not be applied on merge,
