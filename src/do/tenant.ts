@@ -222,6 +222,8 @@ export class TenantDO extends DurableObject<Env> {
   /**
    * Creates an API key with a role, or with role "agent" a key for a
    * self-hosted agent that may claim the runs of the repositories matching repos.
+   * Whoever holds an agent key decides what its plans contain and print, so while
+   * applies need a passkey confirmation, only the root key makes one.
    */
   async createKey(
     name: string,
@@ -229,7 +231,8 @@ export class TenantDO extends DurableObject<Env> {
     states: string[] | null,
     actor: string,
     repos: string[] | null = null,
-  ): Promise<{ key: KeyInfo; secret: string } | { error: string }> {
+    root = false,
+  ): Promise<{ key: KeyInfo; secret: string } | { error: string; status?: number }> {
     this.ready();
     const t = this.info();
     if (!t) return { error: "no such tenant" };
@@ -243,11 +246,16 @@ export class TenantDO extends DurableObject<Env> {
     }
     if (agent) repos ??= ["*"];
     const secret = tenantKeySecret(t.name);
+    const hash = await sha256Hex(secret);
+    // Nothing is awaited between this check and the insert: the settings can change while the key is hashed.
+    if (agent && !root && this.orch.requiresConfirmation()) {
+      return { status: 403, error: "this tenant requires passkey confirmations, so creating an agent key needs the root key: whoever holds one decides what a plan contains and what its confirmation page shows" };
+    }
     const id = randomId(9);
     const now = Date.now();
     this.sql.exec(
       "INSERT INTO keys (id, name, hash, role, states, repos, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-      id, name, await sha256Hex(secret), role, states ? JSON.stringify(states) : null, repos ? JSON.stringify(repos) : null, now, actor,
+      id, name, hash, role, states ? JSON.stringify(states) : null, repos ? JSON.stringify(repos) : null, now, actor,
     );
     this.audit(actor, "key.create", id, `${name} (${role}${repos ? ` ${repos.join(",")}` : ""})`);
     const key: KeyInfo = { id, name, tenant: t.name, role: role as KeyInfo["role"], states, created_at: new Date(now).toISOString(), created_by: actor };

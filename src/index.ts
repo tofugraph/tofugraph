@@ -404,8 +404,8 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
         if (scope && (body.role === "agent" || !Array.isArray(body.states) || !withinStates(scope, body.states))) {
           return error(403, `this API key is limited to states ${scope.join(", ")}, so it can only create keys limited to those states (the same globs, or state names they match), and no agent keys`);
         }
-        const r = await t.createKey(String(body.name ?? ""), String(body.role ?? ""), body.states ?? null, actor, body.repos ?? null);
-        return "error" in r ? error(400, r.error) : json(r, 201);
+        const r = await t.createKey(String(body.name ?? ""), String(body.role ?? ""), body.states ?? null, actor, body.repos ?? null, p.id === "root");
+        return "error" in r ? error(r.status ?? 400, r.error) : json(r, 201);
       }
       if (parts.length === 4 && m === "DELETE") {
         const id = parts[3]!;

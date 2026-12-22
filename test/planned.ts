@@ -30,14 +30,28 @@ export class Planned {
 
   async claim(d: Dispatch): Promise<Claimed> {
     const oidc = (await (await fetch(`${this.h.gh.url}/oidc-token?audience=${encodeURIComponent(this.h.url)}&run_id=${d.run_id}`)).json()) as { value: string };
-    const id = d.inputs.run!.split("/")[1]!;
-    const res = await fetch(`${this.h.url}/api/v1/tenants/acme/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${oidc.value}` }, body: JSON.stringify({ protocol: 3 }) });
+    return this.claimWith(oidc.value, d.inputs.run!);
+  }
+
+  /** Claims the run waiting for agents with an agent key. */
+  async claimAsAgent(key: string): Promise<Claimed> {
+    const run = await until("a run for the agent", async () => (await this.h.api<{ runs: { run: string }[] }>("GET", "/api/v1/agent/runs", key)).body.runs[0]);
+    return this.claimWith(key, run.run);
+  }
+
+  private async claimWith(token: string, run: string): Promise<Claimed> {
+    const id = run.split("/")[1]!;
+    const res = await fetch(`${this.h.url}/api/v1/tenants/acme/runs/${id}/claim`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify({ protocol: 3 }) });
     return { id, status: res.status, body: (await res.json()) as Claimed["body"] };
   }
 
   /** Plays the plan job of dispatch number seen. */
   async planJob(seen: number, changes = 1): Promise<{ id: string; tx: string }> {
-    const { id, status, body } = await this.claim(await until("the plan's dispatch", async () => this.h.gh.dispatches[seen]));
+    return this.plan(await this.claim(await until("the plan's dispatch", async () => this.h.gh.dispatches[seen])), changes);
+  }
+
+  /** Plays the job of a claimed plan. */
+  async plan({ id, status, body }: Claimed, changes = 1): Promise<{ id: string; tx: string }> {
     expect(status).toBe(201);
     const tx = body.run.tx_id;
     const reserved = await this.h.api<{ intent: string[] }>("PUT", this.tx(tx, "/intent"), body.token, { addresses: changes ? ["terraform_data.a"] : [] });
@@ -55,12 +69,16 @@ export class Planned {
 
   /** Opens pull request n at commit sha, and plays its plan job. */
   async opened(n: number, sha: string): Promise<{ id: string; tx: string }> {
+    const seen = this.h.gh.dispatches.length;
+    await this.open(n, sha);
+    return this.planJob(seen);
+  }
+
+  async open(n: number, sha: string): Promise<void> {
     const { gh } = this.h;
     this.h.commit(sha, "a2", "b1", YML);
     gh.pulls.set(n, { number: n, sha, ref: `pr${n}`, files: ["infra/app/main.tf"], mergeable: true, reviews: [] });
-    const seen = gh.dispatches.length;
     await gh.webhook(this.h.url, "pull_request", gh.pullEvent("opened", n));
-    return this.planJob(seen);
   }
 
   say(n: number, text: string): Promise<unknown> {

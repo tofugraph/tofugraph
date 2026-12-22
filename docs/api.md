@@ -64,7 +64,7 @@ It cannot create agent keys.
 | `GET /tenants` | any | tenants the key can reach |
 | `POST /tenants` `{name}` | root | create a tenant |
 | `GET, POST /admin-keys`, `DELETE /admin-keys/{id}` | root | manage admin keys |
-| `GET, POST /tenants/{t}/keys` `{name, role, states}`, `DELETE /tenants/{t}/keys/{id}` | admin | manage tenant keys; the secret is returned once. Role `agent` with `repos` (1 to 50 OWNER/REPO globs, matched case-insensitively) makes an agent key |
+| `GET, POST /tenants/{t}/keys` `{name, role, states}`, `DELETE /tenants/{t}/keys/{id}` | admin | manage tenant keys; the secret is returned once. Role `agent` with `repos` (1 to 50 OWNER/REPO globs, matched case-insensitively) makes an agent key, which needs the root key while the tenant's `require` has `confirmed` |
 | `GET, PUT /tenants/{t}/retention` | viewer, admin | the tenant's retention policy `{keep_days, keep_versions, max_days}`; a PUT replaces it, and fields left out or null are not set |
 | `GET /tenants/{t}/states[?deleted=true]` | viewer | the tenant's states and workspaces |
 | `GET /tenants/{t}/audit[?limit=&before=]` | admin | audit log, newest first; see below |

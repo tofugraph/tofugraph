@@ -10,7 +10,8 @@ npm run dev         # a local server on http://127.0.0.1:8787
 
 The local server and the end-to-end tests run the built Worker in workerd
 through Miniflare, with data kept in memory. `node dist/cli.js deploy`
-deploys what you built.
+deploys what you built. To use passkeys on the local server, open it at
+`http://localhost:8787`: they do not work on an IP address.
 
 `npm pack` and `npm publish` build first, and the package holds only
 `dist/cli.js` and `dist/worker.js` with the README and license.

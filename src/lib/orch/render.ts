@@ -119,6 +119,11 @@ export function tail(text: string, max: number): string {
   return `... (${text.length - t.length} characters cut)\n${t}`;
 }
 
+/** How many characters tail cut from the text it returned; 0 when it cut none. */
+export function cutBy(text: string): number {
+  return Number(/^\.\.\. \((\d+) characters cut\)\n/.exec(text)?.[1] ?? 0);
+}
+
 /**
  * Breaks up runs of three or more backticks, which would end a code block, with a zero-width space after every
  * second backtick of a run. The result has no such run left, so escaping it again changes nothing.

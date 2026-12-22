@@ -273,16 +273,20 @@ tofugraph passkeys add --tenant acme --name alice-laptop
 ```
 
 The command prints a link that works once, for 10 minutes. Open it in the
-browser that will use the passkey. A tenant's first passkey needs the root
-key. Then add `confirmed` to the tenant's `require`
+browser that will use the passkey, and keep it to yourself: with the root
+key, it registers the passkey of whoever opens it first. A tenant's first
+passkey needs the root key. Then add `confirmed` to the tenant's `require`
 [setting](#tenant-settings), or, for one repository, to `require` in the
 `.tofugraph.yml` on its default branch. While `confirmed` is required and
-the tenant has no passkey, every apply is refused.
+the tenant has no passkey, every apply is refused. If the tenant has agent
+keys, look at `tofugraph keys list` first and delete those you do not know:
+whoever holds one decides what the plans of its repositories contain.
 
 **Confirm.** When a plan has changes, the pull request's comment links to a
 page on your server, and `tofugraph/apply` stays pending. The page shows the
 repository, the commit, and each project's changes and plan output, with a
-link to the diff. Its button asks for the passkey, and the comment then says
+link to the diff. The server keeps the last 64 KiB of a plan's output, and
+the page says when the start was cut. Its button asks for the passkey, and the comment then says
 which passkey confirmed the plans and when. Confirming applies nothing:
 comment `tofugraph apply`, or merge with `apply: on_merge`, as without it.
 With `apply: on_merge`, confirm before you merge: after the merge, there is
@@ -306,11 +310,14 @@ and asks again.
 | `tofugraph passkeys add --name NAME` | prints a link that registers one |
 | `tofugraph passkeys remove ID` | removes one |
 
-An admin key alone changes nothing here. With the root key, `add` needs only
+An admin key alone changes no passkey and does not drop the requirement.
+With the root key, `add` needs only
 the new passkey and `remove` acts at once. With any other key, both print a
 link that asks for a registered passkey first. So does `tofugraph config set`
 when the new settings drop `confirmed` from the tenant's `require`; without
-a registered passkey, that needs the root key. All of it, and every
+a registered passkey, that needs the root key. While the tenant's `require`
+has `confirmed`, creating an [agent](#self-hosted-agents) key needs the root
+key too. All of it, and every
 confirmation, is in the tenant's audit log.
 
 A passkey works only on the host name it was registered on. If the server
@@ -325,9 +332,17 @@ What it does not protect against:
   the output the page shows, so review the diff before you confirm.
 - An applier key writes states and applies plans with the CLI, without any
   pull request. Give such keys only to what may apply unconfirmed.
+- With `runner: agent`, whoever holds an agent key for the repository, or
+  controls a machine that has one, decides what a plan contains and what the
+  page shows, whatever the diff says.
 - Whoever can deploy the Worker or holds the root key can change these
   rules. Where only a repository's `.tofugraph.yml` requires `confirmed`,
-  so can whoever can push to its default branch.
+  so can whoever can push to its default branch, and a tenant admin key can
+  still create agent keys.
+- A passkey is as safe as where it is kept. One that a password manager
+  syncs, such as iCloud Keychain, works on every device signed in to that
+  account, and a device may take its password or PIN in place of a
+  fingerprint. A security key keeps its passkey to itself.
 - The page needs no login: whoever has the link from the comment can read
   the plans on it, whose output the comment may have had to cut. Only a
   registered passkey can confirm them.
@@ -507,7 +522,9 @@ whose `.tofugraph.yml` on the default branch says `runner: agent`. It needs
 projects use, and outbound HTTPS to the Worker and to GitHub's API. Nothing
 connects to it.
 
-1. **Create an agent key** with a tenant admin key. `--repos` limits the
+1. **Create an agent key** with a tenant admin key, or with the root key
+   while the tenant requires
+   [passkey confirmations](#passkey-confirmations). `--repos` limits the
    key to repositories matching up to 50 globs, compared without regard to
    case; the default is all of them.
 

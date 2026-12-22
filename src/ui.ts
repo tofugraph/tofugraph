@@ -8,7 +8,7 @@ import { randomSecret } from "./lib/crypto";
 import { githubUrls } from "./lib/github";
 import { drainRefused, HttpError, json } from "./lib/http";
 import { validTenant } from "./lib/names";
-import { safeLink } from "./lib/orch/render";
+import { cutBy, safeLink } from "./lib/orch/render";
 
 /** The page of a passkey link's ticket. */
 export const passkeyLink = (origin: string, tenant: string, ticket: string) => `${origin}/ui/passkeys/${encodeURIComponent(tenant)}?ticket=${encodeURIComponent(ticket)}`;
@@ -168,6 +168,20 @@ export async function handleUi(req: Request, url: URL, env: Env): Promise<Respon
 
 // ---- confirming plans -----------------------------------------------------------
 
+/**
+ * Says when a plan's output is not shown whole, and where to read it. The runner may have cut the output before the
+ * server did, so the number of characters is the least that is missing.
+ */
+function missingOutput(output: string | null, log: string | null): string {
+  const cut = output === null ? 0 : cutBy(output);
+  if (output !== null && !cut) return "";
+  const what = output === null ? "This plan's output is not shown here." : `Only the end of this plan's output is shown: at least ${cut} characters before it were cut.`;
+  const where = log
+    ? `Read the whole plan in its <a href="${esc(log)}" target="_blank" rel="noopener">log</a> before you confirm it.`
+    : "The server knows no log to read the rest in, so do not confirm this plan unless you have read the rest elsewhere.";
+  return `<p class="notice">${what} ${where}</p>\n`;
+}
+
 function confirmPage(tenant: string, p: ConfirmPage, url: URL, github: string): Response {
   const pull = `${github}/${p.repo}/pull/${p.number}`;
   const names = (xs: { name: string }[]) => xs.map((x) => x.name).join(", ");
@@ -183,7 +197,7 @@ function confirmPage(tenant: string, p: ConfirmPage, url: URL, github: string): 
     parts.push(`<h2>${esc(x.name)}</h2>
 <p>${esc(`${x.state}/${x.workspace}`)}, from <code>${esc(x.dir || ".")}</code>: <strong>${esc(counts)}</strong>${log ? ` (<a href="${esc(log)}" target="_blank" rel="noopener">log</a>)` : ""}</p>
 ${x.closed ? `<p class="notice">This plan is no longer open. Comment <code>tofugraph plan</code> on the pull request.</p>` : ""}
-${x.output === null ? `<p class="notice">This plan's output is not shown here. Read it in the log before you confirm it.</p>` : `<pre tabindex="0">${esc(x.output)}</pre>`}`);
+${missingOutput(x.output, log)}${x.output === null ? "" : `<pre tabindex="0">${esc(x.output)}</pre>`}`);
   }
   for (const c of p.confirmed) parts.push(`<p>${esc(c.project)} was confirmed with passkey ${esc(c.by)} on ${esc(new Date(c.at).toISOString().slice(0, 16).replace("T", " "))} UTC.</p>`);
   const rest = p.others.filter((n) => !p.confirmed.some((c) => c.project === n));

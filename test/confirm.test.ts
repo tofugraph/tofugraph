@@ -217,7 +217,11 @@ describe("a plan that needs a confirmation", () => {
     await pr.say(4, "tofugraph apply");
     await pr.commented(4, "These plans are not confirmed with a passkey: app.");
     expect((await confirm(link)).status).toBe(200);
-    // A change of how the pull request applies.
+    // A new plan of the same head, which waits while how the pull request applies changes.
+    at = seen();
+    await pr.say(4, "tofugraph plan");
+    await pr.planJob(at);
+    await until("the new plan to wait", async () => (await open(link)).body);
     expect((await h.api("PUT", ORCH, h.adminKey, { ...CONFIRMED, require: ["confirmed"] })).status).toBe(200);
     await pr.say(4, "tofugraph apply");
     await pr.commented(4, "how this pull request applies changed since these projects were planned");
@@ -314,6 +318,19 @@ describe("a plan that needs a confirmation", () => {
     await close(9);
   });
 
+  it("cannot be confirmed once its transaction was discarded", async () => {
+    const plan = await pr.opened(15, "s15");
+    const link = await pr.linkOf(15);
+    const page = await open(link);
+    const asked = await post(`${link}/options`, page.body);
+    expect((await h.api("POST", pr.tx(plan.tx, "/abort"), h.adminKey, { reason: "test" })).status).toBe(200);
+    expect((await post(`${link}/answer`, { answer: laptop.get(asked.body.options) })).status).toBe(409);
+    const after = await open(link);
+    expect(after.body).toBeNull();
+    expect(after.html).toContain("This plan is no longer open.");
+    await close(15);
+  });
+
   it("applies on merge only when it was confirmed before the merge", async () => {
     gh.configs.set("main", ON_MERGE);
     const merge = async (n: number) => {
@@ -393,6 +410,31 @@ describe("the pages", () => {
     await close(20);
   });
 
+  it("say when they show only the end of a plan's output, and where the rest is", async () => {
+    pr.prints = "\n" + Array.from({ length: 3000 }, (_, i) => `  # ovh_vps.gone[${i}] will be destroyed`).join("\n");
+    await pr.opened(22, "s22");
+    const logged = (await open(await pr.linkOf(22))).html;
+    expect(logged).toContain("gone[2999]");
+    expect(logged).not.toContain("gone[0]");
+    expect(logged).toMatch(/<p class="notice">Only the end of this plan's output is shown: at least \d{5,} characters before it were cut\. Read the whole plan in its <a href="https:/);
+    await close(22);
+
+    // An agent's runs have no log that the server knows.
+    expect((await h.api("PUT", ORCH, h.adminKey, { ...CONFIRMED, runner: "agent" })).status).toBe(200);
+    const agent = await h.api<{ key: { id: string }; secret: string }>("POST", "/api/v1/tenants/acme/keys", ROOT_KEY, { name: "build", role: "agent", repos: ["acme/infra"] });
+    await pr.open(23, "s23");
+    await pr.plan(await pr.claimAsAgent(agent.body.secret));
+    expect((await open(await pr.linkOf(23))).html).toContain("The server knows no log to read the rest in, so do not confirm this plan unless you have read the rest elsewhere.");
+    await close(23);
+    expect((await h.api("DELETE", `/api/v1/tenants/acme/keys/${agent.body.key.id}`, h.adminKey)).status).toBe(204);
+    expect((await h.api("PUT", ORCH, h.adminKey, CONFIRMED)).status).toBe(200);
+
+    pr.prints = EVIL;
+    await pr.opened(24, "s24");
+    expect((await open(await pr.linkOf(24))).html).not.toContain("Only the end of");
+    await close(24);
+  });
+
   it("say nothing for a link that is not known", async () => {
     for (const path of [`/ui/confirm/acme/${"A".repeat(43)}`, "/ui/confirm/acme/x", `/ui/confirm/nobody/${"A".repeat(43)}`, "/ui/confirm/%2e%2e/x", "/ui/", "/ui/other"]) {
       const r = await fetch(h.url + path);
@@ -447,6 +489,20 @@ describe("managing passkeys", () => {
       expect((await h.api("DELETE", `${KEYS}/x`, key)).status).toBe(403);
     }
     expect((await h.api("POST", KEYS, h.adminKey, { name: "<b>" })).status).toBe(400);
+  });
+
+  it("keeps a tenant's admin key from making an agent key, whose holder decides what a plan is", async () => {
+    const make = (key: string) => h.api<{ error: string; key: { id: string } }>("POST", "/api/v1/tenants/acme/keys", key, { name: "build", role: "agent", repos: ["acme/infra"] });
+    const deployment = await h.api<{ secret: string }>("POST", "/api/v1/admin-keys", ROOT_KEY, { name: "ops" });
+    for (const key of [h.adminKey, deployment.body.secret]) {
+      expect(await make(key)).toMatchObject({ status: 403, body: { error: expect.stringContaining("root key") } });
+    }
+    expect((await make(ROOT_KEY)).status).toBe(201);
+    // Other keys need none, nor do agent keys while no confirmation is required.
+    expect((await h.api("POST", "/api/v1/tenants/acme/keys", h.adminKey, { name: "reader", role: "viewer" })).status).toBe(201);
+    expect((await h.api("PUT", ORCH, ROOT_KEY, { ...CONFIRMED, require: ["mergeable"] })).status).toBe(200);
+    expect((await make(h.adminKey)).status).toBe(201);
+    expect((await h.api("PUT", ORCH, h.adminKey, CONFIRMED)).status).toBe(200);
   });
 
   it("guards the settings: dropping the requirement takes a passkey or the root key", async () => {
