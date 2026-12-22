@@ -85,6 +85,9 @@ revision or a backup. The revision it replaces is kept until retention
 removes it, like any other. A state that does not exist yet, or was deleted,
 takes any state file.
 
+An import that is killed leaves its lock behind. The next one names that
+lock; release it with `tofu force-unlock ID`.
+
 ## Storage
 
 Each write becomes a numbered revision, stored gzip-compressed in 1 MiB
