@@ -1,13 +1,13 @@
 {
   "name": "@tofugraph/cli",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "A state server for OpenTofu and Terraform that runs on Cloudflare Workers.",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/tofugraph/tofugraph.git"
   },
-  "homepage": "https://github.com/tofugraph/tofugraph#readme",
+  "homepage": "https://tofugraph.dev",
   "bugs": {
     "url": "https://github.com/tofugraph/tofugraph/issues"
   },
