@@ -140,7 +140,7 @@ function docPage(doc, i) {
         return `<h${depth} id="${id}"><a href="#${id}">${inner}</a></h${depth}>\n`;
       },
       // A command with a placeholder in it cannot run as it stands, so it gets no copy button.
-      code: ({ text, lang }) => (lang === "sh" && !/\.\.\.|<\w|[A-Z]+_ID\b/.test(text) ? copyBlock(`cmd-${++blocks}`, text, lang, `Copy command ${blocks}`) : code(text, lang ?? "")),
+      code: ({ text, lang }) => (lang === "sh" && !/\.\.\.|<\w|\[|example\.com|[A-Z]+_ID\b/.test(text) ? copyBlock(`cmd-${++blocks}`, text, lang, `Copy command ${blocks}`) : code(text, lang ?? "")),
       table(token) {
         const row = (cells, tag) => `<tr>${cells.map((c) => `<${tag}>${this.parser.parseInline(c.tokens)}</${tag}>`).join("")}</tr>`;
         return `<div class="scroll" tabindex="0" role="region" aria-label="Table ${++tables}"><table><thead>${row(token.header, "th")}</thead><tbody>${token.rows.map((r) => row(r, "td")).join("")}</tbody></table></div>\n`;

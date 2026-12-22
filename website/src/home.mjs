@@ -67,7 +67,7 @@ tofugraph: the plan conflicts with other changes to this state; nothing was appl
 the plan changes resources that other transactions changed or reserved
   aws_instance.web: reserved by transaction H37iMeiEJARmQn2B`, "console")}</figure>
   </div>
-  <p class="aside">These examples leave out the output of <code>tofu</code> itself.</p>
+  <p class="aside">These examples are shortened. They leave out the output of <code>tofu</code> itself.</p>
   <p class="more"><a href="/docs/transactions/">How transactions are checked and merged</a></p>
 </section>
 
@@ -131,7 +131,7 @@ projects:
     <div><dt>Runs in GitHub Actions</dt><dd>Your cloud credentials stay in your workflow, and the server never runs <code>tofu</code> itself.</dd></div>
     <div><dt>Or on your own machine</dt><dd>A self-hosted agent opens the connection to the server, so nothing has to reach it. It keeps working when Actions is down.</dd></div>
     <div><dt>Rules come from the default branch</dt><dd>A pull request cannot relax how its own runs execute or what they need before they apply.</dd></div>
-    <div><dt>The approved plan is the applied plan</dt><dd>Tofugraph saves the plan shown in the pull request and verifies its SHA-256 digest before applying it.</dd></div>
+    <div><dt>The approved plan is the applied plan</dt><dd>Tofugraph saves and freezes the plan file when the plan run reports, and checks its SHA-256 digest before the apply.</dd></div>
   </dl>
   <p class="note"><b>Plans execute code.</b> Planning and applying use the same cloud credentials. Limit those credentials to permissions you would grant anyone who can submit a pull request from a repository branch. <a href="/docs/pull-requests/#what-a-plan-can-reach">What a plan can reach</a></p>
   <p class="more"><a href="/docs/pull-requests/">Set up pull requests</a></p>
