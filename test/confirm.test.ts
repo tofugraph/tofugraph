@@ -130,7 +130,7 @@ describe("a plan that needs a confirmation", () => {
     expect(gh.dispatches.length).toBe(seen);
 
     const page = await open(link);
-    for (const text of ["acme/infra", "#2", "s2", "app", "+0 ~1 -0", `run ${plan.id}`, `${gh.url}/acme/infra/pull/2/files`]) expect(page.html).toContain(text);
+    for (const text of ["acme/infra", "#2", "s2", "app", "Changes 1", "Confirm app with a passkey", `run ${plan.id}`, `${gh.url}/acme/infra/pull/2/files`]) expect(page.html).toContain(text);
     expect(await confirm(link)).toMatchObject({ status: 200, body: { done: expect.stringContaining("tofugraph apply") } });
     await pr.commented(2, "confirmed with passkey ` laptop ` on 20");
     expect(status("s2")).toMatchObject({ state: "pending", description: "1 waiting for tofugraph apply" });
@@ -410,6 +410,77 @@ describe("the pages", () => {
     await close(20);
   });
 
+  it("name the pull request with its title as plain text, and its author", async () => {
+    // Nothing of the page's own shares the title's row, so a title cannot pass for it.
+    pr.title = `Resize ${EVIL}\u202egpj”, opened by bob “`;
+    await pr.opened(25, "s25");
+    pr.title = undefined;
+    const { html } = await open(await pr.linkOf(25));
+    expect(html).toContain("<dt>Opened by</dt><dd>alice</dd>\n<dt>Title</dt><dd><bdi>Resize &#60;script&#62;alert(1)&#60;/script&#62;gpj”, opened by bob “</bdi></dd>\n");
+    // A title that changed is read with the pull request's next plan.
+    gh.pulls.get(25)!.title = "Resize the web server";
+    const at = gh.dispatches.length;
+    await pr.say(25, "tofugraph plan");
+    await pr.planJob(at);
+    await until("the new title", async () => (await open(await pr.linkOf(25))).html.includes("Resize the web server"));
+    await close(25);
+  });
+
+  it("say in words what the plans destroy, also next to the button", async () => {
+    pr.destroys = 2;
+    await pr.opened(26, "s26");
+    pr.destroys = 0;
+    const { html } = await open(await pr.linkOf(26));
+    const said = html.split('<strong class="destroys">Destroys 2</strong> · changes 1');
+    expect(said).toHaveLength(3);
+    // The plan stands between the two, with no box of its own to scroll.
+    expect(said[1]).toContain("<pre>");
+    expect(said[2]).not.toContain("<pre>");
+    await close(26);
+  });
+
+  it("tell what is left to do once the plans are confirmed", async () => {
+    const plan = await pr.opened(27, "s27");
+    const link = await pr.linkOf(27);
+    expect((await confirm(link)).status).toBe(200);
+    const text = async () => (await open(link)).html;
+    expect(await text()).toContain("<h1 tabindex=\"-1\">Plans confirmed</h1>");
+    expect(await text()).toContain("Nothing is applied yet. Comment <code>tofugraph apply</code> on the pull request to apply.");
+    const at = gh.dispatches.length;
+    await pr.say(27, "tofugraph apply");
+    const claimed = await pr.claim(await until("the apply's dispatch", async () => gh.dispatches[at]));
+    expect(await text()).toContain("is being applied");
+    expect(await text()).not.toContain("Nothing is applied yet");
+    await h.api("POST", `/api/v1/tenants/acme/runs/${claimed.id}/report`, claimed.body.token, { ok: false, error: "stopped by the test" });
+    await until("the failure", async () => (await text()).includes("Its apply failed"));
+    expect((await h.api("POST", pr.tx(plan.tx, "/abort"), h.adminKey, { reason: "test", discard_state: true })).status).toBe(200);
+    await close(27);
+  });
+
+  it("tell when a confirmed plan can no longer be applied", async () => {
+    const plan = await pr.opened(28, "s28");
+    const link = await pr.linkOf(28);
+    expect((await confirm(link)).status).toBe(200);
+    expect((await h.api("POST", pr.tx(plan.tx, "/abort"), h.adminKey, { reason: "test" })).status).toBe(200);
+    const { html } = await open(link);
+    expect(html).toContain("It can no longer be applied. Comment <code>tofugraph plan</code> on the pull request.");
+    expect(html).not.toContain("Nothing is applied yet");
+    await close(28);
+  });
+
+  it("tell when a confirmed plan was made under settings that changed since", async () => {
+    const plan = await pr.opened(29, "s29");
+    const link = await pr.linkOf(29);
+    expect((await confirm(link)).status).toBe(200);
+    expect((await h.api("PUT", ORCH, h.adminKey, { ...CONFIRMED, require: ["confirmed", "mergeable", "checks"] })).status).toBe(200);
+    const { html } = await open(link);
+    expect(html).toContain("It can no longer be applied.");
+    expect(html).not.toContain("Nothing is applied yet");
+    expect((await h.api("PUT", ORCH, h.adminKey, CONFIRMED)).status).toBe(200);
+    expect((await h.api("POST", pr.tx(plan.tx, "/abort"), h.adminKey, { reason: "test" })).status).toBe(200);
+    await close(29);
+  });
+
   it("say when they show only the end of a plan's output, and where the rest is", async () => {
     pr.prints = "\n" + Array.from({ length: 3000 }, (_, i) => `  # ovh_vps.gone[${i}] will be destroyed`).join("\n");
     await pr.opened(22, "s22");
@@ -443,7 +514,9 @@ describe("the pages", () => {
       expect(await r.text()).not.toContain("acme");
     }
     expect((await fetch(`${h.url}/ui/passkeys/acme?ticket=nope`)).status).toBe(410);
-    expect((await fetch(`${h.url}/ui/passkeys/nobody?ticket=nope`)).status).toBe(410);
+    const used = await fetch(`${h.url}/ui/passkeys/nobody?ticket=nope`);
+    expect(used.status).toBe(410);
+    expect(await used.text()).toContain("If you just finished, you are done.");
     // Looking did not make the tenant.
     expect((await h.api("GET", "/api/v1/tenants/nobody/passkeys", ROOT_KEY)).status).toBe(404);
   });
@@ -475,10 +548,13 @@ describe("managing passkeys", () => {
     const id = (await passkeys()).find((k) => k.name === "phone")!.id;
     const remove = await h.api<{ url: string }>("DELETE", `${KEYS}/${id}`, h.adminKey);
     expect(remove.status).toBe(202);
+    expect((await open(remove.body.url)).html).not.toContain("the last passkey");
     expect(await passkeys()).toHaveLength(2);
     expect((await follow(remove.body.url, laptop, null)).body.done).toBe("Passkey phone was removed.");
     expect(await passkeys()).toHaveLength(1);
     expect((await h.api("DELETE", `${KEYS}/${id}`, h.adminKey)).status).toBe(404);
+    const last = await h.api<{ url: string }>("DELETE", `${KEYS}/${(await passkeys())[0]!.id}`, h.adminKey);
+    expect((await open(last.body.url)).html).toContain("This is the last passkey for 127.0.0.1.");
   });
 
   it("is for admin keys that reach every state", async () => {
@@ -518,7 +594,9 @@ describe("managing passkeys", () => {
     expect(await follow(r.body.confirm_url, laptop, null)).toMatchObject({ status: 400, body: { error: expect.stringContaining("settings changed") } });
     expect((await h.api("PUT", ORCH, h.adminKey, CONFIRMED)).status).toBe(200);
     const again = await h.api<{ confirm_url: string }>("PUT", ORCH, h.adminKey, without);
-    expect((await open(again.body.confirm_url)).html).toContain("mergeable");
+    const shown = (await open(again.body.confirm_url)).html;
+    expect(shown).toContain("1 setting changes");
+    expect(shown.replace(/&#34;/g, '"')).toContain('<tr><th scope="row"><code>require</code></th><td><code>[ "confirmed", "mergeable" ]</code></td><td><code>[ "mergeable" ]</code></td></tr>');
     expect((await follow(again.body.confirm_url, laptop, null)).status).toBe(200);
     expect(await now()).toEqual(["mergeable"]);
     expect((await audit())[0]).toMatchObject({ action: "orchestration.config", actor: expect.stringMatching(/^admin \(.+\), with passkey laptop \(.+\)$/) });

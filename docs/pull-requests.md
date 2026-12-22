@@ -284,10 +284,14 @@ whoever holds one decides what the plans of its repositories contain.
 
 **Confirm.** When a plan has changes, the pull request's comment links to a
 page on your server, and `tofugraph/apply` stays pending. The page shows the
-repository, the commit, and each project's changes and plan output, with a
-link to the diff. The server keeps the last 64 KiB of a plan's output, and
-the page says when the start was cut. Its button asks for the passkey, and the comment then says
-which passkey confirmed the plans and when. Confirming applies nothing:
+pull request with its author and title, the commit, and each project's plan
+output, with a link to the diff. It says in words what each plan changes,
+with what it destroys first, and repeats the total above the button, which
+comes after the plans. The server keeps the last 64 KiB of a plan's output,
+and the page says when the start was cut. The button asks for the passkey.
+After that, the comment says which passkey confirmed the plans and when, and
+the page says what is left to do, and later whether the plans were applied
+or must be planned again. Confirming applies nothing:
 comment `tofugraph apply`, or merge with `apply: on_merge`, as without it.
 With `apply: on_merge`, confirm before you merge: after the merge, there is
 nothing left to confirm.
@@ -314,8 +318,9 @@ An admin key alone changes no passkey and does not drop the requirement.
 With the root key, `add` needs only
 the new passkey and `remove` acts at once. With any other key, both print a
 link that asks for a registered passkey first. So does `tofugraph config set`
-when the new settings drop `confirmed` from the tenant's `require`; without
-a registered passkey, that needs the root key. While the tenant's `require`
+when the new settings drop `confirmed` from the tenant's `require`: its page
+lists each setting that changes, as it is now and as it would be. Without a
+registered passkey, that needs the root key. While the tenant's `require`
 has `confirmed`, creating an [agent](#self-hosted-agents) key needs the root
 key too. All of it, and every
 confirmation, is in the tenant's audit log.

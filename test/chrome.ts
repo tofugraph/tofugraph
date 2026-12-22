@@ -111,8 +111,8 @@ export class Chrome {
 
   /** Presses the page's button, as a person would. */
   async press(label: string): Promise<void> {
-    await until(`the button "${label}"`, () => this.evaluate<boolean>(`(() => { const b = document.querySelector("button"); return !!b && !b.disabled && b.textContent === ${JSON.stringify(label)}; })()`), 15_000);
-    await this.evaluate(`document.querySelector("button").click()`);
+    await until(`the button "${label}"`, () => this.evaluate<boolean>(`(() => { const b = document.querySelector("button"); return !!b && b.ariaDisabled !== "true" && b.textContent === ${JSON.stringify(label)}; })()`), 15_000);
+    await this.evaluate(`(() => { const b = document.querySelector("button"); b.focus(); b.click(); })()`);
   }
 
   async stop(): Promise<void> {

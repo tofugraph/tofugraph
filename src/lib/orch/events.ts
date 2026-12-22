@@ -32,8 +32,11 @@ export function slimPayload(p: Obj): Obj {
     const head = obj(pr.head);
     const base = obj(pr.base);
     const mergedBy = obj(pr.merged_by);
+    const author = obj(pr.user);
     out.pull_request = {
       number: num(pr.number),
+      title: str(pr.title),
+      user: author ? { login: str(author.login) } : null,
       state: str(pr.state),
       merged: pr.merged === true,
       merged_by: mergedBy ? { login: str(mergedBy.login) } : null,

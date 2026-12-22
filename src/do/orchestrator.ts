@@ -81,6 +81,9 @@ const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["pulls", "close_handled", "TEXT"],
   // The unguessable id of the page that confirms the pull request's plans, once it needed one.
   ["pulls", "confirm_id", "TEXT"],
+  // As they were when the pull request was last read; null for one stored before.
+  ["pulls", "title", "TEXT"],
+  ["pulls", "author", "TEXT"],
 ];
 
 /**
@@ -329,10 +332,19 @@ const PLANS_CHANGED = "the pull request's plans changed since this page showed t
 /** The most plan output one confirmation page holds. */
 const CONFIRM_PAGE_BYTES = 8 * 1024 * 1024;
 
+/**
+ * Where a confirmed plan stands: waiting for its apply, applying, applied, failed when its apply ended otherwise, or
+ * outdated when it can no longer be applied and must be planned again.
+ */
+export type ConfirmedState = "waiting" | "applying" | "applied" | "failed" | "outdated";
+
 /** What the page that confirms a pull request's plans shows. */
 export interface ConfirmPage {
   repo: string;
   number: number;
+  /** The pull request's title and who opened it, when known. */
+  title: string | null;
+  author: string | null;
   sha: string;
   open: boolean;
   /** The plans that wait for a confirmation. */
@@ -348,7 +360,9 @@ export interface ConfirmPage {
     /** Whether the plan's transaction is no longer open, so that it must be planned again. */
     closed: boolean;
   }[];
-  confirmed: Confirmations["confirmed"];
+  confirmed: (Confirmations["confirmed"][number] & { state: ConfirmedState })[];
+  /** Whether merging the pull request applies its plans, rather than a comment. */
+  on_merge: boolean;
   /** The pull request's other projects: without changes, applied, or without a plan that applies now. */
   others: string[];
   /** Names exactly the plans shown; null when there is nothing to confirm. */
@@ -372,6 +386,8 @@ const compatible = (p: unknown) => typeof p === "number" && Number.isInteger(p) 
 interface PullRow {
   repo: string;
   number: number;
+  title: string | null;
+  author: string | null;
   repo_id: number;
   installation_id: number;
   head_sha: string;
@@ -494,6 +510,8 @@ export interface RunReport {
 /** The parts of GitHub webhook payloads that Tofugraph reads. */
 interface PullPayload {
   number: number;
+  title?: string;
+  user?: { login?: string } | null;
   state: string;
   merged?: boolean;
   merged_by?: { login: string } | null;
@@ -999,14 +1017,14 @@ export class Orchestrator {
   private savePull(p: PullRow): void {
     p.updated_at = Date.now();
     this.sql.exec(
-      `INSERT INTO pulls (repo, number, repo_id, installation_id, head_sha, base_ref, default_branch, fork, state, config, config_error, projects, note, comment_id, comment_hash, statuses, held, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT (repo, number) DO UPDATE SET repo_id = excluded.repo_id, installation_id = excluded.installation_id, head_sha = excluded.head_sha,
+      `INSERT INTO pulls (repo, number, title, author, repo_id, installation_id, head_sha, base_ref, default_branch, fork, state, config, config_error, projects, note, comment_id, comment_hash, statuses, held, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (repo, number) DO UPDATE SET title = excluded.title, author = excluded.author, repo_id = excluded.repo_id, installation_id = excluded.installation_id, head_sha = excluded.head_sha,
          base_ref = excluded.base_ref, default_branch = excluded.default_branch, fork = excluded.fork, state = excluded.state, config = excluded.config, config_error = excluded.config_error,
          projects = excluded.projects, note = excluded.note, comment_id = excluded.comment_id, comment_hash = excluded.comment_hash,
          statuses = excluded.statuses, held = excluded.held, updated_at = excluded.updated_at,
          close_handled = CASE WHEN excluded.state = 'open' THEN NULL ELSE pulls.close_handled END`,
-      p.repo, p.number, p.repo_id, p.installation_id, p.head_sha, p.base_ref, p.default_branch, p.fork, p.state, p.config, p.config_error, p.projects, p.note,
+      p.repo, p.number, p.title, p.author, p.repo_id, p.installation_id, p.head_sha, p.base_ref, p.default_branch, p.fork, p.state, p.config, p.config_error, p.projects, p.note,
       p.comment_id, p.comment_hash, p.statuses, p.held, p.updated_at,
     );
   }
@@ -1019,12 +1037,14 @@ export class Orchestrator {
     if (cur) {
       const moved = cur.head_sha !== pr.head.sha;
       // The default branch is kept as it was last read from GitHub: the event's may be older.
-      Object.assign(cur, { repo_id: repo.id, installation_id: installation, head_sha: pr.head.sha, base_ref: pr.base.ref, default_branch: cur.default_branch ?? repo.default_branch ?? null, fork, state });
+      Object.assign(cur, { title: pr.title ?? cur.title, author: pr.user?.login ?? cur.author, repo_id: repo.id, installation_id: installation, head_sha: pr.head.sha, base_ref: pr.base.ref, default_branch: cur.default_branch ?? repo.default_branch ?? null, fork, state });
       return { pull: cur, moved };
     }
     const pull: PullRow = {
       repo: repo.full_name,
       number: pr.number,
+      title: pr.title ?? null,
+      author: pr.user?.login ?? null,
       repo_id: repo.id,
       installation_id: installation,
       head_sha: pr.head.sha,
@@ -1567,8 +1587,10 @@ export class Orchestrator {
     // what this comment starts goes through the installation that sent it.
     // The default branch is not taken from the event, which may be older than what was recorded: it is read
     // from GitHub when a workflow is started and when it is claimed.
-    if (pull.installation_id !== installation || pull.repo_id !== repo.id) {
-      Object.assign(pull, { installation_id: installation, repo_id: repo.id });
+    // Its title may have been edited since too.
+    const title = pr.title ?? pull.title;
+    if (pull.installation_id !== installation || pull.repo_id !== repo.id || pull.title !== title) {
+      Object.assign(pull, { installation_id: installation, repo_id: repo.id, title });
       this.savePull(pull);
     }
     const perm = await this.permission(gh, pull.repo, user);
@@ -1878,7 +1900,7 @@ export class Orchestrator {
    * The plans of a pull request that wait for a confirmation now, and set, which names exactly them: the tenant, the
    * repository, the pull request, its head, and each plan's transaction, SHA-256 and policy digest.
    */
-  private async waitingPlans(id: string): Promise<{ pull: PullRow; plans: { p: Project; plan: RunRow; what: ConfirmedPlan }[]; set: string } | null> {
+  private async waitingPlans(id: string): Promise<{ pull: PullRow; plans: { p: Project; plan: RunRow; what: ConfirmedPlan }[]; set: string; policy: string | null } | null> {
     for (;;) {
       const generation = this.settingsGeneration;
       const before = this.pullByConfirmId(id);
@@ -1890,7 +1912,7 @@ export class Orchestrator {
       if (generation !== this.settingsGeneration || !pull || pull.config !== before.config) continue;
       const plans = cfg ? this.confirmable(pull, cfg, policy).filter((x) => !this.passkeys.confirmation(x.what)) : [];
       const set = JSON.stringify({ tenant: this.tenant(), repo: pull.repo, number: pull.number, sha: pull.head_sha, plans: plans.map(({ what: w }) => [w.project, w.tx_id, w.plan_sha256, w.policy]) });
-      return { pull, plans, set };
+      return { pull, plans, set, policy };
     }
   }
 
@@ -1898,7 +1920,7 @@ export class Orchestrator {
   async confirmPage(id: string, rpId: string): Promise<ConfirmPage | null> {
     const w = await this.waitingPlans(id);
     if (!w) return null;
-    const { pull, plans } = w;
+    const { pull, plans, policy } = w;
     const closed = new Set(await this.closedPlans(pull, plans.map((x) => ({ project: x.p.name, tx_id: x.what.tx_id }))));
     let bytes = 0;
     const projects: ConfirmPage["projects"] = [];
@@ -1922,14 +1944,33 @@ export class Orchestrator {
     return {
       repo: pull.repo,
       number: pull.number,
+      title: pull.title,
+      author: pull.author,
       sha: pull.head_sha,
       open: pull.state === "open",
       projects,
-      confirmed: this.confirmations(pull).filter((c) => !waiting.has(c.project)),
+      confirmed: await this.confirmedStates(pull, policy, waiting),
+      on_merge: this.config(pull)?.apply === "on_merge",
       others: others.map((v) => v.name),
       set: plans.length && !closed.size ? await sha256Hex(w.set) : null,
       passkeys: this.passkeys.count(rpId) > 0,
     };
+  }
+
+  /** The confirmed plans that do not wait for another confirmation, each with where it stands. policy is as in confirmable. */
+  private async confirmedStates(pull: PullRow, policy: string | null, waiting: Set<string>): Promise<ConfirmPage["confirmed"]> {
+    const runs = new Map(this.projectRuns(pull).map((r) => [r.p.name, r]));
+    const all = this.confirmations(pull)
+      .filter((c) => !waiting.has(c.project))
+      .map((c) => {
+        const { plan, apply } = runs.get(c.project)!;
+        const state: ConfirmedState = !apply
+          ? plan!.policy === policy ? "waiting" : "outdated"
+          : ACTIVE.includes(apply.status) ? "applying" : apply.status === "succeeded" ? "applied" : "failed";
+        return { ...c, state, tx_id: plan!.tx_id! };
+      });
+    const closed = new Set(await this.closedPlans(pull, all.filter((c) => c.state === "waiting").map(({ project, tx_id }) => ({ project, tx_id }))));
+    return all.map(({ tx_id: _, ...c }) => (closed.has(c.project) ? { ...c, state: "outdated" } : c));
   }
 
   /** What the page asks the browser: a passkey's signature for exactly the plans the page showed. */
