@@ -328,6 +328,22 @@ interface PlanRef {
   tx_id: string;
 }
 
+/** Why an apply that needs a passkey confirmation is refused: no passkey is registered, or these plans, named after it, have none. */
+const NO_PASSKEY = "Applies need a passkey confirmation, and no passkey is registered for this tenant; someone with the root key registers one with `tofugraph passkeys add`.";
+const NOT_CONFIRMED = "These plans are not confirmed with a passkey: ";
+
+/**
+ * A pull request's note without what it says of a missing confirmation, once its plans are confirmed. That is the last
+ * reason in the note of a refused apply (see requirements); other reasons stay, and without any the note goes.
+ */
+export function withoutConfirmationRefusal(note: string | null): string | null {
+  const refused = note?.match(/^@\S+: `tofugraph apply` refused:/)?.[0];
+  if (!note || !refused) return note;
+  const at = Math.max(note.lastIndexOf(` ${NO_PASSKEY}`), note.lastIndexOf(` ${NOT_CONFIRMED}`));
+  if (at < 0) return note;
+  return at <= refused.length ? null : note.slice(0, at);
+}
+
 const PLANS_CHANGED = "the pull request's plans changed since this page showed them; review them again";
 /** The most plan output one confirmation page holds. */
 const CONFIRM_PAGE_BYTES = 8 * 1024 * 1024;
@@ -1843,13 +1859,13 @@ export class Orchestrator {
 
   /** Why these plans, as they are recorded now, are not confirmed, or null. */
   private unconfirmed(pull: PullRow, plans: PlanRef[]): string | null {
-    if (!this.passkeys.count()) return "Applies need a passkey confirmation, and no passkey is registered for this tenant; someone with the root key registers one with `tofugraph passkeys add`.";
+    if (!this.passkeys.count()) return NO_PASSKEY;
     const runs = this.runs(pull);
     const missing = plans.filter((p) => {
       const plan = this.confirmedPlan(runs.find((r) => r.command === "plan" && r.project === p.project && r.tx_id === p.tx_id && r.sha === pull.head_sha));
       return !plan || !this.passkeys.confirmation(plan);
     });
-    return missing.length ? `These plans are not confirmed with a passkey: ${missing.map((p) => p.project).join(", ")}. Confirm them on the page linked in this comment.` : null;
+    return missing.length ? `${NOT_CONFIRMED}${missing.map((p) => p.project).join(", ")}. Confirm them on the page linked in this comment.` : null;
   }
 
   /** Why these plans may not be applied for lack of a confirmation, or an empty list. Throws when a transaction cannot be read. */
@@ -2005,6 +2021,9 @@ export class Orchestrator {
         `${w.pull.repo}#${w.pull.number}`,
         `${w.pull.head_sha}: ${w.plans.map(({ what }) => `${what.project} (transaction ${what.tx_id}, plan ${what.plan_sha256})`).join(", ")}`,
       );
+      // Every plan that waited is confirmed now, so the comment no longer says that an apply was refused for lack of it.
+      w.pull.note = withoutConfirmationRefusal(w.pull.note);
+      this.savePull(w.pull);
       this.due(w.pull);
       await this.publish(w.pull);
       const next = this.config(w.pull)?.apply === "on_merge" ? "Merge the pull request to apply them." : "Comment tofugraph apply on the pull request to apply them.";

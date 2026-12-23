@@ -2,9 +2,10 @@
 // can write between its check and its write.
 
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdtempSync, readdirSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
+import { type AddressInfo, type Socket, connect, createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -43,6 +44,31 @@ function importText(state: string, text: string, args: string[] = [], server = u
   return run(process.execPath, [CLI, "states", "import", `${state}.tfstate`, "--state", `acme/${state}`, ...args], dir, { TOFUGRAPH_URL: server, TOFUGRAPH_API_KEY: key });
 }
 
+/** Runs a command whose stdin is non-blocking and has input at first, but ends only a second later. */
+async function runWithStdin(args: string[], input: string): Promise<Result> {
+  const server = createTcpServer({ pauseOnConnect: true });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  const writer = connect((server.address() as AddressInfo).port, "127.0.0.1");
+  const [stdin] = (await once(server, "connection")) as [Socket];
+  writer.write(input);
+  // Node makes the stdin it starts a process with blocking, so a shell puts the socket there.
+  const child = spawn("sh", ["-c", 'exec "$@" <&3 3<&-', "sh", process.execPath, CLI, ...args], {
+    cwd: dir,
+    env: { ...baseEnv(), TOFUGRAPH_URL: url, TOFUGRAPH_API_KEY: key },
+    stdio: ["ignore", "pipe", "pipe", stdin],
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout!.on("data", (d: Buffer) => (stdout += d));
+  child.stderr!.on("data", (d: Buffer) => (stderr += d));
+  setTimeout(() => writer.end(), 1000);
+  const [code] = (await once(child, "close")) as [number | null];
+  stdin.destroy();
+  writer.destroy();
+  server.close();
+  return { code: code ?? -1, stdout, stderr };
+}
+
 /** A server in front of the real one, which runs then once, when it has read a state's metadata and before it answers. */
 async function proxy(then: () => Promise<void>): Promise<{ url: string; close: () => void }> {
   let ran = false;
@@ -74,6 +100,16 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await mf?.dispose();
+});
+
+describe("input from stdin", () => {
+  it("is read to its end when stdin is non-blocking", async () => {
+    const text = stateFile(1, ["a"]);
+    expect(ok(await runWithStdin(["states", "import", "-", "--state", "acme/piped"], text)).stderr).toContain("Imported acme/piped/default as revision 1 (1 instances).");
+    expect(await current("piped")).toBe(text);
+    const set = ok(await runWithStdin(["config", "set", "-", "--tenant", "acme"], '{"repos":["acme/infra"]}'));
+    expect(JSON.parse(set.stdout)).toMatchObject({ repos: ["acme/infra"] });
+  });
 });
 
 describe("states import", () => {

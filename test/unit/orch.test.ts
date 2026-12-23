@@ -136,6 +136,9 @@ describe("rendering", () => {
     const failed = { ...input, projects: [view({ status: "failed", error: "boom" })] };
     expect(statuses(failed)["tofugraph/plan"].state).toBe("failure");
     expect(renderComment(failed)).toContain("Error: boom");
+    const running = view({ status: "running" });
+    expect(statuses({ ...input, projects: [running] })["tofugraph/plan"]).toEqual({ state: "pending", description: "planning 1 project" });
+    expect(statuses({ ...input, projects: [running, { ...running, name: "db" }] })["tofugraph/plan"]).toEqual({ state: "pending", description: "planning 2 projects" });
   });
 
   it("links only to https addresses, and never lets one end its link", () => {

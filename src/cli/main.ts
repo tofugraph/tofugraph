@@ -19,6 +19,17 @@ const out = (s: string): void => void process.stdout.write(s + "\n");
 const err = (s: string): void => void process.stderr.write(s + "\n");
 const printJson = (v: unknown): void => out(JSON.stringify(v, null, 2));
 
+/**
+ * Reads a file, or stdin for "-". Stdin is read as a stream: a synchronous read fails with EAGAIN when stdin is
+ * non-blocking and its writer has not written everything yet.
+ */
+async function readInput(file: string): Promise<Buffer> {
+  if (file !== "-") return readFileSync(file);
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
+  return Buffer.concat(chunks);
+}
+
 /** Prints rows as aligned columns. */
 function table(rows: Record<string, unknown>[], cols: string[]) {
   const cell = (v: unknown) => (v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : String(v));
@@ -330,7 +341,7 @@ states
   .option("--force", "replace the current state even with an older one, or one of another lineage")
   .action(async (file: string, o: { state?: string; force?: boolean }) => {
     const c = conn(o, true);
-    const data = new Uint8Array(readFileSync(file === "-" ? 0 : file));
+    const data = new Uint8Array(await readInput(file));
     const m = await importState(c, file === "-" ? "the input" : file, data, !!o.force, err);
     err(`Imported ${refString(c.state!)} as revision ${m.revision} (${m.instances} instances).`);
   });
@@ -593,7 +604,7 @@ program
     if (o.claimed) {
       // tofugraph agent passes the claim on stdin and runs this in its own process group. Signals
       // that stop the agent must not stop a plan or apply halfway; the agent waits for it instead.
-      const claimed = JSON.parse(readFileSync(o.claimed === "-" ? 0 : o.claimed, "utf8")) as ClaimedRun;
+      const claimed = JSON.parse((await readInput(o.claimed)).toString("utf8")) as ClaimedRun;
       if (o.claimed !== "-") rmSync(o.claimed);
       for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(sig, () => err(`tofugraph runner: ignoring ${sig}; the run continues`));
       return executeRun(claimed, { url, log: err, verifyCheckout: false });
@@ -735,7 +746,7 @@ config
   .argument("<file>")
   .action(async (file: string, o: { tenant?: string }) => {
     const c = connect(undefined, false);
-    const text = readFileSync(file === "-" ? 0 : file, "utf8");
+    const text = (await readInput(file)).toString("utf8");
     let v: unknown;
     try {
       v = JSON.parse(text);
