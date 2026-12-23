@@ -184,7 +184,10 @@ them; each is recorded once. Its time is the time of the change.
 The resource endpoints return `{resources: [...], next}`. Pass `next` back as
 `after` (one state) or `cursor` (tenant) for the next page. Parameters:
 
-- `type`, `module`, `mode`, `provider`: exact matches.
+- `type`, `module`, `mode`, `provider`: exact matches. The provider of an
+  instance is written as in the state file; with `for_each` on the provider
+  it ends in the key, as in
+  `provider["registry.opentofu.org/hashicorp/aws"].by_region["eu"]`.
 - `address`: a glob on the instance address (one state only). Only `*` and
   `?` are wildcards; brackets match themselves, so `aws_instance.web[*]`
   matches every instance of `aws_instance.web`.

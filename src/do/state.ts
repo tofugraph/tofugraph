@@ -12,6 +12,7 @@ import {
   edges,
   encodeState,
   entryFingerprint,
+  entryProvider,
   instances,
   keyAddress,
   mergeOutputs,
@@ -634,7 +635,7 @@ export class StateDO extends DurableObject<Env> {
       r.attrs = await this.sealer.sealText(canonical(inst.attributes ?? null));
       // Everything the row holds, in the bytes SQLite stores, with room for the numbers and the row's own overhead.
       const text = [
-        r.key, keyAddress(r.key), resourceAddress(res), res.module ?? "", res.mode, res.type, res.name, res.provider,
+        r.key, keyAddress(r.key), resourceAddress(res), res.module ?? "", res.mode, res.type, res.name, entryProvider(r.entry),
         inst.index_key === undefined || inst.index_key === null ? "" : canonical(inst.index_key), inst.deposed ?? "", inst.status ?? "",
         canonical(inst.sensitive_attributes ?? []), JSON.stringify(inst.dependencies ?? []), r.fp,
       ];
@@ -686,7 +687,7 @@ export class StateDO extends DurableObject<Env> {
            sensitive = excluded.sensitive, deps = excluded.deps, fp = excluded.fp, last_rev = excluded.last_rev,
            last_tx = excluded.last_tx, deleted = 0`,
         r.key, keyAddress(r.key), resourceAddress(e.resource), e.resource.module ?? "", e.resource.mode, e.resource.type,
-        e.resource.name, e.resource.provider, inst.index_key === undefined || inst.index_key === null ? null : canonical(inst.index_key),
+        e.resource.name, entryProvider(e), inst.index_key === undefined || inst.index_key === null ? null : canonical(inst.index_key),
         inst.deposed ?? null, inst.status ?? null, typeof inst.schema_version === "number" ? inst.schema_version : 0,
         r.attrs ?? missingAttrs(), canonical(inst.sensitive_attributes ?? []), JSON.stringify(inst.dependencies ?? []), r.fp, rev, tx.id,
       );
@@ -1600,8 +1601,8 @@ export class StateDO extends DurableObject<Env> {
       for (const k of Object.keys(merged)) if (!["version", "terraform_version", "serial", "lineage", "outputs", "resources"].includes(k)) delete merged[k];
       for (const [k, v] of Object.entries(pending)) if (!(k in merged)) merged[k] = v;
       merged.serial = Math.max(pending.serial, head?.serial ?? 0) + 1;
-      // A resource's provider and for_each mode are shared by its instances, so taking one instance may change
-      // others: refuse when that would change one this transaction did not take.
+      // A resource's provider configuration and for_each mode are shared by its instances, so taking one instance may
+      // change others: refuse when that would change one this transaction did not take.
       const after = instances(merged);
       const mine = new Set(take);
       const shared: Conflict[] = [];

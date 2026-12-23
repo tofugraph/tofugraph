@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyInstances, diff, edges, encodeState, instanceKey, instances, mergeOutputs, parseState, StateError, type State } from "../../src/lib/tfstate";
+import { applyInstances, diff, edges, encodeState, entryFingerprint, entryProvider, instanceKey, instances, mergeOutputs, parseState, StateError, type State } from "../../src/lib/tfstate";
 
 function state(resources: unknown[], outputs: Record<string, unknown> = {}, serial = 1): string {
   return JSON.stringify({ version: 4, terraform_version: "1.13.11", serial, lineage: "l-1", outputs, resources });
@@ -42,7 +42,16 @@ describe("parseState", () => {
     expect(() => parseState(state([]).replace('"outputs":{}', '"outputs":1e2'))).toThrow("outputs must be an object");
     expect(() => parseState(state([]).replace('"outputs":{}', '"outputs":{"o":1e2}'))).toThrow('output "o" is not an object');
     // As a value, it is kept as written.
-    expect(encodeState(parseState(state([res("a", { n: 1 })]).replace('"n":1', '"n":1e2')))).toContain('"n": 1e2');
+    expect(encodeState(parseState(state([res("a", { n: 1 })]).replace('"n":1', '"n":1e2')))).toContain('"n":1e2');
+  });
+});
+
+describe("encodeState", () => {
+  it("writes a state the way OpenTofu sends it: compact, with <, > and & escaped, and a final newline", () => {
+    const text = state([res("a", { v: "<a href='x'>\u2028 & \"\\u003c\" é" })], { o: { value: "<&>", type: "string" } });
+    const out = encodeState(parseState(text));
+    expect(out).toBe(text.replaceAll("<", "\\u003c").replaceAll(">", "\\u003e").replaceAll("&", "\\u0026").replaceAll("\u2028", "\\u2028") + "\n");
+    expect(JSON.parse(out)).toEqual(JSON.parse(text));
   });
 });
 
@@ -73,6 +82,48 @@ describe("diff", () => {
   });
 });
 
+/** The provider configuration "by" of a provider with for_each, or its instance with that key. */
+const by = (key?: string, alias = "by") => `provider["registry.opentofu.org/hashicorp/null"].${alias}` + (key === undefined ? "" : `["${key}"]`);
+
+/** A resource with for_each whose instances have the given providers, written as OpenTofu does: on each instance when one of them has a key, else on the resource. */
+function each(providers: Record<string, string>, v = "1") {
+  const keyed = Object.values(providers).some((p) => p.endsWith('"]') && p.includes("]."));
+  return {
+    mode: "managed",
+    type: "null_resource",
+    name: "x",
+    ...(keyed ? {} : { provider: Object.values(providers)[0] }),
+    instances: Object.entries(providers).map(([k, p]) => ({ index_key: k, ...(keyed ? { provider: p } : {}), schema_version: 0, attributes: { id: k + v } })),
+  };
+}
+
+const providers = (s: State) => Object.fromEntries([...instances(s)].map(([k, e]) => [k, entryProvider(e)]));
+
+describe("providers", () => {
+  it("are read from the instance, else from the resource", () => {
+    expect(providers(parseState(state([each({ a: by("a"), b: by() }), res("r", {})])))).toEqual({
+      'null_resource.x["a"]': by("a"),
+      'null_resource.x["b"]': by(),
+      "terraform_data.r": 'provider["terraform.io/builtin/terraform"]',
+    });
+    const none = parseState(state([{ ...res("r", {}), provider: undefined }]));
+    expect(providers(none)).toEqual({ "terraform_data.r": "" });
+  });
+
+  it("count as a change when they differ, not when they are only written in the other place", () => {
+    const onResource = parseState(state([each({ a: by() })]));
+    // OpenTofu names the provider of "a" on the instance once another instance of the resource has a keyed one.
+    const onInstance = parseState(state([each({ a: by(), b: by("b") })]));
+    expect(diff(onResource, onInstance)).toEqual([{ key: 'null_resource.x["b"]', action: "create" }]);
+    expect(diff(onInstance, parseState(state([each({ a: by("a"), b: by("b") })])))).toEqual([{ key: 'null_resource.x["a"]', action: "update" }]);
+  });
+
+  it("leave the fingerprint of an instance that names none as stored before", () => {
+    const [e] = instances(parseState(state([res("a", { v: 1 })]))).values();
+    expect(entryFingerprint(e!)).toBe('{"each":null,"instance":{"attributes":{"v":1},"schema_version":0},"provider":"provider[\\"terraform.io/builtin/terraform\\"]"}');
+  });
+});
+
 describe("edges", () => {
   it("follows dependencies between resources", () => {
     const s = parseState(state([res("a", {}), res("b", {}, { dependencies: ["terraform_data.a"] })]));
@@ -100,6 +151,54 @@ describe("merging", () => {
     expect(merged.resources.map((r) => r.name)).toEqual(["a", "b"]);
     expect(merged.resources[1]!.instances).toHaveLength(1);
     expect((merged.resources[1]!.instances[0]!.attributes as { v: string }).v).toBe("ours");
+  });
+
+  /** Whether OpenTofu reads the state: each instance has one provider, and those of a resource differ only in their key. */
+  function readable(s: State): void {
+    for (const r of s.resources) {
+      for (const i of r.instances) expect([r.provider, i.provider].filter((p) => p !== undefined)).toHaveLength(1);
+      expect(new Set(r.instances.map((i) => (i.provider ?? r.provider)!.replace(/(\]\.\w+)\[.*$/, "$1"))).size).toBe(1);
+    }
+  }
+  const [xa, xb, xc] = ["a", "b", "c"].map((k) => `null_resource.x["${k}"]`) as [string, string, string];
+
+  it("merges instances that name their own providers", () => {
+    const theirs = parseState(state([each({ a: by("a"), b: by("b") }, "theirs")]));
+    const ours = parseState(state([each({ a: by("a"), b: by("b"), c: by("c") }, "ours")]));
+    const merged = applyInstances(theirs, ours, [xb, xc]);
+    readable(merged);
+    expect(providers(merged)).toEqual({ [xa]: by("a"), [xb]: by("b"), [xc]: by("c") });
+    expect(merged.resources[0]!.instances.map((i) => (i.attributes as { id: string }).id)).toEqual(["atheirs", "bours", "cours"]);
+  });
+
+  it("merges a resource whose provider is on the resource on one side and on the instances on the other", () => {
+    const onResource = () => parseState(state([each({ a: by(), b: by() })]));
+    const onInstances = () => parseState(state([each({ a: by("a"), b: by("b") })]));
+    for (const [theirs, ours, a, b] of [
+      [onResource(), onInstances(), by(), by("b")],
+      [onInstances(), onResource(), by("a"), by()],
+    ] as const) {
+      const before = encodeState(theirs);
+      const merged = applyInstances(theirs, ours, [xb]);
+      readable(merged);
+      expect(providers(merged)).toEqual({ [xa]: a, [xb]: b });
+      // The states merged are left as they were.
+      expect(encodeState(theirs)).toBe(before);
+      // Taking every instance takes the form too.
+      expect(applyInstances(theirs, ours, [xa, xb]).resources).toEqual(ours.resources);
+    }
+  });
+
+  it("changes the instances left when the resource moves to another provider configuration, which its instances share", () => {
+    const theirs = parseState(state([each({ a: by("a"), b: by("b") })]));
+    for (const p of [by("b", "other"), by(undefined, "other")]) {
+      const merged = applyInstances(theirs, parseState(state([each({ a: p, b: p })])), [xb]);
+      readable(merged);
+      expect(diff(theirs, merged).map((c) => c.key)).toEqual([xa, xb]);
+    }
+    // A key is not part of the configuration, whatever it holds.
+    const odd = parseState(state([each({ a: by('].other[\\"x'), b: by("b") })]));
+    expect(diff(odd, applyInstances(odd, theirs, [xb]))).toEqual([]);
   });
 
   it("merges large states in linear time", () => {

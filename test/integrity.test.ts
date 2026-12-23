@@ -197,6 +197,123 @@ describe("state integrity", () => {
     expect(after.instances.map((i) => i.attributes.input)).toEqual(["x0", "x1b", "x2"]);
   });
 
+  describe("a provider with for_each, which the state names on each instance", () => {
+    const by = (key?: string, alias = "by") => `provider["registry.opentofu.org/hashicorp/null"].${alias}` + (key === undefined ? "" : `["${key}"]`);
+    /** null_resource.x with an instance per entry of xs, its provider on the instances, or on the resource when one is given. */
+    const file = (serial: number, xs: Record<string, string>, provider: ((key: string) => string) | string = by) => ({
+      version: 4,
+      terraform_version: "1.13.11",
+      serial,
+      lineage: "L",
+      outputs: {},
+      resources: [
+        {
+          mode: "managed",
+          type: "null_resource",
+          name: "x",
+          ...(typeof provider === "string" ? { provider } : {}),
+          instances: Object.entries(xs).map(([k, v]) => ({
+            index_key: k,
+            ...(typeof provider === "string" ? {} : { provider: provider(k) }),
+            schema_version: 0,
+            attributes: { id: v },
+          })),
+        },
+      ],
+    });
+    const x = (key: string) => `null_resource.x["${key}"]`;
+    const open = async (state: string, keys: string[]) => {
+      const id = (await call("POST", S(state, "/transactions"), {})).json.id as string;
+      expect((await call("PUT", S(state, `/transactions/${id}/intent`), { addresses: keys.map(x) })).status).toBe(200);
+      return id;
+    };
+    /** The id and provider of each instance in the head, which must name each provider once, as OpenTofu needs. */
+    const read = async (state: string) => {
+      const r = (await call("GET", `/acme/${state}`)).json.resources[0];
+      for (const i of r.instances) expect("provider" in i).toBe(!("provider" in r));
+      return Object.fromEntries(r.instances.map((i: any) => [i.index_key, [i.attributes.id, i.provider ?? r.provider]]));
+    };
+
+    it("is stored as written and found by search", async () => {
+      const first = JSON.stringify(file(1, { a: "a1", b: "b1" }));
+      const w = await call("POST", "/acme/by", first);
+      expect(w.status, w.text).toBe(200);
+      expect((await call("GET", "/acme/by")).text).toBe(first);
+      expect((await call("POST", "/acme/by", file(2, { b: "b2", c: "c1" }))).status).toBe(200);
+
+      const found = async (q: string) => (await call("GET", S("by", `/resources?${q}`))).json.resources.map((r: any) => [r.address, r.provider]);
+      expect(await found("")).toEqual([[x("b"), by("b")], [x("c"), by("c")]]);
+      expect(await found(`provider=${encodeURIComponent(by("c"))}`)).toEqual([[x("c"), by("c")]]);
+      expect(await found(`where=${encodeURIComponent(`provider.startsWith(${JSON.stringify(by())})`)}`)).toHaveLength(2);
+      const summary = await call("GET", "/api/v1/tenants/acme/resources/summary?state=by");
+      expect(summary.json.by_provider).toEqual({ [by("b")]: 1, [by("c")]: 1 });
+      expect((await call("GET", S("by", "/diff?from=1&to=2"))).json.changes).toEqual([
+        { key: x("a"), action: "delete" },
+        { key: x("b"), action: "update" },
+        { key: x("c"), action: "create" },
+      ]);
+    });
+
+    it("is merged instance by instance", async () => {
+      expect((await call("POST", "/acme/by2", file(1, { a: "a1", b: "b1" }))).status).toBe(200);
+      const [t1, t2] = [await open("by2", ["a"]), await open("by2", ["b", "c"])];
+      await write("by2", t1, file(2, { a: "a2", b: "b1" }));
+      await write("by2", t2, file(2, { a: "a1", b: "b2", c: "c1" }));
+      for (const t of [t1, t2]) expect((await commit("by2", t)).status).toBe(200);
+      expect(await read("by2")).toEqual({ a: ["a2", by("a")], b: ["b2", by("b")], c: ["c1", by("c")] });
+    });
+
+    it("is merged when only one side names the provider on the instances", async () => {
+      expect((await call("POST", "/acme/by3", file(1, { a: "a1", b: "b1" }, by()))).status).toBe(200);
+      const [t1, t2, t3] = [await open("by3", ["a"]), await open("by3", ["b"]), await open("by3", ["c"])];
+      // Adding c with a provider that has a key moves the provider of a and b from the resource to them; it stays the same.
+      await write("by3", t3, file(2, { a: "a1", b: "b1", c: "c1" }, (k) => (k === "c" ? by("c") : by())));
+      await write("by3", t1, file(2, { a: "a2", b: "b1" }, by()));
+      await write("by3", t2, file(2, { a: "a1", b: "b2" }, (k) => (k === "b" ? by("b") : by())));
+      for (const t of [t3, t1, t2]) {
+        const c = await commit("by3", t);
+        expect(c.status, c.text).toBe(200);
+      }
+      expect(await read("by3")).toEqual({ a: ["a2", by()], b: ["b2", by("b")], c: ["c1", by("c")] });
+      const changed = async (n: number) => (await call("GET", S("by3", `/diff?from=${n - 1}&to=${n}`))).json.changes.map((c: any) => c.key);
+      expect([await changed(2), await changed(3), await changed(4)]).toEqual([[x("c")], [x("a")], [x("b")]]);
+    });
+
+    it("cannot be moved to another provider configuration while another transaction holds an instance", async () => {
+      expect((await call("POST", "/acme/by4", file(1, { a: "a1", b: "b1" }))).status).toBe(200);
+      const [t1, t2] = [await open("by4", ["a"]), await open("by4", ["b"])];
+      await write("by4", t2, file(2, { a: "a1", b: "b2" }, (k) => by(k, "other")));
+      const c = await commit("by4", t2);
+      expect(c.status, c.text).toBe(409);
+      expect(c.json.conflicts).toEqual([{ address: x("a"), tx_id: t1, reason: "open" }]);
+      expect((await call("POST", S("by4", `/transactions/${t1}/abort`), {})).status).toBe(200);
+      expect((await commit("by4", t2)).status).toBe(200);
+      expect(await read("by4")).toEqual({ a: ["a1", by("a", "other")], b: ["b2", by("b", "other")] });
+    });
+  });
+
+  it("commits a merge that only fits the limit because it is written as compactly as OpenTofu sends it", async () => {
+    // A long list, which takes several times the room, more than the limit, when each value is on an indented line of its own.
+    const wide = Array.from({ length: 700_000 }, () => 1);
+    const big = (serial: number, a: string, b: string) => {
+      const f = stateFile(serial, { a, b });
+      f.resources[0]!.instances[0]!.attributes = { input: a, wide } as never;
+      return f;
+    };
+    expect((await call("POST", "/acme/compact", big(1, "a1", "b1"))).status).toBe(200);
+    const [t1, t2] = [await begin("compact", ["a"]), await begin("compact", ["b"])];
+    await write("compact", t1, big(2, "a2", "b1"));
+    await write("compact", t2, big(2, "a1", "b2 <&>"));
+    for (const t of [t1, t2]) {
+      const c = await commit("compact", t);
+      expect(c.status, c.text).toBe(200);
+    }
+    const merged = await call("GET", "/acme/compact");
+    expect(values(merged.json)).toEqual({ a: "a2", b: "b2 <&>" });
+    expect(merged.text).toContain("b2 \\u003c\\u0026\\u003e");
+    expect(merged.text.length).toBeLessThan(1_500_000);
+  });
+
   it("still refuses two first transactions that created the same instance", async () => {
     const t1 = await begin("same", ["a"]);
     const t2 = await begin("same", null);
