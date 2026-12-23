@@ -120,14 +120,19 @@ export function parseState(text: string): State {
 }
 
 const ESCAPES: Record<string, string> = { "<": "\\u003c", ">": "\\u003e", "&": "\\u0026", "\u2028": "\\u2028", "\u2029": "\\u2029" };
+const NEEDS_ESCAPE = /[<>&\u2028\u2029]/;
+/** Escapes JSON text. Outside strings, JSON has none of these characters. */
+const escapeJson = (json: string): string => json.replace(/[<>&\u2028\u2029]/g, (c) => ESCAPES[c]!);
 
 /**
  * Writes a state the way OpenTofu sends it to a backend: compact, with the characters Go's JSON encoder escapes
  * escaped, and a final newline. So a merged state is as large as the same state written by the next apply.
  */
 export function encodeState(s: State): string {
-  // In JSON, these characters appear only inside strings.
-  return JSON.stringify(s).replace(/[<>&\u2028\u2029]/g, (c) => ESCAPES[c]!) + "\n";
+  // Each string is escaped on its own, so that memory never holds a large state twice.
+  const text = JSON.stringify(s, (_, v: unknown) => (typeof v === "string" && NEEDS_ESCAPE.test(v) ? rawJSON(escapeJson(JSON.stringify(v))) : v));
+  // Only an object's key can still need it.
+  return (NEEDS_ESCAPE.test(text) ? escapeJson(text) : text) + "\n";
 }
 
 /** The resource address, such as module.vpc.aws_subnet.a or data.aws_ami.ubuntu. */

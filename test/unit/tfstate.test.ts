@@ -52,6 +52,9 @@ describe("encodeState", () => {
     const out = encodeState(parseState(text));
     expect(out).toBe(text.replaceAll("<", "\\u003c").replaceAll(">", "\\u003e").replaceAll("&", "\\u0026").replaceAll("\u2028", "\\u2028") + "\n");
     expect(JSON.parse(out)).toEqual(JSON.parse(text));
+    // Also in the names of attributes, beside numbers kept as written.
+    const names = state([res("a", { tags: { "<a&b>": "<1>", n: 1 } })]).replace('"n":1', '"n":1.50');
+    expect(encodeState(parseState(names))).toBe(names.replace("<a&b>", "\\u003ca\\u0026b\\u003e").replace("<1>", "\\u003c1\\u003e") + "\n");
   });
 });
 
@@ -106,6 +109,8 @@ describe("providers", () => {
       'null_resource.x["b"]': by(),
       "terraform_data.r": 'provider["terraform.io/builtin/terraform"]',
     });
+    // OpenTofu warns about a state that names both, and takes the instance's.
+    expect(providers(parseState(state([{ ...each({ a: by("a") }), provider: by() }])))).toEqual({ 'null_resource.x["a"]': by("a") });
     const none = parseState(state([{ ...res("r", {}), provider: undefined }]));
     expect(providers(none)).toEqual({ "terraform_data.r": "" });
   });
