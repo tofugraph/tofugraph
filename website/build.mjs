@@ -198,6 +198,8 @@ page({
 const ids = new Map([...pages].map(([url, p]) => [url, new Set([...p.html.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]))]));
 const broken = [];
 for (const [url, { html }] of pages) {
+  // The content security policy blocks inline styles, so one in a page would silently do nothing.
+  if (/<[^>]*\sstyle="|<style\b/.test(html)) broken.push(`${url} has an inline style`);
   for (const [, href] of html.matchAll(/\shref="([^"]+)"/g)) {
     if (/^(https?:|\/assets\/|\/favicon|\/apple-touch-icon)/.test(href)) continue;
     const [path, hash] = href.split("#");
@@ -206,7 +208,7 @@ for (const [url, { html }] of pages) {
   }
 }
 if (broken.length) {
-  console.error(`Broken links:\n  ${broken.join("\n  ")}`);
+  console.error(`Broken pages:\n  ${broken.join("\n  ")}`);
   process.exit(1);
 }
 

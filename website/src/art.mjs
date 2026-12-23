@@ -31,7 +31,7 @@ function block(at, { col, row, name, pr = "", look = "", lift = 0 }, size) {
   const b = box(at, x, y, SIDE, SIDE, HEIGHT, z);
   const shade = shape([at(x, y), at(x + SIDE, y), at(x + SIDE, y + SIDE), at(x, y + SIDE)]);
   const [cx, cy] = at(x + SIDE / 2, y + SIDE / 2, z + HEIGHT).map(r);
-  const text = name ? `<text style="font-size:${size}px" transform="matrix(.866 .5 -.866 .5 ${cx} ${cy})" text-anchor="middle" dominant-baseline="central">${name}</text>` : "";
+  const text = name ? `<text font-size="${size}" transform="matrix(.866 .5 -.866 .5 ${cx} ${cy})" text-anchor="middle" dominant-baseline="central">${name}</text>` : "";
   return `${lift ? `<path class="shade" d="${shade}"/>` : ""}<g class="${pr && `pr-${pr}`} ${look}">${faces(b)}${text}</g>`;
 }
 

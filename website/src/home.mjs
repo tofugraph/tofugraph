@@ -33,9 +33,9 @@ export const home = () => `
 <section class="band how" id="how">
   <h2>Each run takes only what it changes</h2>
   <ol class="steps">
-    ${step("plan", "Plan", "Your own <code>tofu</code> or <code>terraform</code> makes the plan. Nobody waits for it.")}
+    ${step("plan", "Plan", "Run <code>tofugraph plan</code>. It calls your own <code>tofu</code> or <code>terraform</code>, and nobody waits for it.")}
     ${step("reserve", "Reserve", "The resources in the plan are held for your run. Everything else stays free.")}
-    ${step("apply", "Apply", "Tofugraph checks that the plan still fits the state, then your run applies it.")}
+    ${step("apply", "Apply", "Tofugraph checks that the plan still fits the state, then <code>tofugraph apply</code> applies it.")}
     ${step("commit", "Commit", "Only the changed resources are merged into the latest state.")}
   </ol>
   <p class="more"><a href="/docs/transactions/">How transactions work</a></p>
@@ -65,8 +65,8 @@ export const home = () => `
       <div class="art reach" role="img" aria-label="aws_vpc.main leads to aws_subnet.private, which leads to aws_instance.web">
         <span class="node on">aws_vpc.main</span><span class="node">aws_subnet.private</span><span class="node">aws_instance.web</span>
       </div>
-      <h3>See what a change touches</h3>
-      <p>List everything that depends on a resource before you change it.</p>
+      <h3>Follow the dependencies</h3>
+      <p>Changing the VPC? Get the subnets and servers that hang off it, and how far away each one is.</p>
     </article>
     <article class="wide">
       <div class="art find">
@@ -140,8 +140,8 @@ export const home = () => `
 <section class="band know">
   <h2>Good to know first</h2>
   <dl>
-    <div><dt>Is it ready for production?</dt><dd>It is an early release, v{{version}}, and pull request runs are the newest part. Start with one small state and keep a backup.</dd></div>
-    <div><dt>What does it cost?</dt><dd>Nothing. It is MIT licensed, with no paid edition and no seat limit. It is built to fit Cloudflare's free Workers plan.</dd></div>
+    <div><dt>Is it ready for production?</dt><dd>Not for your most important states yet. It is an early release, v{{version}}. Start with a small, non-production state, keep a backup, and try pull request runs on one repository first.</dd></div>
+    <div><dt>What does it cost?</dt><dd>Tofugraph is free: MIT licensed, with no paid edition and no seat limit. It is built to fit Cloudflare's free Workers plan. Use beyond the free plans of Cloudflare and GitHub is billed by them.</dd></div>
     <div><dt>What if an apply fails half way?</dt><dd>What did change is still committed. If that is not possible, the run stays open with its state until a person decides.</dd></div>
     <div><dt>Can a pull request do harm?</dt><dd>Planning runs code from the branch with your cloud credentials, so limit what they can do. <a href="/docs/pull-requests/#what-a-plan-can-reach">What a plan can reach</a></dd></div>
     <div><dt>How large can a state be?</dt><dd>8 MiB by default. You can raise the limit, within the memory a Worker has.</dd></div>

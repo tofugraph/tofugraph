@@ -94,7 +94,7 @@ html:not(.js) .copy { display: none; }
 .tofu .r { fill: var(--r); stroke: var(--r); }
 .tofu .rim { fill: none; stroke: #fff; stroke-opacity: .55; stroke-width: 2; stroke-linecap: round; }
 .tray text { font-family: var(--text); font-weight: 650; fill: var(--n); }
-.tray .pr-a { --t: #4c7df3; --l: #3463d6; --r: #2a4fb3; --n: #fff; }
+.tray .pr-a { --t: #3463d6; --l: #284fb3; --r: #1f3e90; --n: #fff; }
 .tray .pr-b { --t: #ffae57; --l: #ec8a27; --r: #c96f13; --n: #3a1c00; }
 .tray .pr-a text { font-weight: 700; }
 .shade { fill: #1c3310; fill-opacity: .3; }
@@ -204,7 +204,7 @@ th, td { text-align: left; vertical-align: top; padding: .55rem .9rem .55rem 0; 
 .stop-box.main p { color: var(--field-ink); }
 .from > *::after, .main::after { content: ""; position: absolute; top: 50%; left: calc(100% + .55rem); width: 2.15rem; height: .8rem; translate: 0 -50%; background: linear-gradient(var(--soft), var(--soft)) left / calc(100% - 2px) 2.5px no-repeat; }
 .from > *::before, .main::before { content: ""; position: absolute; top: 50%; left: calc(100% + 1.95rem); width: .6rem; height: .6rem; border: solid var(--soft); border-width: 2.5px 2.5px 0 0; translate: 0 -50%; rotate: 45deg; }
-.swap { display: grid; grid-template-columns: 5fr 7fr; gap: clamp(1.75rem, 4vw, 3.5rem); align-items: center; margin-top: clamp(2.5rem, 5vw, 4.5rem); }
+.swap { display: grid; grid-template-columns: 5fr 8fr; gap: clamp(1.75rem, 4vw, 3rem); align-items: center; margin-top: clamp(2.5rem, 5vw, 4.5rem); }
 .swap h3 { font-size: 1.75rem; }
 .swap p { margin-top: .8rem; }
 
