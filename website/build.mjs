@@ -54,8 +54,9 @@ const pages = new Map();
 function page({ url, title, about, body, kind = "", section = "", index = true }) {
   const full = url === "/" ? title : `${title} · Tofugraph`;
   const nav = [
+    ["/#how", "How it works", false],
+    ["/#features", "Features", false],
     ["/docs/", "Docs", section === "docs"],
-    ["/docs/pull-requests/", "Pull requests", false],
     [REPO, "GitHub", false],
   ];
   const html = `<!doctype html>
@@ -76,7 +77,7 @@ ${index ? `<link rel="canonical" href="${SITE}${url}">` : `<meta name="robots" c
 <meta property="og:image" content="${SITE}/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Tofugraph: one shared state, parallel runs">
+<meta property="og:image:alt" content="Tofugraph: lock the resource, not the whole state">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
@@ -90,8 +91,9 @@ ${index ? `<link rel="canonical" href="${SITE}${url}">` : `<meta name="robots" c
 <header class="top band">
   <a class="brand" href="/">${MARK}Tofugraph</a>
   <nav aria-label="Main">${nav.map(([href, text, on]) => `<a href="${href}"${on ? ' aria-current="true"' : ""}>${text}</a>`).join("")}</nav>
+  <a class="button small" href="/#start">Get started</a>
 </header>
-<main id="main">${body.replaceAll("{{version}}", version)}</main>
+<main id="main">${body.replaceAll("{{version}}", version).replaceAll("{{mark}}", MARK)}</main>
 <footer class="foot band">
   <div class="foot-cols">
     <div><a class="brand" href="/">${MARK}Tofugraph</a><p>A state server for OpenTofu and Terraform, on Cloudflare Workers.</p></div>
