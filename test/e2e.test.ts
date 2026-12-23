@@ -289,6 +289,58 @@ for (const { name, bin } of BINARIES) {
   });
 }
 
+const TOFU = BINARIES[0]!.bin;
+
+describe.skipIf(!TOFU)("tofu with for_each on a provider", () => {
+  const tf = TOFU!;
+  const config = (a: string, b: string, keys = '"a", "b"') => `
+terraform {
+  backend "http" {}
+}
+provider "terraform" {
+  alias    = "by"
+  for_each = toset(["a", "b", "c"])
+}
+locals {
+  input = { a = "${a}", b = "${b}", c = "<c> & co" }
+}
+resource "terraform_data" "x" {
+  for_each = toset([${keys}])
+  provider = terraform.by[each.key]
+  input    = local.input[each.key]
+}
+`;
+
+  it("applies plans of different instances side by side, and reads what the server merged", async () => {
+    const state = "tofu-by";
+    const cli = { TOFUGRAPH_URL: url, TOFUGRAPH_API_KEY: keys.applier!, TF_CMD: tf };
+    const at = async (cfg: string) => {
+      const w = await workdir(tf, state);
+      writeFileSync(join(w.dir, "main.tf"), cfg);
+      ok(await run(tf, ["init", "-input=false"], w.dir, w.env));
+      return w;
+    };
+    const first = await at(config("a1", "b1"));
+    ok(await run(tf, ["apply", "-auto-approve", "-input=false"], first.dir, first.env));
+
+    const one = await at(config("a2", "b1"));
+    const two = await at(config("a1", "b2", '"a", "b", "c"'));
+    for (const w of [one, two]) ok(await run(process.execPath, [CLI, "plan", "--state", `acme/${state}`, "--out", "p.tfplan"], w.dir, cli));
+    for (const w of [two, one]) ok(await run(process.execPath, [CLI, "apply", "p.tfplan"], w.dir, cli));
+
+    const merged = await at(config("a2", "b2", '"a", "b", "c"'));
+    const plan = await run(tf, ["plan", "-detailed-exitcode", "-input=false"], merged.dir, merged.env);
+    expect(plan.code, plan.stdout + plan.stderr).toBe(0);
+
+    // The merged state is written the way OpenTofu writes it: the next apply sends no more bytes than the server merged.
+    const sizes = async () => (await api<{ revisions: { size: number }[] }>("GET", `/api/v1/states/acme/${state}/default/revisions`, keys.viewer!)).body.revisions.map((r) => r.size);
+    writeFileSync(join(merged.dir, "main.tf"), config("a3", "b2", '"a", "b", "c"'));
+    ok(await run(tf, ["apply", "-auto-approve", "-input=false"], merged.dir, merged.env));
+    const [next, last] = await sizes();
+    expect(next).toBe(last);
+  });
+});
+
 describe("api", () => {
   it("searches across a tenant with CEL", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tofugraph-e2e-"));

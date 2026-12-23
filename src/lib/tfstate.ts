@@ -24,6 +24,8 @@ export interface Instance {
   index_key?: Json;
   status?: string;
   deposed?: string;
+  /** Set instead of the resource's when the provider has for_each: see entryProvider. */
+  provider?: string;
   schema_version?: number;
   attributes?: Json;
   sensitive_attributes?: Json;
@@ -38,7 +40,7 @@ export interface Resource {
   type: string;
   name: string;
   each?: string;
-  provider: string;
+  provider?: string;
   instances: Instance[];
   [k: string]: unknown;
 }
@@ -117,9 +119,20 @@ export function parseState(text: string): State {
   return state;
 }
 
-/** Writes a state the way OpenTofu and Terraform do: two-space indent and a final newline. */
+const ESCAPES: Record<string, string> = { "<": "\\u003c", ">": "\\u003e", "&": "\\u0026", "\u2028": "\\u2028", "\u2029": "\\u2029" };
+const NEEDS_ESCAPE = /[<>&\u2028\u2029]/;
+/** Escapes JSON text. Outside strings, JSON has none of these characters. */
+const escapeJson = (json: string): string => json.replace(/[<>&\u2028\u2029]/g, (c) => ESCAPES[c]!);
+
+/**
+ * Writes a state the way OpenTofu sends it to a backend: compact, with the characters Go's JSON encoder escapes
+ * escaped, and a final newline. So a merged state is as large as the same state written by the next apply.
+ */
 export function encodeState(s: State): string {
-  return JSON.stringify(s, null, 2) + "\n";
+  // Each string is escaped on its own, so that memory never holds a large state twice.
+  const text = JSON.stringify(s, (_, v: unknown) => (typeof v === "string" && NEEDS_ESCAPE.test(v) ? rawJSON(escapeJson(JSON.stringify(v))) : v));
+  // Only an object's key can still need it.
+  return (NEEDS_ESCAPE.test(text) ? escapeJson(text) : text) + "\n";
 }
 
 /** The resource address, such as module.vpc.aws_subnet.a or data.aws_ami.ubuntu. */
@@ -172,9 +185,24 @@ export function canonical(v: Json | undefined): string {
   return "{" + keys.map((k) => JSON.stringify(k) + ":" + canonical((v as JsonObject)[k])).join(",") + "}";
 }
 
-/** The canonical text of an instance together with the resource fields that belong to it. */
+/**
+ * The provider of an instance, or "" when the state names none. OpenTofu writes it on the resource, unless the
+ * provider has for_each: then it is on each instance, with the provider's instance key at its end, and not on the resource.
+ */
+export function entryProvider(e: Entry): string {
+  for (const p of [e.instance.provider, e.resource.provider]) if (typeof p === "string" && p !== "") return p;
+  return "";
+}
+
+/** The provider configuration an entryProvider belongs to: the same without the instance key. */
+function providerConfig(provider: string): string {
+  return /^((?:module\.[^."[\]]+\.)*provider\["[^"]*"\](?:\.[^."[\]]+)?)\[/.exec(provider)?.[1] ?? provider;
+}
+
+/** The canonical text of an instance together with the resource fields that belong to it. Where the provider is written makes no difference. */
 export function entryFingerprint(e: Entry): string {
-  return canonical({ provider: e.resource.provider, each: e.resource.each ?? null, instance: e.instance as Json });
+  const { provider: _, ...instance } = e.instance;
+  return canonical({ provider: entryProvider(e), each: e.resource.each ?? null, instance: instance as Json });
 }
 
 export type Action = "create" | "update" | "delete";
@@ -244,6 +272,7 @@ export function applyInstances(dst: State | null, src: State, keys: string[]): S
     const a = resourceAddress(r);
     if (!byAddress.has(a)) byAddress.set(a, r);
   }
+  const taken = new Map<Resource, Entry[]>();
   for (const key of wanted) {
     const e = srcEntries.get(key);
     if (!e) continue;
@@ -252,16 +281,36 @@ export function applyInstances(dst: State | null, src: State, keys: string[]): S
       r = { ...e.resource, instances: [] };
       out.resources.push(r);
       byAddress.set(resourceAddress(r), r);
-    } else {
-      // Resource-level fields follow the newest written version.
-      r.provider = e.resource.provider;
-      if (e.resource.each === undefined) delete r.each;
-      else r.each = e.resource.each;
     }
-    r.instances.push(e.instance);
+    const entries = taken.get(r);
+    if (entries) entries.push(e);
+    else taken.set(r, [e]);
   }
+  for (const [r, entries] of taken) addInstances(r, entries);
   out.resources = out.resources.filter((r) => r.instances.length > 0);
   return out;
+}
+
+/** Adds instances of another version of a resource to r. Resource-level fields follow that version, so they may change for the instances r has. */
+function addInstances(r: Resource, taken: Entry[]): void {
+  const from = taken[taken.length - 1]!;
+  if (from.resource.each === undefined) delete r.each;
+  else r.each = from.resource.each;
+  const named = (i: Instance) => i.provider !== undefined;
+  if (!r.instances.some(named) && !taken.some((e) => named(e.instance))) {
+    r.provider = from.resource.provider;
+    r.instances = [...r.instances, ...taken.map((e) => e.instance)];
+    return;
+  }
+  // OpenTofu refuses a state in which only some of a resource's instances have a provider, or in which their providers
+  // differ in more than the key: each instance names its own here, and one left with another configuration takes the new one.
+  const config = providerConfig(entryProvider(from));
+  const left = r.instances.map((instance) => {
+    const provider = entryProvider({ resource: r, instance });
+    return { ...instance, provider: providerConfig(provider) === config ? provider : config };
+  });
+  delete r.provider;
+  r.instances = [...left, ...taken.map((e) => ({ ...e.instance, provider: entryProvider(e) }))];
 }
 
 /**

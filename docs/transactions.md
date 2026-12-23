@@ -153,7 +153,9 @@ changed instance into the latest revision:
   transaction reserved them. Then the current version is kept, and one
   warning for each of the two cases, listing the first of those instances,
   is logged on the transaction.
-- A resource's provider and `for_each` mode belong to all its instances.
+- A resource's provider configuration and `for_each` mode belong to all its
+  instances. Only the key of a provider with `for_each`, such as `["eu"]` in
+  `aws.by_region["eu"]`, belongs to a single instance and is merged with it.
   When taking the transaction's instances would change them for an instance
   the transaction did not take, the commit is refused with 409 and those
   instances are listed as conflicts: plan the resource's instances together,
