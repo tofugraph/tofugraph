@@ -133,6 +133,9 @@ describe("a plan that needs a confirmation", () => {
     for (const text of ["acme/infra", "#2", "s2", "app", "Changes 1", "Confirm app with a passkey", `run ${plan.id}`, `${gh.url}/acme/infra/pull/2/files`]) expect(page.html).toContain(text);
     expect(await confirm(link)).toMatchObject({ status: 200, body: { done: expect.stringContaining("tofugraph apply") } });
     await pr.commented(2, "confirmed with passkey ` laptop ` on 20");
+    // The refusal is over, and the comment says what to do next.
+    expect(gh.comment(2)).not.toContain("refused");
+    expect(gh.comment(2)).toContain("Comment `tofugraph apply` to apply these plans");
     expect(status("s2")).toMatchObject({ state: "pending", description: "1 waiting for tofugraph apply" });
     expect((await audit())[0]).toMatchObject({ action: "pull.confirm", actor: expect.stringMatching(/^passkey laptop \(.+\)$/), target: "acme/infra#2", detail: expect.stringContaining(plan.tx) });
     // Confirming applied nothing, and there is nothing left to confirm.
@@ -145,6 +148,18 @@ describe("a plan that needs a confirmation", () => {
     expect(claimed.body.run.tx_id).toBe(plan.tx);
     await h.api("POST", `/api/v1/tenants/acme/runs/${claimed.id}/report`, claimed.body.token, { ok: false, error: "stopped by the test" });
     await close(2);
+  });
+
+  it("keeps the other reasons an apply was refused for", async () => {
+    await pr.opened(16, "s16");
+    gh.pulls.get(16)!.mergeable = false;
+    await pr.say(16, "tofugraph apply");
+    await pr.commented(16, "refused: The pull request has merge conflicts. These plans are not confirmed with a passkey: app.");
+    expect((await confirm(await pr.linkOf(16))).status).toBe(200);
+    await pr.commented(16, "confirmed with passkey");
+    expect(gh.comment(16)).toContain("refused: The pull request has merge conflicts.\n");
+    expect(gh.comment(16)).not.toContain("not confirmed");
+    await close(16);
   });
 
   it("is refused by every check of the browser's answer", async () => {

@@ -372,7 +372,7 @@ export function statuses(c: CommentInput): Record<"tofugraph/plan" | "tofugraph/
   else if (plans.some((r) => !r || r.status === "failed" || r.status === "cancelled")) {
     const n = plans.filter((r) => r?.status === "failed").length;
     plan = n ? { state: "failure", description: `${n} of ${plans.length} plans failed` } : { state: "pending", description: "some projects are not planned" };
-  } else if (plans.some((r) => r!.status !== "succeeded")) plan = { state: "pending", description: `planning ${plans.length} projects` };
+  } else if (plans.some((r) => r!.status !== "succeeded")) plan = { state: "pending", description: `planning ${plans.length} ${plans.length === 1 ? "project" : "projects"}` };
   else {
     const changed = c.projects.filter(hasChanges).length;
     plan = { state: "success", description: `${plans.length} planned, ${changed} with changes` };

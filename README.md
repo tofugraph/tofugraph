@@ -154,8 +154,12 @@ tofugraph states diff --state acme/network --from 41 --to 42
 Sensitive values recorded in the state are shown as `(sensitive)` unless an
 applier passes `--show-sensitive`. This keeps them off screens and logs; it
 does not keep them from a key that can read the state, since the state file
-itself holds them. Every command has `--json`. The HTTP API
-behind these commands is described in [docs/api.md](docs/api.md).
+itself holds them.
+
+These commands take `--json`, and so do the others that print tables or
+text. Commands that always print JSON, such as `tofugraph tx show`, have no
+such option. The HTTP API behind them is described in
+[docs/api.md](docs/api.md).
 
 ## Retention
 

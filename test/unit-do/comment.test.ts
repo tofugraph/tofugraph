@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 import { parseCommand } from "../../src/lib/orch/commands";
-import { migrateOrchestration } from "../../src/do/orchestrator";
+import { migrateOrchestration, withoutConfirmationRefusal } from "../../src/do/orchestrator";
 import { addPull, json, orchDb, sqlStorage } from "./orchdb";
 
 const project = (name: string) => ({ name, dir: `infra/${name}`, state: name, workspace: "default", when_modified: ["**/*.tf"], autoplan: true, var_files: [] });
@@ -34,6 +34,26 @@ describe("tofugraph plan", () => {
     await t.o.comment(1, { full_name: "acme/infra", id: 1 }, 6, "alice", parseCommand("tofugraph plan"));
     // The head's autoplan, as its push's event would start it, then the comment's plan.
     expect(planned).toEqual(["db", "db"]);
+  });
+});
+
+describe("the note of a refused apply, once its plans are confirmed", () => {
+  const refused = "@alice: `tofugraph apply` refused:";
+  const unconfirmed = "These plans are not confirmed with a passkey: app, db. Confirm them on the page linked in this comment.";
+  const none = "Applies need a passkey confirmation, and no passkey is registered for this tenant; someone with the root key registers one with `tofugraph passkeys add`.";
+
+  it("loses the missing confirmation, and goes when that was the only reason", () => {
+    for (const why of [unconfirmed, none]) {
+      expect(withoutConfirmationRefusal(`${refused} ${why}`)).toBeNull();
+      expect(withoutConfirmationRefusal(`${refused} The pull request has merge conflicts. ${why}`)).toBe(`${refused} The pull request has merge conflicts.`);
+    }
+  });
+
+  it("stays as it is when it says anything else", () => {
+    expect(withoutConfirmationRefusal(null)).toBeNull();
+    for (const note of [`${refused} there is nothing to apply.`, "@alice discarded this pull request's plans.", `Nothing was applied on merge: ${unconfirmed}`]) {
+      expect(withoutConfirmationRefusal(note)).toBe(note);
+    }
   });
 });
 
