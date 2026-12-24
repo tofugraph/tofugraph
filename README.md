@@ -191,11 +191,11 @@ To bring back a state deleted by mistake, export its newest revision with
 such as an apply, which would start from an empty state.
 
 If something has, find the last revision from before the delete with
-`tofugraph tx list`: the delete is the committed row with no revision, and
-its base revision is the one to export. Import it with `--force`. That
-replaces what was written since, so the state no longer has the resources
-that an apply created in between: import them with `tofu import`, or remove
-them where they run.
+`tofugraph tx list --json`: the delete is the transaction whose `kind` is
+`delete`, the newest one if there are several, and its `base_revision` is the
+one to export. Import it with `--force`. That replaces what was written
+since, so the state no longer has the resources that an apply created in
+between: import them with `tofu import`, or remove them where they run.
 
 `retention set --tenant` replaces the tenant's policy with the options
 given. `retention set --state` overrides only the options given; the others
