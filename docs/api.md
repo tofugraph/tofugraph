@@ -160,7 +160,8 @@ then discard it. Discarded state
 stays readable for 30 days; after that the state endpoint answers 410. Such
 a transaction never expires either: once its time is up it is kept open,
 with its reservations, and its `attention` field says why. A finished
-transaction's record is removed 400 days after it ended.
+transaction's record is removed 400 days after it ended; the record of a
+state's delete also stays while the revision it ended is kept.
 
 ### Audit log
 

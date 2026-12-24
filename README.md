@@ -188,9 +188,14 @@ holds at least until it is committed or discarded.
 To bring back a state deleted by mistake, export its newest revision with
 `tofugraph states export --revision` and import that file with
 `tofugraph states import`. Do it before anything else writes to the state,
-such as an apply, which would start from an empty state. If something has,
-export the last revision from before the delete, and import it with
-`--force`, which replaces what was written since.
+such as an apply, which would start from an empty state.
+
+If something has, find the last revision from before the delete with
+`tofugraph tx list`: the delete is the committed row with no revision, and
+its base revision is the one to export. Import it with `--force`. That
+replaces what was written since, so the state no longer has the resources
+that an apply created in between: import them with `tofu import`, or remove
+them where they run.
 
 `retention set --tenant` replaces the tenant's policy with the options
 given. `retention set --state` overrides only the options given; the others
