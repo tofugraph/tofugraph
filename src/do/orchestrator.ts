@@ -3131,7 +3131,8 @@ export class Orchestrator {
    * Whether the head of pull has the commit that each of these pull requests of its repository applied, or that pull
    * request's merge, by number; one that GitHub did not say it of is left out. It makes MAX_OVER_REQUESTS requests at
    * most, first for those that are not merged. Of those merged into one branch, a head that has the merge of one has
-   * the merges before it too, so a branch that is up to date takes one request however many there are.
+   * the merges before it too, so a branch that is up to date takes one request however many there are. That does not
+   * hold for one merged by a push, whose merge may be its own head: a branch made from it has that without the others.
    */
   private async hasApplied(pull: PullRow, applied: { number: number; sha: string }[]): Promise<Map<number, boolean>> {
     const out = new Map<number, boolean>();
@@ -3155,14 +3156,14 @@ export class Orchestrator {
     };
 
     /** Those that are merged, by the branch they were merged into. */
-    const merged = new Map<string, { number: number; sha: string; had?: boolean | null; merge: string; at: string }[]>();
-    const isMerged = (a: { number: number; sha: string; had?: boolean | null }, base: string, merge: string, at: string) =>
-      void merged.set(base, [...(merged.get(base) ?? []), { ...a, merge, at }]);
+    const merged = new Map<string, { number: number; sha: string; had?: boolean | null; merge: string; at: string; own: boolean }[]>();
+    const isMerged = (a: { number: number; sha: string; had?: boolean | null }, base: string, head: string, merge: string, at: string) =>
+      void merged.set(base, [...(merged.get(base) ?? []), { ...a, merge, at, own: merge === head }]);
     const rows = applied.map((a) => ({ a, row: this.pull(pull.repo, a.number) }));
     const open = rows.filter(({ row }) => row?.state !== "merged");
     for (const { a, row } of [...open, ...rows.filter((x) => !open.includes(x))]) {
       if (row?.merged_sha && row.merged_at) {
-        isMerged(a, row.base_ref, row.merged_sha, row.merged_at);
+        isMerged(a, row.base_ref, row.head_sha, row.merged_sha, row.merged_at);
         continue;
       }
       // One recorded as merged is not asked for its own commit first: after a squash, only its merge is in the branch.
@@ -3175,7 +3176,7 @@ export class Orchestrator {
       if (pr?.merged && pr.merge_commit_sha && pr.merged_at) {
         // Kept, so that it is asked once: it was merged before the server recorded this, or its event did not arrive.
         this.sql.exec("UPDATE pulls SET merged_sha = ?, merged_at = ? WHERE repo = ? AND number = ?", pr.merge_commit_sha, pr.merged_at, pull.repo, a.number);
-        isMerged({ ...a, had }, pr.base.ref, pr.merge_commit_sha, pr.merged_at);
+        isMerged({ ...a, had }, pr.base.ref, pr.head.sha, pr.merge_commit_sha, pr.merged_at);
       } else if (pr && !pr.merged && had === false) out.set(a.number, false);
     }
 
@@ -3189,7 +3190,7 @@ export class Orchestrator {
           continue;
         }
         const merge = await contains(m.merge);
-        if (merge) since ??= m.at;
+        if (merge && !m.own) since ??= m.at;
         // A branch made from that pull request's branch has its commit without its merge.
         const had = merge || (m.had !== undefined ? m.had : await contains(m.sha));
         if (had) out.set(m.number, true);

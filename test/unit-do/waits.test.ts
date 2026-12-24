@@ -3,6 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 import { GitHubError } from "../../src/lib/github";
+import { slimPayload } from "../../src/lib/orch/events";
 import { overNotices } from "../../src/ui";
 import { addPull, addRun, json, orchDb, pullRow, type OrchDb } from "./orchdb";
 
@@ -340,6 +341,28 @@ describe("what a plan changes that others applied", () => {
     expect(asked).toEqual(["m4", "s4", "m3", "m2", "s2"]);
   });
 
+  it("takes nothing from a merge that is the pull request's own head, as a push may make it", async () => {
+    const t = setUp(1);
+    for (const n of [2, 3, 4]) {
+      applied(t, n);
+      merged(t, n);
+    }
+    t.db.exec("UPDATE pulls SET merged_sha = head_sha WHERE number = 4");
+    // The branch was made from pull request 4's, which does not have 3.
+    const asked = github(t, ["s4", "m2"]);
+    expect(await told(t, [4, 3, 2].map((n) => change(`T${n}`, "x.a")))).toEqual(["3"]);
+    expect(asked).toEqual(["s4", "m3", "s3", "m2"]);
+    // The same when GitHub is asked for the merge.
+    t.db.exec("UPDATE pulls SET merged_sha = NULL WHERE number = 4");
+    github(t, ["s4", "m2"], { 4: { merged: true, merge_commit_sha: "s4", merged_at: day(4), head: { sha: "s4" }, base: { ref: "main" } } });
+    expect(await told(t, [4, 3, 2].map((n) => change(`T${n}`, "x.a")))).toEqual(["3"]);
+  });
+
+  it("keeps when a merge was made from its delivery", () => {
+    const pr = { number: 2, state: "closed", merged: true, merge_commit_sha: "m2", merged_at: day(2), body: "long" };
+    expect(slimPayload({ action: "closed", pull_request: pr }).pull_request).toMatchObject({ merged: true, merge_commit_sha: "m2", merged_at: day(2) });
+  });
+
   it("reads a merge that was not recorded once", async () => {
     const t = setUp(1, 3);
     // Pull request 2 was merged before merges were recorded, and the event of 3's merge did not arrive.
@@ -347,7 +370,7 @@ describe("what a plan changes that others applied", () => {
     merged(t, 2);
     t.db.exec("UPDATE pulls SET merged_sha = NULL, merged_at = NULL WHERE number = 2");
     applied(t, 3);
-    const pr = (n: number) => ({ merged: true, merge_commit_sha: `m${n}`, merged_at: day(n), base: { ref: "main" } });
+    const pr = (n: number) => ({ merged: true, merge_commit_sha: `m${n}`, merged_at: day(n), head: { sha: `s${n}` }, base: { ref: "main" } });
     const asked = github(t, ["m2", "m3"], { 2: pr(2), 3: pr(3) });
     const changes = [change("T2", "x.a"), change("T3", "x.b")];
     expect(await told(t, changes)).toEqual([]);

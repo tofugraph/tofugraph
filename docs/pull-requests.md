@@ -405,7 +405,9 @@ So:
   may undo them. This is so while the other pull request is applied and not
   merged, and after its merge until the branch has the merge. It is a
   warning and refuses nothing. It is worked out when the plan is made: after
-  merging the default branch into yours, the new plan says it no more.
+  merging the default branch into yours, the new plan says it no more. A
+  merge that was taken off its branch again, by a reset or a force push,
+  still counts as merged.
 - **Apply:** the runner downloads the saved plan, applies it, and commits
   the transaction, which merges the changed instances into the latest state.
 - **Merged:** with `apply: on_merge`, the plans made at the merged commit
