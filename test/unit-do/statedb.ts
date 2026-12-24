@@ -20,6 +20,8 @@ vi.mock("cloudflare:workers", () => ({
 /** What the test answers for the tenant the state object calls. */
 export interface FakeTenant {
   legacyApplyRun: (state: string, workspace: string, tx: string) => Promise<string | null>;
+  /** Is told that reservations a plan waits for were released. */
+  reservationsReleased?: (state: string, workspace: string) => Promise<void>;
   /** The tenant's retention policy; none when left out. */
   retention?: RetentionPolicy;
 }
@@ -70,6 +72,7 @@ export async function stateDb(tenant: FakeTenant): Promise<StateDb> {
         legacyApplyRun: (s: string, w: string, t: string) => tenant.legacyApplyRun(s, w, t),
         stateChanged: async () => undefined,
         txResolved: async () => undefined,
+        reservationsReleased: async (s: string, w: string) => tenant.reservationsReleased?.(s, w),
         retention: async () => tenant.retention ?? {},
         recordAudits: async () => undefined,
       }),

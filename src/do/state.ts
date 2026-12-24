@@ -213,6 +213,11 @@ const ADDED_COLUMNS: [string, string, string][] = [
   ["transactions", "write_pending", "INTEGER NOT NULL DEFAULT 0"],
   ["transactions", "intent_plan", "TEXT"],
   ["transactions", "recovery_key", "BLOB"],
+  // The JSON list of the instances a pull request's plan would change, when others had reserved or changed some of them.
+  ["transactions", "refused_intent", "TEXT"],
+  // While the tenant is to be told when a reservation is released, since that plan waits for one: this state's
+  // reference, as the tenant gave it when it asked (see blockers).
+  ["transactions", "waiting", "TEXT"],
   ["transactions", "legacy_wait", "INTEGER"],
 ];
 
@@ -239,8 +244,27 @@ export const DISCARDED_STATE_DAYS = 30;
 const ORCHESTRATOR = "tofugraph";
 /** How soon sending the audit outbox is tried again after it failed. */
 const AUDIT_RETRY = 60_000;
-/** How many times the tenant is told about a resolved transaction before giving up. */
+/** How many times the tenant is told about a resolved transaction, or a released reservation, before giving up. */
 const NOTIFY_TRIES = 30;
+/** The row of tx_notify that tells the tenant that reservations were released, however many were. */
+const RELEASED = "released";
+
+/** Another open transaction that reserved instances a refused plan would change. */
+export interface Blocker {
+  tx_id: string;
+  label: string | null;
+  /** The first of those instances, and how many there are. */
+  address: string;
+  count: number;
+}
+
+/** A committed transaction that was the last to change instances a frozen plan would change. */
+export interface LastChange {
+  tx_id: string;
+  /** The first of those instances, and how many there are. */
+  address: string;
+  count: number;
+}
 
 export interface Prepared {
   text: string;
@@ -273,6 +297,7 @@ export class StateDO extends DurableObject<Env> {
           added.add(`${table}.${col}`);
         }
       }
+      this.sql.exec("CREATE INDEX IF NOT EXISTS transactions_waiting ON transactions (id) WHERE waiting IS NOT NULL");
       // Before applies were marked, an open transaction that holds state may hold what an apply wrote:
       // it is kept for a person to commit or discard, never aborted on its own.
       if (added.has("transactions.apply_started_at")) {
@@ -539,6 +564,7 @@ export class StateDO extends DurableObject<Env> {
       this.putMeta({ ...m, deleted: true, resources: 0, instances: 0, updated_at: now, revision: m.revision, generation: (m.generation ?? 0) + 1 });
       this.outbox(ref, c, "state.delete", "");
     });
+    this.released();
     this.afterWrite();
     return new Response(null, { status: 200 });
   }
@@ -1064,7 +1090,27 @@ export class StateDO extends DurableObject<Env> {
     if (planSha !== undefined && planSha !== null && !(typeof planSha === "string" && /^[0-9a-f]{64}$/.test(planSha))) {
       throw new HttpError(400, "plan_sha256 must be 64 lowercase hexadecimal digits");
     }
+    const addrs = [...new Set(keys.map(keyAddress))].sort();
+    try {
+      return this.reserve(id, addrs, c, planSha);
+    } catch (e) {
+      // Kept for a pull request's run, whose plan is made again once these instances are free (see blockers).
+      if (e instanceof ConflictError && c.boundTx === id) {
+        try {
+          this.sql.exec("UPDATE transactions SET refused_intent = ? WHERE id = ?", JSON.stringify(addrs), id);
+        } catch (err) {
+          // As when it does not fit in a row: the refusal is still what the caller is told.
+          console.error("keeping the refused changes of transaction", id, err);
+        }
+      }
+      throw e;
+    }
+  }
+
+  /** Reserves the instances at addrs for transaction id, in place of those it had reserved. */
+  private reserve(id: string, addrs: string[], c: Caller, planSha: unknown): TxRow {
     let t!: TxRow;
+    let had: string | null = null;
     this.ctx.storage.transactionSync(() => {
       t = this.openTx(id);
       this.mayUse(t, c, true);
@@ -1072,7 +1118,6 @@ export class StateDO extends DurableObject<Env> {
       this.sameGeneration(t, "plan again in a new transaction");
       const committed = this.committedSince(t.base_revision);
       const conflicts: Conflict[] = [];
-      const addrs = [...new Set(keys.map(keyAddress))].sort();
       for (const a of addrs) {
         const c = committed.get(a);
         if (c) {
@@ -1086,6 +1131,8 @@ export class StateDO extends DurableObject<Env> {
         if (r && r.tx_id !== id) conflicts.push({ address: a, tx_id: r.tx_id, reason: "open" });
       }
       if (conflicts.length) throw new ConflictError("the plan changes resources that other transactions changed or reserved", this.labelled(conflicts));
+      had = t.intent;
+      this.sql.exec("UPDATE transactions SET refused_intent = NULL WHERE id = ? AND refused_intent IS NOT NULL", id);
       this.sql.exec("DELETE FROM reservations WHERE tx_id = ?", id);
       // What is left on these addresses belongs to transactions from before a delete.
       for (const a of addrs) this.sql.exec("INSERT INTO reservations (address, tx_id) VALUES (?, ?) ON CONFLICT (address) DO UPDATE SET tx_id = excluded.tx_id", a, id);
@@ -1095,7 +1142,43 @@ export class StateDO extends DurableObject<Env> {
       this.putTx(t);
       this.sql.exec("UPDATE transactions SET intent_plan = ? WHERE id = ?", t.intent_plan, id);
     });
+    if (had !== null && had !== t.intent) this.released();
     return t;
+  }
+
+  /**
+   * What the plan of transaction id waits for: null when it was not refused because of other transactions, else the
+   * open ones that reserve what it would change now, which may be none. While there are some, the tenant is told once
+   * when any reservation is released, and asks again.
+   */
+  private blockers(id: string, ref: StateRef): Blocker[] | null {
+    const row = this.sql.exec<{ label: string | null; refused_intent: string | null }>("SELECT label, refused_intent FROM transactions WHERE id = ?", id).toArray()[0];
+    if (!row) throw new HttpError(404, "no such transaction");
+    if (row.refused_intent === null) return null;
+    const reserved = this.reservedByOthers(id);
+    const by = new Map<string, Blocker>();
+    for (const address of JSON.parse(row.refused_intent) as string[]) {
+      const tx = reserved.get(address);
+      if (!tx) continue;
+      const b = by.get(tx);
+      if (b) b.count++;
+      else by.set(tx, { tx_id: tx, label: this.getTx(tx).label, address, count: 1 });
+    }
+    this.sql.exec("UPDATE transactions SET waiting = ? WHERE id = ?", by.size ? JSON.stringify(ref) : null, id);
+    return [...by.values()];
+  }
+
+  /**
+   * Tells the tenant that reservations were released, if a plan waits for any. Call it in the same step as the
+   * release, so that both are stored together.
+   */
+  private released(): void {
+    const row = this.sql.exec<{ waiting: string }>("SELECT waiting FROM transactions WHERE waiting IS NOT NULL LIMIT 1").toArray()[0];
+    if (!row) return;
+    // Told once: a plan that still waits then is asked about again, which marks it anew.
+    this.sql.exec("UPDATE transactions SET waiting = NULL WHERE waiting IS NOT NULL");
+    this.tell(RELEASED, JSON.parse(row.waiting) as StateRef);
+    this.ensureAlarm();
   }
 
   /** Adds the other transactions' labels to conflicts. */
@@ -1540,6 +1623,7 @@ export class StateDO extends DurableObject<Env> {
         Object.assign(t, now);
       });
       this.resolved(t, ref);
+      this.released();
       return t;
     }
     const pending = parseState(pendingRaw);
@@ -1658,6 +1742,7 @@ export class StateDO extends DurableObject<Env> {
     this.afterWrite();
     const done = this.getTx(id);
     this.resolved(done, ref);
+    this.released();
     return done;
   }
 
@@ -1699,6 +1784,7 @@ export class StateDO extends DurableObject<Env> {
       if (audit !== null && c && ref) this.outbox(ref, c, "tx.abort", audit);
     });
     if (ref) this.resolved(t, ref);
+    this.released();
     return t;
   }
 
@@ -1707,28 +1793,35 @@ export class StateDO extends DurableObject<Env> {
    * discarded, so that the pull request that lists it is updated.
    */
   private resolved(t: TxRow, ref: StateRef): void {
-    if (t.apply_started_at === null) return;
-    // Kept until the tenant has it, so that a failed call is made again from the alarm.
-    this.sql.exec(
-      "INSERT INTO tx_notify (tx_id, ref, tries, next_at) VALUES (?, ?, 0, ?) ON CONFLICT (tx_id) DO UPDATE SET ref = excluded.ref, tries = 0, next_at = excluded.next_at",
-      t.id, JSON.stringify({ tenant: ref.tenant, state: ref.state, workspace: ref.workspace }), Date.now(),
-    );
-    this.ctx.waitUntil(this.notify(t.id));
+    if (t.apply_started_at !== null) this.tell(t.id, ref);
   }
 
-  /** Tells the tenant about a resolved transaction. A failure is tried again after 1, 2, 4 and up to 60 minutes, for about a day. */
+  /** Tells the tenant about a resolved transaction, or with RELEASED, that reservations were released. */
+  private tell(id: string, ref: StateRef): void {
+    // Kept until the tenant has it, so that a failed call is made again from the alarm. No two rows are the same, so
+    // that a call that ends does not take off one that was added while it was made.
+    this.sql.exec(
+      "INSERT INTO tx_notify (tx_id, ref, tries, next_at) VALUES (?, ?, 0, ?) ON CONFLICT (tx_id) DO UPDATE SET ref = excluded.ref, tries = 0, next_at = excluded.next_at",
+      id, JSON.stringify({ tenant: ref.tenant, state: ref.state, workspace: ref.workspace, n: randomId() }), Date.now(),
+    );
+    this.ctx.waitUntil(this.notify(id));
+  }
+
+  /** Makes a call to the tenant that tell recorded. A failure is tried again after 1, 2, 4 and up to 60 minutes, for about a day. */
   private async notify(id: string): Promise<void> {
     const row = this.sql.exec<{ ref: string; tries: number }>("SELECT ref, tries FROM tx_notify WHERE tx_id = ?", id).toArray()[0];
     if (!row) return;
     const ref = JSON.parse(row.ref) as StateRef;
     try {
-      await this.env.TENANT.getByName(ref.tenant).txResolved(ref.state, ref.workspace, id);
-      this.sql.exec("DELETE FROM tx_notify WHERE tx_id = ?", id);
+      const tenant = this.env.TENANT.getByName(ref.tenant);
+      if (id === RELEASED) await tenant.reservationsReleased(ref.state, ref.workspace);
+      else await tenant.txResolved(ref.state, ref.workspace, id);
+      this.sql.exec("DELETE FROM tx_notify WHERE tx_id = ? AND ref = ?", id, row.ref);
     } catch (e) {
       console.error("telling the tenant about transaction", id, e);
       const tries = row.tries + 1;
-      if (tries >= NOTIFY_TRIES) this.sql.exec("DELETE FROM tx_notify WHERE tx_id = ?", id);
-      else this.sql.exec("UPDATE tx_notify SET tries = ?, next_at = ? WHERE tx_id = ?", tries, Date.now() + Math.min(60, 2 ** (tries - 1)) * 60_000, id);
+      if (tries >= NOTIFY_TRIES) this.sql.exec("DELETE FROM tx_notify WHERE tx_id = ? AND ref = ?", id, row.ref);
+      else this.sql.exec("UPDATE tx_notify SET tries = ?, next_at = ? WHERE tx_id = ? AND ref = ?", tries, Date.now() + Math.min(60, 2 ** (tries - 1)) * 60_000, id, row.ref);
       this.ensureAlarm();
     }
   }
@@ -1760,6 +1853,17 @@ export class StateDO extends DurableObject<Env> {
       this.putTx(t);
     });
     return t;
+  }
+
+  /** The transactions that last changed the instances transaction t plans to change, newest first. */
+  private lastChangedBy(t: TxRow): LastChange[] {
+    return this.sql
+      .exec<{ tx_id: string; address: string; count: number }>(
+        `SELECT last_tx AS tx_id, MIN(address) AS address, COUNT(DISTINCT address) AS count FROM instances
+           WHERE address IN (SELECT value FROM json_each(?)) AND last_tx != 'delete' GROUP BY last_tx ORDER BY MAX(last_rev) DESC LIMIT 100`,
+        t.intent ?? "[]",
+      )
+      .toArray();
   }
 
   /**
@@ -2018,8 +2122,11 @@ export class StateDO extends DurableObject<Env> {
       }
       case "tx.freeze": {
         const body = (await req.json().catch(() => ({}))) as { plan_sha256?: unknown; intent_sha256?: unknown } | null;
-        return json(txView(await this.serialize(() => this.freezeTx(id, body?.plan_sha256, body?.intent_sha256))));
+        const t = await this.serialize(() => this.freezeTx(id, body?.plan_sha256, body?.intent_sha256));
+        return json({ ...txView(t), last_changed_by: this.lastChangedBy(t) });
       }
+      case "tx.blockers":
+        return json({ blockers: await this.serialize(async () => this.blockers(id, ref)) });
       case "tx.applying": {
         // A key for the copy of the state that a runner keeps encrypted when the server takes no copy of it; given only
         // to whoever starts the apply, and to those who may read the transaction's state.

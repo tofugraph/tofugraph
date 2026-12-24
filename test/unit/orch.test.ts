@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseCommand } from "../../src/lib/orch/commands";
 import { ConfigError, DEFAULT_CENTRAL, parseCentral, parseRepoConfig, projectMatches, repoStateGlobs } from "../../src/lib/orch/config";
 import { checksProblem } from "../../src/lib/orch/checks";
-import { escapeFence, renderComment, safeLink, statuses, tail, type CommentInput, type Confirmations, type ProjectView } from "../../src/lib/orch/render";
+import { escapeFence, renderComment, safeLink, statuses, tail, type CommentInput, type Confirmations, type PlanWait, type ProjectView, type RunView } from "../../src/lib/orch/render";
 
 describe("repository config", () => {
   const yml = `
@@ -111,6 +111,8 @@ describe("comment commands", () => {
   });
 });
 
+const PR = { repo: "acme/infra", number: 7 };
+
 describe("rendering", () => {
   const view = (plan: Partial<ProjectView["plan"]> | null, apply: Partial<ProjectView["apply"]> | null = null): ProjectView => ({
     name: "app",
@@ -123,7 +125,7 @@ describe("rendering", () => {
 
   it("summarises plans and statuses", () => {
     const projects = [view({ summary: { add: 1, change: 2, destroy: 0, instances: 3 }, output: "Plan: 1 to add" })];
-    const input = { sha: "abcdef0123", apply: "before_merge" as const, projects, note: null, configError: null };
+    const input = { pull: PR, sha: "abcdef0123", apply: "before_merge" as const, projects, note: null, configError: null };
     const body = renderComment(input);
     expect(body).toContain("| app | app/default | +1 ~2 -0 | waiting for `tofugraph apply` |");
     expect(body).toContain("Plan: 1 to add");
@@ -147,16 +149,16 @@ describe("rendering", () => {
     const evil = safeLink("https://example.com/a) @acme/admins [b](https://x.example/c `d`")!;
     expect(evil).not.toMatch(/[()\[\]\s`<>]/);
     const projects = [view({ summary: { add: 1, change: 0, destroy: 0, instances: 1 }, log_url: "https://example.com/x) **@acme/admins** [y](javascript:alert(1)" })];
-    const body = renderComment({ sha: "abcdef0", apply: "before_merge", projects, note: null, configError: null });
+    const body = renderComment({ pull: PR, sha: "abcdef0", apply: "before_merge", projects, note: null, configError: null });
     expect(body).toContain("| [+1 ~0 -0](https://example.com/x%29%20**@acme/admins**%20%5By%5D%28javascript:alert%281%29) |");
-    const plain = renderComment({ sha: "abcdef0", apply: "before_merge", projects: [view({ summary: { add: 1, change: 0, destroy: 0, instances: 1 }, log_url: "javascript:alert(1)" })], note: null, configError: null });
+    const plain = renderComment({ pull: PR, sha: "abcdef0", apply: "before_merge", projects: [view({ summary: { add: 1, change: 0, destroy: 0, instances: 1 }, log_url: "javascript:alert(1)" })], note: null, configError: null });
     expect(plain).toContain("| +1 ~0 -0 |");
     expect(plain).not.toContain("javascript");
   });
 
   it("says a merge into another branch than the default one applies nothing", () => {
     const projects = [view({ summary: { add: 1, change: 0, destroy: 0, instances: 1 } })];
-    const input = { sha: "abcdef0", apply: "on_merge" as const, projects, note: null, configError: null, offBase: { base: "release`x", default: "main" } };
+    const input = { pull: PR, sha: "abcdef0", apply: "on_merge" as const, projects, note: null, configError: null, offBase: { base: "release`x", default: "main" } };
     const body = renderComment(input);
     expect(body).toContain("| not applied on merge |");
     expect(body).toContain("This pull request merges into `release'x`. Only a merge into the default branch, `main`, applies; merging it here applies nothing.");
@@ -167,25 +169,25 @@ describe("rendering", () => {
   it("keeps comments under GitHub's limit", () => {
     const big = "x".repeat(200) + "\n";
     const projects = Array.from({ length: 5 }, (_, i) => ({ ...view({ output: big.repeat(2000) }), name: `p${i}` }));
-    const body = renderComment({ sha: "abc", apply: "before_merge", projects, note: null, configError: null });
+    const body = renderComment({ pull: PR, sha: "abc", apply: "before_merge", projects, note: null, configError: null });
     expect(body.length).toBeLessThan(65_536);
     expect(tail("one\ntwo\nthree", 8)).toBe("... (8 characters cut)\nthree");
   });
 
   it("stays under GitHub's limit with many outputs, leaving out the ones that do not fit", () => {
     const projects = Array.from({ length: 200 }, (_, i) => ({ ...view({ output: "y".repeat(5_000) }), name: `project-${i}` }));
-    const body = renderComment({ sha: "abc", apply: "before_merge", projects, note: null, configError: null });
+    const body = renderComment({ pull: PR, sha: "abc", apply: "before_merge", projects, note: null, configError: null });
     expect(body.length).toBeLessThanOrEqual(65_536);
     expect(body).toMatch(/\d+ more outputs were left out to fit GitHub's comment limit/);
     expect(body).toContain("| project-199 |");
     // Every output that is shown is complete markdown.
     expect(body.split("<details>").length).toBe(body.split("</details>").length);
     const huge = Array.from({ length: 2_000 }, (_, i) => ({ ...view(null), name: `p${"x".repeat(40)}${i}` }));
-    expect(renderComment({ sha: "abc", apply: "before_merge", projects: huge, note: null, configError: null }).length).toBeLessThanOrEqual(65_536);
+    expect(renderComment({ pull: PR, sha: "abc", apply: "before_merge", projects: huge, note: null, configError: null }).length).toBeLessThanOrEqual(65_536);
   });
 
   it("stays under the limit on every branch, keeping the closing notes whole", () => {
-    const base = { sha: "abc", apply: "before_merge" as const, projects: [] as ProjectView[], note: null, configError: null };
+    const base = { pull: PR, sha: "abc", apply: "before_merge" as const, projects: [] as ProjectView[], note: null, configError: null };
     const configError = renderComment({ ...base, configError: "unknown key @org/team [x](https://example.com) " + "k".repeat(100_000) });
     expect(configError.length).toBeLessThanOrEqual(65_536);
     expect(configError).toContain("The configuration could not be read: ` unknown key @org/team [x](https://example.com) kkk");
@@ -206,7 +208,7 @@ describe("rendering", () => {
   it("budgets outputs after escaping their code fences", () => {
     // Escaping makes every run of three backticks one character longer; outputs made of them must still fit whole.
     const projects = Array.from({ length: 3 }, (_, i) => ({ ...view({ output: "```".repeat(40_000) }), name: `p${i}` }));
-    const body = renderComment({ sha: "abc", apply: "before_merge", projects, note: null, configError: null });
+    const body = renderComment({ pull: PR, sha: "abc", apply: "before_merge", projects, note: null, configError: null });
     expect(body.length).toBeLessThanOrEqual(65_536);
     expect(body).not.toContain("(cut to fit GitHub's comment limit)");
     expect(body.split("<details>").length).toBe(4);
@@ -216,7 +218,7 @@ describe("rendering", () => {
     // Longer runs too, which an escape that handled only runs of three left longer when escaped a second time.
     for (const run of ["````", "`````", "``````` x"]) {
       const long = Array.from({ length: 3 }, (_, i) => ({ ...view({ output: run.repeat(30_000) }), name: `p${i}` }));
-      const b = renderComment({ sha: "abc", apply: "before_merge", projects: long, note: null, configError: null });
+      const b = renderComment({ pull: PR, sha: "abc", apply: "before_merge", projects: long, note: null, configError: null });
       expect(b.length).toBeLessThanOrEqual(65_536);
       expect(b).not.toContain("(cut to fit GitHub's comment limit)");
       expect(b.split("<details>").length).toBe(b.split("</details>").length);
@@ -235,6 +237,68 @@ describe("rendering", () => {
   });
 });
 
+describe("plans that change what other pull requests change", () => {
+  const view = (name: string, plan: Partial<NonNullable<ProjectView["plan"]>>, more: Partial<ProjectView> = {}): ProjectView => ({
+    name,
+    dir: name,
+    state: name,
+    workspace: "default",
+    plan: { id: "r1", command: "plan", status: "succeeded", sha: "abc", summary: { add: 1, change: 0, destroy: 0, instances: 1 }, output: null, error: null, log_url: null, tx_id: "t1", ...plan },
+    apply: null,
+    ...more,
+  });
+  const failed = { status: "failed" as const, summary: null, error: "it conflicts" };
+  const wait = (n: number | null, more: Partial<PlanWait> = {}): PlanWait => ({ tx_id: `T${n}`, label: "x", address: "a.b", count: 1, pull: n === null ? null : { repo: PR.repo, number: n, project: "app" }, ...more });
+  const input = (...projects: ProjectView[]): CommentInput => ({ pull: PR, sha: "abcdef0", apply: "before_merge", projects, note: null, configError: null });
+  const row = (c: CommentInput, name = "app") => renderComment(c).split("\n").find((l) => l.startsWith(`| ${name} |`));
+
+  it("name what a waiting plan waits for", () => {
+    const one = input(view("app", failed, { waits: [wait(1, { count: 3 })] }));
+    expect(row(one)).toBe("| app | app/default | waiting for #1 |  |");
+    expect(renderComment(one)).toContain("\napp changes ` a.b ` and 2 more, which #1 reserved first. It is planned again by itself once that is applied or discarded.\n");
+    expect(renderComment(one)).toContain("<summary>app: plan waiting</summary>");
+    expect(statuses(one)).toEqual({
+      "tofugraph/plan": { state: "pending", description: "waiting for #1; plans again by itself" },
+      "tofugraph/apply": { state: "pending", description: "waiting for plans" },
+    });
+    const many = input(view("app", failed, { waits: [wait(1), wait(1, { tx_id: "T1b" }), wait(2, { pull: { repo: "acme/other", number: 2, project: "x" } }), wait(PR.number, { pull: { ...PR, project: "net" } }), wait(null, { tx_id: "T`9", label: "[x](http://y)" }), wait(5), wait(6)] }));
+    expect(row(many)).toBe("| app | app/default | waiting for #1 and 5 more |  |");
+    expect(renderComment(many)).toContain(
+      "app changes ` a.b `, which #1 reserved first; ` a.b `, which #1 reserved first; ` a.b `, which acme/other#2 reserved first; ` a.b `, which net in this pull request reserved first; ` a.b `, which transaction ` T'9 ` (` [x](http://y) `) reserved first; what 2 more transactions reserved first. It is planned again by itself once those are applied or discarded.",
+    );
+  });
+
+  it("show a plan that is made again now as queued, and one that does not wait as failed", () => {
+    const now = input(view("app", failed, { waits: [] }));
+    expect(row(now)).toBe("| app | app/default | queued |  |");
+    expect(statuses(now)["tofugraph/plan"]).toEqual({ state: "pending", description: "planning 1 project" });
+    const never = input(view("app", failed, { waits: null }));
+    expect(row(never)).toBe("| app | app/default | **failed** |  |");
+    expect(renderComment(never)).toContain("<summary>app: plan failed</summary>");
+  });
+
+  it("fail the status for a plan that failed beside one that waits", () => {
+    expect(statuses(input(view("app", failed, { waits: [wait(1)] }), view("net", failed)))["tofugraph/plan"]).toEqual({ state: "failure", description: "1 of 2 plans failed" });
+    expect(statuses(input(view("app", failed, { waits: [wait(1)] }), view("net", {})))["tofugraph/plan"].description).toBe("waiting for #1; plans again by itself");
+  });
+
+  it("warn about what other pull requests applied until the plan is applied", () => {
+    const over = [{ repo: PR.repo, number: 3, address: "a.b", count: 2 }, { repo: PR.repo, number: 4, address: "c.d", count: 1, unknown: true }, { repo: "acme/other", number: 5, address: "e.f", count: 1 }];
+    const body = renderComment(input(view("app", {}, { over })));
+    expect(body).toContain("**Check first:** app changes ` a.b ` and 1 more, which #3 applied. This branch does not have #3's commits, so applying this plan may undo those changes.");
+    expect(body).toContain("**Check first:** app changes ` c.d `, which #4 applied. Whether this branch has #4's commits could not be checked: if not, applying this plan may undo that change.");
+    expect(body).toContain("which acme/other#5 applied. This branch does not have acme/other#5's commits");
+    const apply = (status: RunView["status"]) => ({ over, apply: { ...view("app", {}).plan!, command: "apply" as const, status } });
+    expect(renderComment(input(view("app", {}, apply("running"))))).not.toContain("Check first");
+    expect(renderComment(input(view("app", {}, apply("succeeded"))))).not.toContain("Check first");
+    expect(renderComment(input(view("app", {}, apply("failed"))))).toContain("Check first");
+    const seven = Array.from({ length: 7 }, (_, i) => ({ repo: PR.repo, number: 10 + i, address: "a.b", count: 1 }));
+    expect(renderComment(input(view("app", {}, { over: seven })))).toContain("app also changes what 2 more pull requests applied.");
+    // Kept whole when the outputs fill the comment.
+    expect(renderComment(input(view("app", { output: "x\n".repeat(60_000) }, { over })))).toContain("**Check first:** app changes ` a.b `");
+  });
+});
+
 describe("passkey confirmations", () => {
   const project = (name: string): ProjectView => ({
     name,
@@ -245,7 +309,7 @@ describe("passkey confirmations", () => {
     apply: null,
   });
   const url = "https://tofugraph.example/ui/confirm/acme/x";
-  const input = (apply: "before_merge" | "on_merge", confirm: Confirmations): CommentInput => ({ sha: "abcdef0", apply, projects: [project("a"), project("b")], note: null, configError: null, confirm });
+  const input = (apply: "before_merge" | "on_merge", confirm: Confirmations): CommentInput => ({ pull: PR, sha: "abcdef0", apply, projects: [project("a"), project("b")], note: null, configError: null, confirm });
 
   it("says which plans wait, and links to the page", () => {
     const some = input("before_merge", { url, waiting: ["a"], confirmed: [{ project: "b", by: "laptop", at: Date.UTC(2026, 0, 2, 3, 4) }], passkeys: true });

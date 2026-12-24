@@ -28,12 +28,13 @@ import {
   type RunnerKind,
 } from "../lib/orch/config";
 import { checksProblem, MAX_CHECKS, type CheckRun, type CommitStatus } from "../lib/orch/checks";
-import { planHasChanges, renderComment, safeLink, statuses, tail, type CommentInput, type Confirmations, type HeldTx, type PlanSummary, type ProjectView, type RunStatus, type RunView } from "../lib/orch/render";
+import { planHasChanges, renderComment, safeLink, statuses, tail, type CommentInput, type Confirmations, type HeldTx, type Overwrite, type PlanSummary, type PlanWait, type ProjectView, type RunStatus, type RunView } from "../lib/orch/render";
 import { slimPayload } from "../lib/orch/events";
 import { heartbeatEvery, MIN_RUNNER_PROTOCOL } from "../lib/orch/protocol";
 import { PasskeyError, requestOptions } from "../lib/webauthn";
 import type { ConfirmedPlan, Passkeys } from "./passkeys";
 import type { GitHubApp } from "./root";
+import type { Blocker, LastChange } from "./state";
 
 export const ORCH_SCHEMA = `
 CREATE TABLE IF NOT EXISTS orch_config (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL);
@@ -84,6 +85,16 @@ const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   // As they were when the pull request was last read; null for one stored before.
   ["pulls", "title", "TEXT"],
   ["pulls", "author", "TEXT"],
+  // For a plan that failed since others had reserved what it changes: the JSON list of PlanWait it waits for before it
+  // is made again. An empty list is one that is made again now; null, one that waits for nothing.
+  ["runs", "waits", "TEXT"],
+  // When what the plan waits for is looked at again, and how often in a row that could not be done.
+  ["runs", "check_at", "INTEGER"],
+  ["runs", "check_tries", "INTEGER NOT NULL DEFAULT 0"],
+  // How many plans in a row, with this one, the server started by itself after such a wait.
+  ["runs", "again", "INTEGER NOT NULL DEFAULT 0"],
+  // The JSON list of Overwrite: what the plan changes that other pull requests applied and its commit does not have.
+  ["runs", "over", "TEXT"],
 ];
 
 /**
@@ -224,6 +235,9 @@ export function migrateOrchestration(sql: SqlStorage, claimMs = CLAIM_TIMEOUT): 
   // Output stored as text, which is sealed once the deployment has an encryption key; empty when there is none.
   sql.exec(`CREATE INDEX IF NOT EXISTS runs_with_text_output ON runs (id) WHERE output_format = ${OUTPUT_TEXT} AND output IS NOT NULL`);
   sql.exec("CREATE INDEX IF NOT EXISTS runs_by_delivery ON runs (delivery)");
+  sql.exec("CREATE INDEX IF NOT EXISTS runs_by_tx ON runs (tx_id)");
+  sql.exec("CREATE INDEX IF NOT EXISTS runs_that_wait ON runs (state) WHERE waits IS NOT NULL");
+  sql.exec("CREATE INDEX IF NOT EXISTS runs_by_check ON runs (check_at) WHERE check_at IS NOT NULL");
   sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS pulls_by_confirm_id ON pulls (confirm_id)");
   // The states that have runs, so that a list of runs limited to some states does not read every run to find them.
   const listed = sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'run_states'").toArray().length > 0;
@@ -294,6 +308,12 @@ const OUTPUT_SEALED = 1;
 const EVENT_ATTEMPTS = 8;
 /** How often starting a run's workflow is tried before the run fails. */
 const DISPATCH_TRIES = 6;
+/** How many times in a row a plan is made again by itself after others had reserved what it changes. */
+const MAX_AGAIN = 10;
+/** How many waiting plans one alarm looks at. */
+const CHECK_BATCH = 50;
+/** How many other pull requests GitHub is asked about for one plan (see overwrites). */
+const MAX_OVER_ASKED = 10;
 /** The first wait before a failed delivery or workflow dispatch is tried again; it doubles each time, up to RETRY_MAX. */
 const RETRY = MIN;
 const RETRY_MAX = 30 * MIN;
@@ -375,6 +395,8 @@ export interface ConfirmPage {
     log_url: string | null;
     /** Whether the plan's transaction is no longer open, so that it must be planned again. */
     closed: boolean;
+    /** What it changes that other pull requests applied and its commit does not have. */
+    over: Overwrite[];
   }[];
   confirmed: (Confirmations["confirmed"][number] & { state: ConfirmedState })[];
   /** Whether merging the pull request applies its plans, rather than a comment. */
@@ -488,6 +510,12 @@ export interface RunRow {
    * tenant's.
    */
   installation: string | null;
+  /** See ADDED_COLUMNS. All but again are written on their own and not by putRun, whose copy of the run may be older. */
+  waits: string | null;
+  check_at: number | null;
+  check_tries: number;
+  again: number;
+  over: string | null;
   [k: string]: SqlStorageValue;
 }
 
@@ -604,6 +632,11 @@ function permanentFailure(err: unknown): boolean {
 }
 
 const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
+
+/** What a plan run waits for, or null when it waits for nothing. */
+const waitsOf = (r: RunRow | null) => (r?.waits ? (JSON.parse(r.waits) as PlanWait[]) : null);
+/** What a plan run changes that other pull requests applied and its commit does not have. */
+const overOf = (r: RunRow | null) => (r?.over ? (JSON.parse(r.over) as Overwrite[]) : []);
 
 /** A run as the API shows it. Sealed output is left out unless it is given, opened, as output. */
 export function runView(r: RunRow, output: string | null = r.output_format === OUTPUT_SEALED ? null : r.output) {
@@ -1953,6 +1986,7 @@ export class Orchestrator {
         output: fits ? await this.openOutput(plan) : null,
         log_url: plan.log_url,
         closed: closed.has(p.name),
+        over: overOf(plan),
       });
     }
     const waiting = new Set(plans.map((x) => x.p.name));
@@ -2082,8 +2116,8 @@ export class Orchestrator {
     this.sql.exec(
       `INSERT INTO runs (id, repo, number, project, project_json, command, executor, status, sha, tx_id, token_hash, deadline, gh_run_id, agent, idle_at, log_url,
          summary, output, error, actor, created_at, started_at, finished_at, plan_sha256, state, dispatch_tries, reported_token, output_format, protocol, policy, gate_tries,
-         installation, delivery, claim_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         installation, delivery, claim_by, again)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET status = excluded.status, tx_id = excluded.tx_id, token_hash = excluded.token_hash, deadline = excluded.deadline,
          gh_run_id = excluded.gh_run_id, agent = excluded.agent, idle_at = excluded.idle_at, log_url = excluded.log_url, summary = excluded.summary, output = excluded.output, error = excluded.error,
          started_at = excluded.started_at, finished_at = excluded.finished_at, plan_sha256 = excluded.plan_sha256, dispatch_tries = excluded.dispatch_tries,
@@ -2092,8 +2126,13 @@ export class Orchestrator {
       r.id, r.repo, r.number, r.project, r.project_json, r.command, r.executor, r.status, r.sha, r.tx_id, r.token_hash, r.deadline, r.gh_run_id,
       r.agent, r.idle_at ?? null, r.log_url, r.summary, r.output, r.error, r.actor, r.created_at, r.started_at, r.finished_at, r.plan_sha256 ?? null,
       r.state ?? (JSON.parse(r.project_json) as Project).state, r.dispatch_tries ?? 0, r.reported_token ?? null, r.output_format ?? OUTPUT_TEXT, r.protocol ?? null, r.policy ?? null,
-      r.gate_tries ?? 0, r.installation ?? null, r.delivery ?? null, r.claim_by ?? null,
+      r.gate_tries ?? 0, r.installation ?? null, r.delivery ?? null, r.claim_by ?? null, r.again ?? 0,
     );
+    // A plan that waits may be held off by this one (see checkWait).
+    if (r.command === "plan" && !ACTIVE.includes(r.status)) {
+      const p = JSON.parse(r.project_json) as Project;
+      this.checkWaits(p.state, p.workspace, r.id);
+    }
     // Plans wait for the pull request's applies without a deadline. Once the last apply ends, however it ends, they
     // are due at once, in the same step: should this object stop before it dispatches them, the alarm does.
     if (r.command === "apply" && !ACTIVE.includes(r.status)) {
@@ -2125,7 +2164,7 @@ export class Orchestrator {
 
   /** The projects' runs, without sealed output. */
   private views(pull: PullRow): ProjectView[] {
-    return this.projectRuns(pull).map(({ p, plan, apply }) => ({ name: p.name, dir: p.dir, state: p.state, workspace: p.workspace, plan: plan && runView(plan), apply: apply && runView(apply) }));
+    return this.projectRuns(pull).map(({ p, plan, apply }) => ({ name: p.name, dir: p.dir, state: p.state, workspace: p.workspace, plan: plan && runView(plan), apply: apply && runView(apply), waits: waitsOf(plan), over: overOf(plan) }));
   }
 
   /** The projects' runs, with their output opened. */
@@ -2150,7 +2189,7 @@ export class Orchestrator {
     };
     const projects: ProjectView[] = [];
     for (const { p, plan, apply } of this.projectRuns(pull)) {
-      projects.push({ name: p.name, dir: p.dir, state: p.state, workspace: p.workspace, plan: await open(plan), apply: await open(apply) });
+      projects.push({ name: p.name, dir: p.dir, state: p.state, workspace: p.workspace, plan: await open(plan), apply: await open(apply), waits: waitsOf(plan), over: overOf(plan) });
     }
     return { projects, leftOut };
   }
@@ -2159,7 +2198,7 @@ export class Orchestrator {
     return { tenant: this.tenant(), state: p.state, workspace: p.workspace };
   }
 
-  private newRun(pull: PullRow, p: Project, command: "plan" | "apply", actor: string, txId: string | null, policy: string | null): RunRow {
+  private newRun(pull: PullRow, p: Project, command: "plan" | "apply", actor: string, txId: string | null, policy: string | null, again = 0): RunRow {
     return {
       id: randomId(9),
       repo: pull.repo,
@@ -2196,6 +2235,11 @@ export class Orchestrator {
       installation: null,
       delivery: this.commentRefresh ? null : this.delivery,
       claim_by: null,
+      waits: null,
+      check_at: null,
+      check_tries: 0,
+      again,
+      over: null,
     };
   }
 
@@ -2203,18 +2247,23 @@ export class Orchestrator {
    * Queues plan runs. Earlier plans of the same projects are discarded
    * first. Each plan records the settings it was planned under, which must
    * still hold when it is applied. recorded, if given, runs in the same
-   * step that records them.
+   * step that records them. again is how many plans in a row, with these,
+   * the server started by itself.
    */
-  private async startPlans(pull: PullRow, projects: Project[], actor: string, recorded?: () => void): Promise<void> {
+  private async startPlans(pull: PullRow, projects: Project[], actor: string, recorded?: () => void, again = 0): Promise<void> {
     if (!projects.length) return;
     await this.discardPlans(pull, new Set(projects.map((p) => p.name)), "planned again");
     const applying = this.activeRuns(pull, "apply").length > 0;
     const cfg = this.config(pull);
     const policy = cfg ? await this.policyDigest(cfg) : null;
-    const runs = projects.map((p) => this.newRun(pull, p, "plan", actor, null, policy));
+    const runs = projects.map((p) => this.newRun(pull, p, "plan", actor, null, policy, again));
     // A plan waits for the apply to finish, which dispatches it.
     if (applying) for (const r of runs) r.deadline = null;
-    await this.queueRuns(pull, runs, !applying, recorded);
+    await this.queueRuns(pull, runs, !applying, () => {
+      // An earlier plan that waited is made again by these.
+      this.stopWaits(pull, projects.map((p) => p.name));
+      recorded?.();
+    });
   }
 
   /**
@@ -2465,6 +2514,8 @@ export class Orchestrator {
         this.putRun(r);
       }
     }
+    // With all plans discarded, none is made again by itself. One planned again now stops waiting once that is recorded.
+    if (!names) this.stopWaits(pull, null);
     this.armAlarm();
     // Holds that are settled by now are dropped first, so their plans are discarded below.
     await this.refreshHeld(pull);
@@ -2896,6 +2947,190 @@ export class Orchestrator {
     });
   }
 
+  // ---- plans that wait for others ---------------------------------------------------
+
+  /**
+   * What plan run r, which failed, waits for: the open transactions that reserve what it would change, which may be
+   * none any more. null when it did not fail because of others; undefined when the state object cannot say. The state
+   * object calls reservationsReleased when any of them lets go.
+   */
+  private async blockersOf(r: RunRow): Promise<PlanWait[] | null | undefined> {
+    if (r.command !== "plan" || !r.tx_id) return null;
+    try {
+      const res = await this.stateCall(this.stateRef(JSON.parse(r.project_json) as Project), "POST", `transactions/${encodeURIComponent(r.tx_id)}/blockers`, {});
+      if (res.status === 404) return null;
+      if (!res.ok) throw new Error(`status ${res.status}`);
+      const { blockers } = (await res.json()) as { blockers: Blocker[] | null };
+      return (
+        blockers?.map((b) => {
+          const by = this.sql
+            .exec<{ repo: string; number: number; project: string }>("SELECT repo, number, project FROM runs WHERE tx_id = ? AND state = ? LIMIT 1", b.tx_id, r.state)
+            .toArray()[0];
+          return { ...b, pull: by ?? null };
+        }) ?? null
+      );
+    } catch (e) {
+      console.error("asking what run", r.id, "waits for", e);
+      return undefined;
+    }
+  }
+
+  /** Records what plan run r waits for, as blockersOf said. Call it in the same step that records the run as failed. */
+  private setWaits(r: RunRow, waits: PlanWait[] | null | undefined): void {
+    if (waits === null) return;
+    if (waits === undefined) return this.checkLater(r);
+    // With nothing left to wait for, it is made again now.
+    this.sql.exec("UPDATE runs SET waits = ?, check_at = ?, check_tries = 0 WHERE id = ?", JSON.stringify(waits), waits.length ? null : Date.now(), r.id);
+    this.armAlarm();
+  }
+
+  /** Looks at a run again after a while, since the state object or GitHub could not be asked: for as long as it takes. */
+  private checkLater(r: RunRow): void {
+    const tries = (r.check_tries ?? 0) + 1;
+    this.sql.exec("UPDATE runs SET check_at = ?, check_tries = ? WHERE id = ?", Date.now() + this.retryDelay(tries), tries, r.id);
+    this.armAlarm();
+  }
+
+  /** The plans of these projects of a pull request, or of all, wait for nothing any more. */
+  private stopWaits(pull: PullRow, projects: string[] | null): void {
+    this.sql.exec(
+      `UPDATE runs SET waits = NULL, check_at = NULL, check_tries = 0 WHERE repo = ? AND number = ? AND (waits IS NOT NULL OR check_at IS NOT NULL)
+         ${projects ? "AND project IN (SELECT value FROM json_each(?))" : ""}`,
+      pull.repo, pull.number, ...(projects ? [JSON.stringify(projects)] : []),
+    );
+  }
+
+  /** Has the alarm look at the plans that wait on state/workspace, but for run except. */
+  private checkWaits(state: string, workspace: string, except = ""): void {
+    const waiting = this.sql
+      .exec(
+        "UPDATE runs SET check_at = ? WHERE waits IS NOT NULL AND state = ? AND json_extract(project_json, '$.workspace') = ? AND id != ? RETURNING id",
+        Date.now(), state, workspace, except,
+      )
+      .toArray();
+    if (waiting.length) this.armAlarm();
+  }
+
+  /** Called by a state object when reservations were released that a plan waits for. */
+  async reservationsReleased(state: string, workspace: string): Promise<void> {
+    // In turn: what is being handled may be about to record what a plan waits for, from what it asked before.
+    await this.serialize(async () => this.checkWaits(state, workspace));
+  }
+
+  /**
+   * Makes the plan of run id again if what it waited for is free, or records what it waits for now. It is held off
+   * while a pull request it waited for plans again on that state, which goes first, and while another plan made again
+   * by itself does, so that several that waited are made one after the other: the end of that plan has it looked at
+   * again (see putRun).
+   */
+  private async checkWait(id: string): Promise<void> {
+    const r = this.getRun(id);
+    if (!r || r.check_at === null) return;
+    const pull = this.pull(r.repo, r.number);
+    if (!pull) return;
+    const stop = (error = r.error) => this.sql.exec("UPDATE runs SET waits = NULL, check_at = NULL, check_tries = 0, error = ? WHERE id = ?", error, id);
+    if (pull.state !== "open" || pull.fork || !this.projectRuns(pull).some((x) => x.plan?.id === id)) return void stop();
+    try {
+      const before = waitsOf(r);
+      const now = await this.blockersOf(r);
+      if (now === undefined) return this.checkLater(r);
+      // It failed for another reason. One that waited, on a transaction that is no longer kept, waits for nothing.
+      if (now === null && !before) return void stop();
+      const keep = async (waits: PlanWait[]) => {
+        this.sql.exec("UPDATE runs SET waits = ?, check_at = NULL, check_tries = 0 WHERE id = ?", JSON.stringify(waits), id);
+        if (JSON.stringify(waits) !== r.waits) await this.publish(pull);
+      };
+      if (now?.length) return await keep(now);
+      if (this.heldOff(r, before ?? [])) return await keep(before ?? []);
+      if (r.again >= MAX_AGAIN) {
+        stop(`${r.error ?? ""}\n\nIt was planned again ${MAX_AGAIN} times by itself, and others reserved what it changes first each time. Comment tofugraph plan to plan it again.`);
+        return await this.publish(pull);
+      }
+      const gh = await this.gh(pull.installation_id);
+      // The settings may have changed since, as for a plan that a comment asks for. An error in them is published.
+      const cfg = await this.loadConfig(gh, pull);
+      this.savePull(pull);
+      const p = cfg?.projects.find((x) => x.name === r.project);
+      if (p) await this.startPlans(pull, [p], r.actor, undefined, r.again + 1);
+      else stop();
+      await this.publish(pull);
+    } catch (e) {
+      // Closed, or another commit was pushed: the event of that decides what happens.
+      if (e instanceof Stale) return void stop();
+      console.error("planning run", id, "again", e);
+      if (!permanentFailure(e)) return this.checkLater(r);
+      stop();
+      await this.publish(pull);
+    }
+  }
+
+  /** Whether a plan that goes before plan run r, which waited for these, is under way on its state. */
+  private heldOff(r: RunRow, waited: PlanWait[]): boolean {
+    const { workspace } = JSON.parse(r.project_json) as Project;
+    return this.sql
+      .exec<{ repo: string; number: number; again: number }>(
+        `SELECT repo, number, again FROM runs WHERE status IN ('waiting', 'dispatched', 'running') AND command = 'plan' AND state = ? AND json_extract(project_json, '$.workspace') = ?`,
+        r.state, workspace,
+      )
+      .toArray()
+      .some((a) => a.again > 0 || waited.some((w) => w.pull?.repo === a.repo && w.pull.number === a.number));
+  }
+
+  // ---- plans that undo others ------------------------------------------------------
+
+  /**
+   * Which of the transactions that last changed what a plan of pull changes were applied by other pull requests whose
+   * commits its head does not have: applying the plan may undo what they applied. A pull request that was merged
+   * counts as had once its merge is. Never throws: what GitHub cannot say is told as such.
+   */
+  private async overwrites(pull: PullRow, changes: LastChange[]): Promise<Overwrite[]> {
+    const by = new Map<string, Overwrite & { sha: string }>();
+    // Newest first, so the commit kept for a pull request is the one it applied last.
+    for (const c of changes) {
+      const a = this.sql
+        .exec<{ repo: string; number: number; sha: string }>(
+          "SELECT repo, number, sha FROM runs WHERE tx_id = ? AND command = 'apply' AND started_at IS NOT NULL ORDER BY created_at DESC LIMIT 1",
+          c.tx_id,
+        )
+        .toArray()[0];
+      if (!a || (a.repo === pull.repo && a.number === pull.number)) continue;
+      const known = by.get(`${a.repo}#${a.number}`);
+      if (known) known.count += c.count;
+      else by.set(`${a.repo}#${a.number}`, { ...a, address: c.address, count: c.count });
+    }
+    const out: Overwrite[] = [];
+    let asked = 0;
+    for (const { sha, ...o } of by.values()) {
+      if (o.repo !== pull.repo) {
+        // No commit of this repository has another one's: it is told only while that pull request is not merged.
+        if (this.pull(o.repo, o.number)?.state !== "merged") out.push(o);
+        continue;
+      }
+      let has: boolean | null = null;
+      if (asked++ < MAX_OVER_ASKED) {
+        try {
+          has = await this.hasApplied(await this.gh(pull.installation_id), pull, o.number, sha);
+        } catch (e) {
+          console.error("comparing", pull.repo, pull.number, "with", o.number, e);
+        }
+      }
+      if (!has) out.push(has === null ? { ...o, unknown: true } : o);
+    }
+    return out;
+  }
+
+  /** Whether the head of pull has commit sha, which pull request number applied, or that pull request's merge. */
+  private async hasApplied(gh: GitHub, pull: PullRow, number: number, sha: string): Promise<boolean> {
+    const has = async (commit: string) => {
+      // The second page leaves out the files changed, which can be large.
+      const c = await gh.json<{ status: string }>("GET", `/repos/${pull.repo}/compare/${encodeURIComponent(commit)}...${encodeURIComponent(pull.head_sha)}?per_page=1&page=2`);
+      return c.status === "ahead" || c.status === "identical";
+    };
+    if (await has(sha)) return true;
+    const pr = await gh.json<PullPayload>("GET", `/repos/${pull.repo}/pulls/${number}`);
+    return !!pr.merged && !!pr.merge_commit_sha && (await has(pr.merge_commit_sha));
+  }
+
   // ---- runner API ---------------------------------------------------------------
 
   /**
@@ -3315,9 +3550,12 @@ export class Orchestrator {
           plan_sha256: typeof rep.plan_sha256 === "string" ? rep.plan_sha256 : null,
           intent_sha256: typeof rep.intent_sha256 === "string" ? rep.intent_sha256 : null,
         });
-        const body = (await res.json().catch(() => ({}))) as { error?: string; plan_sha256?: string };
-        if (res.ok && body.plan_sha256) r.plan_sha256 = body.plan_sha256;
-        else rep = { ...rep, ok: false, error: `the saved plan could not be frozen for its apply: ${body.error ?? `status ${res.status}`}` };
+        const body = (await res.json().catch(() => ({}))) as { error?: string; plan_sha256?: string; last_changed_by?: LastChange[] };
+        if (res.ok && body.plan_sha256) {
+          r.plan_sha256 = body.plan_sha256;
+          const over = await this.overwrites(pull, body.last_changed_by ?? []);
+          this.sql.exec("UPDATE runs SET over = ? WHERE id = ?", over.length ? JSON.stringify(over) : null, r.id);
+        } else rep = { ...rep, ok: false, error: `the saved plan could not be frozen for its apply: ${body.error ?? `status ${res.status}`}` };
       }
       // An apply that may have changed resources is listed on the pull request before anything can fail below;
       // publish drops it again once the state object says it was committed, discarded or never applied.
@@ -3345,6 +3583,7 @@ export class Orchestrator {
           }
         }
       }
+      const waits = rep.ok ? null : await this.blockersOf(r);
       r.status = rep.ok ? "succeeded" : "failed";
       r.summary = rep.summary ? JSON.stringify(rep.summary) : null;
       const output = rep.output ? await this.sealOutput(tail(String(rep.output), OUTPUT_MAX)) : null;
@@ -3359,6 +3598,7 @@ export class Orchestrator {
       r.deadline = null;
       if (r.command === "plan" && !rep.ok && r.tx_id) this.pendAbort(pull, r, r.tx_id, "the plan failed");
       this.putRun(r);
+      this.setWaits(r, waits);
       if (r.command === "plan" && !rep.ok && r.tx_id) await this.abortTx(pull, r, r.tx_id, "the plan failed");
       if (r.command === "apply" && !this.activeRuns(pull, "apply").length) await this.pump(pull);
       await this.publish(pull);
@@ -3452,6 +3692,8 @@ export class Orchestrator {
    */
   private async fail(r: RunRow, why: string, logUrl?: string, ended = false, caller?: PullRow): Promise<void> {
     const applying = r.command === "apply" && r.started_at !== null && r.status === "running";
+    // Its runner may have been told that others reserved what the plan changes, and not have reported it.
+    const waits = await this.blockersOf(r);
     r.status = "failed";
     r.error = why;
     r.finished_at = Date.now();
@@ -3471,6 +3713,7 @@ export class Orchestrator {
     if (applying && r.tx_id) this.hold(pull, r, r.tx_id, `apply run ${r.id} stopped reporting: ${why}`);
     if (r.command === "plan" && r.tx_id) this.pendAbort(pull, r, r.tx_id, why);
     this.putRun(r);
+    this.setWaits(r, waits);
     this.due(pull);
     // A run that never started its apply is fenced off; if someone else started one, the transaction stays held.
     if (applying && r.tx_id && !ended && (await this.fenceRun(r)) === "fenced") {
@@ -3513,6 +3756,7 @@ export class Orchestrator {
       `SELECT MIN(t) AS t FROM (SELECT MIN(deadline) AS t FROM runs WHERE deadline IS NOT NULL AND status IN ('waiting', 'dispatched', 'running')
          UNION ALL SELECT MIN(e.next_at) AS t FROM events e WHERE NOT EXISTS (SELECT 1 FROM events o WHERE o.key = e.key
            AND (o.received_at < e.received_at OR (o.received_at = e.received_at AND o.rowid < e.rowid)))
+         UNION ALL SELECT MIN(check_at) AS t FROM runs WHERE check_at IS NOT NULL
          UNION ALL SELECT MIN(publish_at) AS t FROM pulls WHERE publish_at IS NOT NULL)`,
     ).one().t;
     const now = Date.now();
@@ -3585,6 +3829,16 @@ export class Orchestrator {
       }
       for (const pull of this.sql.exec<PullRow>("SELECT * FROM pulls WHERE publish_at IS NOT NULL AND publish_at <= ?", now).toArray()) {
         await this.publish(pull);
+      }
+      // The plan that waited longest goes first.
+      const checks = this.sql.exec<{ id: string }>("SELECT id FROM runs WHERE check_at IS NOT NULL AND check_at <= ? ORDER BY created_at, id LIMIT ?", now, CHECK_BATCH).toArray();
+      for (const { id } of checks) {
+        try {
+          await this.checkWait(id);
+        } catch (e) {
+          console.error("looking at run", id, "that waits", e);
+          this.sql.exec("UPDATE runs SET check_at = ? WHERE id = ? AND check_at IS NOT NULL", Date.now() + RETRY_MAX, id);
+        }
       }
       await this.drainEvents();
     });
@@ -3680,7 +3934,7 @@ export class Orchestrator {
     // With apply on merge, a pull request into another branch than the default one applies nothing when merged.
     const offBase = cfg?.apply === "on_merge" && pull.default_branch && pull.base_ref !== pull.default_branch ? { base: pull.base_ref, default: pull.default_branch } : null;
     const confirm = await this.commentConfirmations(pull, cfg);
-    const input: CommentInput = { sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects, note: pull.note, configError: pull.config_error, unread: stale, held, leftOut, replan, offBase, confirm };
+    const input: CommentInput = { pull: { repo: pull.repo, number: pull.number }, sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects, note: pull.note, configError: pull.config_error, unread: stale, held, leftOut, replan, offBase, confirm };
     let failed: unknown = null;
     if (comment) {
       try {

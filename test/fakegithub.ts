@@ -92,6 +92,8 @@ export class FakeGitHub {
   /** The bodies of installation token requests. */
   tokenRequests: Record<string, unknown>[] = [];
   pulls = new Map<number, FakePull>();
+  /** The commits that hold another one, as "<other>...<commit>"; for any other two, GitHub says they diverged. */
+  contained = new Set<string>();
   permissions = new Map<string, string>();
   /** Members of each team, by "org/slug". */
   teams = new Map<string, Set<string>>();
@@ -284,6 +286,7 @@ export class FakeGitHub {
       if (r[2] === "/reviews") return this.send(res, 200, this.page(p.reviews.map((x) => ({ user: { login: x.user }, state: x.state, commit_id: x.commit ?? p.sha, author_association: x.association ?? "COLLABORATOR" })), page));
       return this.send(res, 200, this.pullJson(p));
     }
+    if ((r = /^\/compare\/([^/]+\.\.\.[^/]+)$/.exec(rest))) return this.send(res, 200, { status: this.contained.has(r[1]!) ? "ahead" : "diverged" });
     if (rest === "/collaborators") {
       const perm = (p: string) => ({ admin: p === "admin", maintain: p === "maintain", push: ["admin", "maintain", "write"].includes(p), pull: true });
       return this.send(res, 200, page > 1 ? [] : [...this.permissions].map(([login, p]) => ({ login, permissions: perm(p) })));

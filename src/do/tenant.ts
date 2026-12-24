@@ -595,6 +595,11 @@ export class TenantDO extends DurableObject<Env> {
     await this.orch.txResolved(state, workspace, txId);
   }
 
+  /** Called by a state when reservations were released that a pull request's plan waits for. */
+  async reservationsReleased(state: string, workspace: string): Promise<void> {
+    await this.orch.reservationsReleased(state, workspace);
+  }
+
   /** The apply run from before runners asked first that may be applying transaction txId, as run:ID, or null. */
   async legacyApplyRun(state: string, workspace: string, txId: string): Promise<string | null> {
     return this.orch.legacyApplyRun(state, workspace, txId);

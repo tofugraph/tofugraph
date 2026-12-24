@@ -4,8 +4,9 @@ Tofugraph plans and applies OpenTofu and Terraform from GitHub pull
 requests. Every plan is a [transaction](transactions.md) on its project's
 state, so pull requests that change different resources plan and apply in
 parallel, and there are no directory locks. Two pull requests wait for each
-other only when their plans change the same resource instances, and the
-pull request comment then names the other pull request.
+other only when their plans change the same resource instances. The comment
+of the one that waits then names the other pull request, and it is planned
+again by itself once the other lets go (see [What happens](#what-happens)).
 
 The Worker never runs `tofu` itself. It hands each plan and apply to an
 executor, which runs `tofugraph runner` and reports back:
@@ -384,8 +385,27 @@ So:
   finds it open first, a push or a comment as much as its reopen.
 - **Plan:** the runner opens the project's transaction, plans, reserves the
   instances the plan changes, and saves the plan file on the transaction. A
-  plan whose changes overlap another open plan fails and names it. A plan
-  with no changes ends its transaction at once.
+  plan with no changes ends its transaction at once.
+- **Waiting:** a plan whose changes overlap another open plan reserves
+  nothing and waits: the comment names what it waits for, and
+  `tofugraph/plan` stays pending. It is planned again by itself, at the
+  same commit, once the instances are free: when the other plan is applied,
+  or discarded by an unlock, a close or its expiry, or when it no longer
+  changes them. A pull request that lets go because it plans again goes
+  first. Of several that wait on a state, the one that has waited longest is
+  planned first, and the others after it, one at a time. A push or
+  `tofugraph plan` plans at once instead, and `tofugraph unlock` or closing
+  the pull request ends the wait. After 10 plans in a row that others got
+  ahead of, the plan counts as failed until someone comments
+  `tofugraph plan`.
+- **Changes another pull request applied:** when a plan changes instances
+  that another pull request was the last to apply, and the head does not
+  have that pull request's commits, the comment and the
+  [confirmation page](#passkey-confirmations) say that applying the plan
+  may undo them. This is so while the other pull request is applied and not
+  merged, and after its merge until the branch has the merge. It is a
+  warning and refuses nothing. It is worked out when the plan is made: after
+  merging the default branch into yours, the new plan says it no more.
 - **Apply:** the runner downloads the saved plan, applies it, and commits
   the transaction, which merges the changed instances into the latest state.
 - **Merged:** with `apply: on_merge`, the plans made at the merged commit

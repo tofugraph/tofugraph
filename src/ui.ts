@@ -290,6 +290,17 @@ function settledTitle(p: ConfirmPage): string {
   return p.confirmed.every((c) => c.state === "outdated") ? "Plans out of date" : "Plans confirmed";
 }
 
+/** The other pull requests whose applied changes a plan may undo. The addresses are in the plan's output. */
+function overwrites(x: ConfirmPage["projects"][number], github: string): string {
+  return x.over
+    .map((o) => {
+      const by = `#${o.number}`;
+      const undo = `applying this plan may undo ${o.count > 1 ? "those changes" : "that change"}.`;
+      return `<p class="notice">This plan changes ${o.count} ${o.count > 1 ? "resources" : "resource"} that ${beside(`${github}/${o.repo}/pull/${o.number}`, by)} applied. ${o.unknown ? `Whether this branch has the commits of ${by} could not be checked: if not, ${undo}` : `This branch does not have the commits of ${by}, so ${undo}`}</p>\n`;
+    })
+    .join("");
+}
+
 function confirmPage(tenant: string, p: ConfirmPage, url: URL, github: string): Response {
   const pull = `${github}/${p.repo}/pull/${p.number}`;
   const cameBack = url.searchParams.has("changed") || url.searchParams.has("confirmed");
@@ -306,7 +317,7 @@ ${p.author === null ? "" : `<dt>Opened by</dt><dd>${esc(plain(p.author))}</dd>\n
 <p>${countsHtml([x.summary])}${log ? ` (${beside(log, "log")})` : ""}</p>
 <p class="small">State ${esc(`${x.state}/${x.workspace}`)} · folder <code>${esc(x.dir || ".")}</code></p>
 ${x.closed ? `<p class="notice">This plan is no longer open. Comment <code>tofugraph plan</code> on the pull request.</p>` : ""}
-${missingOutput(x.output, log)}${x.output === null ? "" : `<pre>${esc(x.output)}</pre>`}`);
+${overwrites(x, github)}${missingOutput(x.output, log)}${x.output === null ? "" : `<pre>${esc(x.output)}</pre>`}`);
   }
   parts.push(...confirmedPlans(p));
   const rest = p.others.filter((n) => !p.confirmed.some((c) => c.project === n));
