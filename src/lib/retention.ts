@@ -1,17 +1,21 @@
 // Revision retention.
 
 export interface RetentionPolicy {
-  /** Keep every revision younger than this many days. */
+  /** Keep every revision that stopped being current less than this many days ago. */
   keep_days?: number | null;
   /** Beyond keep_days, keep at most this many of the newest revisions. */
   keep_versions?: number | null;
-  /** Delete every revision older than this many days. */
+  /** Delete every revision that stopped being current more than this many days ago. */
   max_days?: number | null;
 }
 
 export interface RevisionInfo {
   number: number;
-  created_at: number; // milliseconds since the epoch
+  /**
+   * When it stopped being the current one, in milliseconds since the epoch: when the next revision replaced it, or
+   * the state was deleted. Its age counts from here. Not used for the head.
+   */
+  replaced_at: number;
 }
 
 const DAY = 86_400_000;
@@ -78,7 +82,9 @@ export function effectivePolicy(tenant: RetentionPolicy, override: RetentionPoli
 /**
  * Returns the revision numbers to delete. A revision is deleted when it is
  * older than max_days, or older than keep_days and outside the newest
- * keep_versions. The head revision and protected revisions (the bases of
+ * keep_versions. Its age counts from when it stopped being current, not from
+ * when it was written, so that a bad write to a state that had not changed
+ * for long does not take the good revision with it. The head revision and protected revisions (the bases of
  * open transactions) are never deleted; head is 0 for a deleted state, which
  * has none. With no policy nothing is deleted.
  */
@@ -93,7 +99,7 @@ export function revisionsToDelete(
   const out: number[] = [];
   newestFirst.forEach((r, rank) => {
     if (r.number === head || protectedRevs.has(r.number)) return;
-    const age = now - r.created_at;
+    const age = now - r.replaced_at;
     const tooOld = policy.max_days ? age > policy.max_days * DAY : false;
     const pastFloor = policy.keep_days ? age > policy.keep_days * DAY : true;
     const pastCount = policy.keep_versions ? rank >= policy.keep_versions : false;

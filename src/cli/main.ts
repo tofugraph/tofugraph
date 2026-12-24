@@ -561,7 +561,7 @@ retention
   });
 retention
   .command("set")
-  .description("set a policy: revisions older than --max-days, or older than --keep-days and beyond the newest --keep-versions, are deleted; for a tenant this replaces the policy, for a state the fields not given follow the tenant")
+  .description("set a policy: revisions older than --max-days, or older than --keep-days and beyond the newest --keep-versions, are deleted; a revision's age counts from when it was replaced or its state was deleted; for a tenant this replaces the policy, for a state the fields not given follow the tenant")
   .addOption(stateOption())
   .addOption(tenantOption())
   .option("--keep-days <n>", "keep every revision younger than this", int("--keep-days"))

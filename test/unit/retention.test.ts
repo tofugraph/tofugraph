@@ -3,8 +3,8 @@ import { effectivePolicy, floorError, parsePolicy, revisionsToDelete, validatePo
 
 const DAY = 86_400_000;
 const now = Date.UTC(2026, 11, 14);
-/** n revisions, one per day, the newest today. */
-const revs = (n: number) => Array.from({ length: n }, (_, i) => ({ number: i + 1, created_at: now - (n - 1 - i) * DAY }));
+/** n revisions, one replaced each day, the newest today. */
+const revs = (n: number) => Array.from({ length: n }, (_, i) => ({ number: i + 1, replaced_at: now - (n - 1 - i) * DAY }));
 
 describe("revisionsToDelete", () => {
   it("keeps everything without a policy", () => {
@@ -27,7 +27,7 @@ describe("revisionsToDelete", () => {
     const del = revisionsToDelete(r, { max_days: 360 }, 400, new Set([2]), now);
     expect(del).toEqual([1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39].slice(0, 38));
     // A state not written for a year keeps its head.
-    const old = [{ number: 7, created_at: now - 1000 * DAY }];
+    const old = [{ number: 7, replaced_at: now - 1000 * DAY }];
     expect(revisionsToDelete(old, { max_days: 360 }, 7, new Set(), now)).toEqual([]);
   });
 });
@@ -60,7 +60,7 @@ describe("policies", () => {
     expect(effectivePolicy({ keep_days: 120 }, { keep_days: 30, max_days: 60 })).toEqual({ keep_days: 120, max_days: 120 });
     const r = revs(200);
     const del = revisionsToDelete(r, effectivePolicy(tenant, { keep_days: null, keep_versions: null, max_days: 30 }), 200, new Set(), now);
-    expect(del.every((n) => now - r[n - 1]!.created_at > 90 * DAY)).toBe(true);
+    expect(del.every((n) => now - r[n - 1]!.replaced_at > 90 * DAY)).toBe(true);
   });
 
   it("never lets max_days delete inside keep_days, whichever policy sets each", () => {
@@ -70,7 +70,7 @@ describe("policies", () => {
     const r = revs(200);
     const del = revisionsToDelete(r, p, 200, new Set(), now);
     expect(del.length).toBeGreaterThan(0);
-    expect(del.every((n) => now - r[n - 1]!.created_at > 90 * DAY)).toBe(true);
+    expect(del.every((n) => now - r[n - 1]!.replaced_at > 90 * DAY)).toBe(true);
     // And the other way round: the tenant keeps 90 days, an override caps at 30.
     expect(effectivePolicy({ keep_days: 90 }, { max_days: 30 })).toEqual({ keep_days: 90, max_days: 90 });
   });

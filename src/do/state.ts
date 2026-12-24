@@ -31,7 +31,7 @@ import { refString, txCommand, type StateRef } from "../lib/names";
 import { allows, isRole, type Role } from "../lib/roles";
 import { backendMethods, backendPermission, stateRoute, validTxId, type BackendOp, type StateOp } from "../lib/access";
 import { Glob, globError } from "../lib/glob";
-import { effectivePolicy, floorError, parsePolicy, revisionsToDelete, type RetentionPolicy } from "../lib/retention";
+import { effectivePolicy, floorError, parsePolicy, revisionsToDelete, type RetentionPolicy, type RevisionInfo } from "../lib/retention";
 import { compileFilter, maskSensitive, type SearchItem } from "../lib/search";
 
 const CHUNK = 1024 * 1024; // revision blobs are stored in 1 MiB chunks
@@ -221,7 +221,7 @@ const LEGACY_RETRY = 10 * 60 * 1000;
 
 /**
  * How many days the history keeps a finished transaction, a delete's record among them. Servers before this one kept
- * them as long, counted from when they began.
+ * them as long, counted from when they began. A delete's record stays longer while the revision it ended is kept.
  */
 const HISTORY_DAYS = 400;
 
@@ -2378,20 +2378,34 @@ export class StateDO extends DurableObject<Env> {
   }
 
   /**
+   * Every stored revision with when it stopped being current: at the delete of the state it was the newest revision
+   * of, else when the next revision was written. Of a state that is deleted, all of them had by the delete, which
+   * updated_at tells. The value of a live state's head means nothing. A next revision that was pruned before its
+   * predecessor, which an open transaction kept, only makes the predecessor look younger than it is.
+   */
+  private replacedRevisions(): RevisionInfo[] {
+    const revs = this.sql.exec<{ number: number; created_at: number }>("SELECT number, created_at FROM revisions ORDER BY number").toArray();
+    const deletes = new Map(
+      this.sql
+        .exec<{ base_revision: number; committed_at: number }>("SELECT base_revision, committed_at FROM transactions WHERE kind = 'delete'")
+        .toArray()
+        .map((d) => [d.base_revision, d.committed_at]),
+    );
+    const last = this.meta()?.updated_at ?? Date.now();
+    return revs.map((r, i) => ({ number: r.number, replaced_at: deletes.get(r.number) ?? revs[i + 1]?.created_at ?? last }));
+  }
+
+  /**
    * Deletes revisions the policy no longer keeps. by is who asked; without
    * it, the daily alarm, which is recorded only when it deleted something.
    */
   async prune(policy: RetentionPolicy, by?: { ref: StateRef; c: Caller }): Promise<{ deleted: number[] }> {
     const head = this.head();
-    const revs = this.sql.exec<{ number: number; created_at: number }>("SELECT number, created_at FROM revisions").toArray();
     const open = this.sql.exec<{ base_revision: number }>("SELECT base_revision FROM transactions WHERE status = 'open'").toArray();
     const protectedRevs = new Set(open.map((o) => o.base_revision));
     const m = this.meta();
     const lastRev = m?.revision ?? 0;
-    // Nothing of a deleted state is current. Its newest revision was until the delete, which updated_at tells, so its
-    // age counts from there: a delete made by mistake can be undone, however long before it the state was last written.
-    if (m?.deleted) for (const r of revs) if (r.number === lastRev) r.created_at = m.updated_at;
-    const del = revisionsToDelete(revs, policy, head, protectedRevs, Date.now());
+    const del = revisionsToDelete(this.replacedRevisions(), policy, head, protectedRevs, Date.now());
     this.ctx.storage.transactionSync(() => {
       for (const n of del) {
         this.sql.exec("DELETE FROM revision_chunks WHERE number = ?", n);
@@ -2410,7 +2424,8 @@ export class StateDO extends DurableObject<Env> {
   /**
    * Deletes the state that discarded transactions held once it is
    * DISCARDED_STATE_DAYS old, and finished transactions 400 days after they
-   * ended. A transaction whose state is still kept is not deleted.
+   * ended. A transaction whose state is still kept is not deleted, nor is a
+   * delete's record while the revision it ended is kept, whose age it tells.
    */
   private cleanTransactions(): void {
     const now = Date.now();
@@ -2428,7 +2443,8 @@ export class StateDO extends DurableObject<Env> {
       this.sql.exec(
         `DELETE FROM transactions WHERE status != 'open' AND COALESCE(committed_at, aborted_at, created_at) < ?
            AND NOT EXISTS (SELECT 1 FROM tx_state WHERE tx_state.tx_id = transactions.id)
-           AND NOT EXISTS (SELECT 1 FROM tx_unsaved WHERE tx_unsaved.tx_id = transactions.id)`,
+           AND NOT EXISTS (SELECT 1 FROM tx_unsaved WHERE tx_unsaved.tx_id = transactions.id)
+           AND NOT (kind = 'delete' AND EXISTS (SELECT 1 FROM revisions WHERE revisions.number = transactions.base_revision))`,
         now - HISTORY_DAYS * DAY,
       );
       // Rows of transactions that are gone.
