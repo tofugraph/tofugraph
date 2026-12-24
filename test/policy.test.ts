@@ -291,6 +291,7 @@ describe("pull request settings", () => {
     Object.assign(gh.pulls.get(10)!, { state: "closed", merged: true, mergedBy: "alice", mergeCommit: "merge10" });
     await gh.webhook(h.url, "pull_request", gh.pullEvent("closed", 10));
     await until("note on #10", async () => gh.comment(10).includes("Nothing was applied on merge: it was merged into `release`, and only a merge into the default branch, `main`, applies."));
+    expect(gh.comment(10)).not.toContain("from a new pull request");
     expect((await h.runsOf(10)).filter((r) => r.command === "apply")).toEqual([]);
     // Its plan is discarded, so that its reservations do not stay.
     await until("#10 released", async () => (await h.api<{ transactions: unknown[] }>("GET", "/api/v1/states/acme/app/default/transactions?status=open", h.adminKey)).body.transactions.length === 0);

@@ -278,6 +278,8 @@ describe("a plan that changes what another pull request applied", () => {
     expect(gh.comment(21)).toContain(warning);
     // Its own plans change what #20 applied and #21 has not: nothing to say.
     expect(gh.comment(20)).not.toContain("may undo");
+    // It was applied before it was merged: nothing of it is missing.
+    expect(gh.comment(20)).not.toContain("was merged");
 
     // Once #21 applied it, there is nothing left to warn about.
     await apply(21, { a: "a21" });
@@ -339,3 +341,58 @@ async function registered(link: string): Promise<void> {
   const asked = await post("options", {});
   await post("answer", { answer: new Passkey(h.url).create(asked.options) });
 }
+
+describe("a merge that leaves changes unapplied", () => {
+  const unapplied = "This pull request was merged before its plans were applied: app. `main` now has their changes, which are not live. Apply them from a new pull request.";
+  const unplanned = "This pull request was merged without a finished plan: app. `main` may now have changes that are not live. Plan and apply them from a new pull request.";
+
+  it("says so for a plan nobody applied, and for one that still waited", async () => {
+    expect((await h.api("PUT", "/api/v1/tenants/acme/orchestration", ROOT_KEY, { repos: ["acme/infra"], require: [] })).status).toBe(200);
+    await plan(await open(30));
+    await plan(await open(31));
+    await commented(31, "waiting for #30");
+    await close(31, true);
+    await commented(31, unplanned);
+    expect(gh.comment(31)).not.toContain(unapplied);
+    await close(30, true);
+    await commented(30, unapplied);
+    expect(gh.comment(30)).not.toContain(unplanned);
+    await until("the plans released", async () => (await openTxs()).length === 0);
+    await nothingStarts(1500);
+  });
+
+  it("says so for an apply that no job had started yet", async () => {
+    await plan(await open(32));
+    await say(32, "tofugraph apply");
+    await until("the apply's dispatch", async () => gh.dispatches.length > taken);
+    taken = gh.dispatches.length;
+    await close(32, true);
+    await commented(32, unapplied);
+    await until("the plan released", async () => (await openTxs()).length === 0);
+  });
+
+  it("says nothing for a plan without changes, or when it was closed and not merged", async () => {
+    await plan(await open(33), []);
+    await close(33, true);
+    await plan(await open(34));
+    await close(34);
+    await until("the plan released", async () => (await openTxs()).length === 0);
+    await commented(34, "| [cancelled](");
+    expect(gh.comment(33)).not.toContain("was merged");
+    expect(gh.comment(34)).not.toContain("was merged");
+  });
+
+  it("says so with apply on merge for a project whose plan had not finished", async () => {
+    gh.configs.set("main", YML + "apply: on_merge\n");
+    gh.configs.set("m36", YML + "apply: on_merge\n");
+    await plan(await open(35));
+    await plan(await open(36));
+    await commented(36, "waiting for #35");
+    gh.pulls.get(36)!.mergeCommit = "m36";
+    await close(36, true);
+    await commented(36, unplanned);
+    await close(35);
+    await until("the plans released", async () => (await openTxs()).length === 0);
+    gh.configs.delete("main");
+  });
+});

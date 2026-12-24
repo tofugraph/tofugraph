@@ -359,7 +359,9 @@ describe("a plan that needs a confirmation", () => {
     expect(status("s10")!.state).toBe("pending");
     const at = gh.dispatches.length;
     await merge(10);
-    await pr.commented(10, "Nothing was applied on merge: These plans are not confirmed with a passkey: app.");
+    await pr.commented(10, "Nothing was applied on merge: These plans are not confirmed with a passkey: app. Plans can be confirmed only before the merge. Apply app from a new pull request.");
+    expect(gh.comment(10)).not.toContain("linked in this comment");
+    expect(gh.comment(10)).not.toContain("/ui/confirm/");
     expect(gh.dispatches.length).toBe(at);
     await released();
 
@@ -375,6 +377,21 @@ describe("a plan that needs a confirmation", () => {
     // A failed apply on merge keeps its plan, for another try.
     expect((await h.api("POST", pr.tx(plan.tx, "/abort"), h.adminKey, { reason: "test", discard_state: true })).status).toBe(200);
     await released();
+    gh.configs.set("main", YML);
+  });
+
+  it("is not asked for when a merge into another branch applies nothing", async () => {
+    gh.configs.set("main", ON_MERGE);
+    const seen = gh.dispatches.length;
+    h.commit("s16", "a2", "b1", YML);
+    gh.pulls.set(16, { number: 16, sha: "s16", ref: "pr16", base: "release", files: ["infra/app/main.tf"], mergeable: true, reviews: [] });
+    await gh.webhook(h.url, "pull_request", gh.pullEvent("opened", 16));
+    await pr.planJob(seen);
+    await pr.commented(16, "| not applied on merge |");
+    expect(gh.comment(16)).toContain("This pull request merges into `release`. Only a merge into the default branch, `main`, applies");
+    expect(gh.comment(16)).not.toContain("passkey");
+    await until("the status", async () => status("s16")?.state === "success");
+    await close(16);
     gh.configs.set("main", YML);
   });
 

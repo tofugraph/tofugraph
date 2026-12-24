@@ -370,6 +370,17 @@ export function withoutConfirmationRefusal(note: string | null): string | null {
   return at <= refused.length ? null : note.slice(0, at);
 }
 
+/** A branch's name as code in a note. */
+const branchCode = (name: string): string => `\`${name.replace(/`/g, "'")}\``;
+
+/** What a merged pull request's comment says of the projects with plans that nobody applied. */
+const unappliedNote = (branch: string, names: string[]): string =>
+  `This pull request was merged before its plans were applied: ${names.join(", ")}. ${branchCode(branch)} now has their changes, which are not live. Apply them from a new pull request.`;
+
+/** What it says of those whose plan had not finished, or had failed. */
+const unplannedNote = (branch: string, names: string[]): string =>
+  `This pull request was merged without a finished plan: ${names.join(", ")}. ${branchCode(branch)} may now have changes that are not live. Plan and apply them from a new pull request.`;
+
 const PLANS_CHANGED = "the pull request's plans changed since this page showed them; review them again";
 /** The most plan output one confirmation page holds. */
 const CONFIRM_PAGE_BYTES = 8 * 1024 * 1024;
@@ -1499,7 +1510,9 @@ export class Orchestrator {
     const cfg = this.config(pull);
     if (pr.merged && cfg?.apply === "on_merge") {
       const planned = this.views(pull).filter((v) => v.plan?.status === "succeeded" && planHasChanges(v.plan.summary) && !v.apply);
-      const notes: string[] = [];
+      // A merge into another branch than the default one applies nothing, whatever was planned: it says only that.
+      const unplanned = !pull.default_branch || pr.base.ref === pull.default_branch ? this.unapplied(pull).unplanned : [];
+      const notes = unplanned.length ? [unplannedNote(pr.base.ref, unplanned)] : [];
       const policy = await this.policyDigest(cfg);
       let ready = planned;
       if (planned.length && !policy) {
@@ -1522,6 +1535,7 @@ export class Orchestrator {
         let why: string[];
         let effective: string | null = null;
         let base = "";
+        let elsewhere = false;
         try {
           const refusal = this.applyRefusal(pull, cfg, this.projectsOf(cfg, ready.map((v) => v.name)));
           const teams = this.central().apply_teams;
@@ -1531,7 +1545,7 @@ export class Orchestrator {
           else if (teams.length && !(await this.inTeams(gh, teams, merger))) why = [`@${merger} merged it and is not a member of ${teams.join(" or ")}.`];
           // Only a merge into the default branch applies: the rules that protect that branch, such as required
           // reviews and statuses, need not hold for another branch, where anyone who may push could merge.
-          else if (pr.base.ref !== (base = await this.defaultBranch(pull))) why = [`it was merged into \`${pr.base.ref.replace(/`/g, "'")}\`, and only a merge into the default branch, \`${base.replace(/`/g, "'")}\`, applies.`];
+          else if ((elsewhere = pr.base.ref !== (base = await this.defaultBranch(pull)))) why = [`it was merged into ${branchCode(pr.base.ref)}, and only a merge into the default branch, ${branchCode(base)}, applies.`];
           else {
             const after = await this.mergedPolicy(gh, pull, pr, cfg);
             if ("error" in after) why = [after.error];
@@ -1582,16 +1596,45 @@ export class Orchestrator {
           await this.publish(pull);
           return;
         }
-        pull.note = why.length ? [...notes, `Nothing was applied on merge: ${why.join(" ")}`].join("\n\n") : notes.join("\n\n") || null;
+        // Changes merged into another branch are applied when that branch is merged into the default one.
+        const next = elsewhere ? "" : ` Apply ${ready.map((v) => v.name).join(", ")} from a new pull request.`;
+        pull.note = why.length ? [...notes, `Nothing was applied on merge: ${why.join(" ")}${next}`].join("\n\n") : notes.join("\n\n") || null;
       }
     }
     // The applies of a repository that applies on merge are the merge's own: one tried again after it started
     // them keeps them. Not one handed over, or left to be handed over, by a server before this one without the
     // settings it was approved under, which cannot be claimed: it is cancelled, and its plan discarded.
     await this.discardPlans(pull, null, pr.merged ? "the pull request was merged" : "the pull request was closed", !!pr.merged && cfg?.apply === "on_merge");
+    if (pr.merged && cfg?.apply === "before_merge") {
+      // Told once the applies that no runner had claimed are cancelled: one that runs by now goes on.
+      const { planned, unplanned } = this.unapplied(pull);
+      const notes: string[] = [];
+      if (planned.length) notes.push(unappliedNote(pr.base.ref, planned));
+      if (unplanned.length) notes.push(unplannedNote(pr.base.ref, unplanned));
+      if (notes.length) pull.note = notes.join("\n\n");
+    }
     this.savePull(pull);
     this.closeHandled(pull);
     await this.publish(pull);
+  }
+
+  /**
+   * The projects of a pull request being merged that have changes nobody applied, and those without a finished plan, so
+   * that whether they have changes is not known. It says the same before and after the merge discarded the plans, so
+   * that a merge tried again does too. What an apply may have changed is left out, since the held transactions say it,
+   * and so is every project while the projects that the head changes are not known.
+   */
+  private unapplied(pull: PullRow): { planned: string[]; unplanned: string[] } {
+    const out = { planned: [] as string[], unplanned: [] as string[] };
+    if (this.config(pull)?.sha !== pull.head_sha) return out;
+    const held = new Set(this.heldOf(pull).filter((h) => !h.aborting).map((h) => h.tx_id));
+    for (const { p, plan, apply } of this.projectRuns(pull)) {
+      if (apply && (ACTIVE.includes(apply.status) || apply.status === "succeeded")) continue;
+      if (plan?.tx_id && held.has(plan.tx_id)) continue;
+      if (!plan || plan.status === "failed" || !plan.summary) out.unplanned.push(p.name);
+      else if (planHasChanges(JSON.parse(plan.summary) as PlanSummary)) out.planned.push(p.name);
+    }
+    return out;
   }
 
   /** Records that the pull request's close, or merge, as it is recorded now, was handled. */
@@ -1913,7 +1956,9 @@ export class Orchestrator {
       const plan = this.confirmedPlan(runs.find((r) => r.command === "plan" && r.project === p.project && r.tx_id === p.tx_id && r.sha === pull.head_sha));
       return !plan || !this.passkeys.confirmation(plan);
     });
-    return missing.length ? `${NOT_CONFIRMED}${missing.map((p) => p.project).join(", ")}. Confirm them on the page linked in this comment.` : null;
+    // The page confirms only the plans of an open pull request (see confirmable).
+    const how = pull.state === "merged" ? "Plans can be confirmed only before the merge." : "Confirm them on the page linked in this comment.";
+    return missing.length ? `${NOT_CONFIRMED}${missing.map((p) => p.project).join(", ")}. ${how}` : null;
   }
 
   /** Why these plans may not be applied for lack of a confirmation, or an empty list. Throws when a transaction cannot be read. */
@@ -4002,7 +4047,8 @@ export class Orchestrator {
     }
     // With apply on merge, a pull request into another branch than the default one applies nothing when merged.
     const offBase = cfg?.apply === "on_merge" && pull.default_branch && pull.base_ref !== pull.default_branch ? { base: pull.base_ref, default: pull.default_branch } : null;
-    const confirm = await this.commentConfirmations(pull, cfg);
+    // So there is nothing to confirm for it either.
+    const confirm = offBase ? null : await this.commentConfirmations(pull, cfg);
     const input: CommentInput = { pull: { repo: pull.repo, number: pull.number }, sha: pull.head_sha, apply: cfg?.apply ?? "before_merge", projects, note: pull.note, configError: pull.config_error, unread: stale, held, leftOut, replan, offBase, confirm };
     let failed: unknown = null;
     if (comment) {

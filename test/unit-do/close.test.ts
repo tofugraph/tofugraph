@@ -401,3 +401,80 @@ describe("a close that a server before this one left to be tried again", () => {
     expect(t.o.getRun("p21")).toMatchObject({ status: "succeeded" });
   });
 });
+
+describe("a merge of a repository that applies before merging", () => {
+  it("names what nobody applied and what had no finished plan, also when it is tried again", async () => {
+    const aborted: string[] = [];
+    const t = orchDb((_, path) => {
+      const abort = /^transactions\/([^/]+)\/abort$/.exec(path);
+      // This plan's state object does not answer, so discarding it is tried again later.
+      if (abort?.[1] === "T-stuck") return json({ error: "unavailable" }, 503);
+      if (abort) return aborted.push(abort[1]!), json({ status: "aborted" });
+      // An apply may have changed what the held transaction reserved.
+      if (/^transactions\/[^/]+$/.test(path)) return json({ status: "open", applied: path.endsWith("/T-held") ? "2026-01-01T00:00:00Z" : null });
+      return json({ error: `unexpected ${path}` }, 500);
+    });
+    const names = ["ready", "applied", "applying", "queued", "stuck", "same", "held", "failed", "planning", "never"];
+    const projects = names.map((name) => ({ name, dir: `infra/${name}`, state: name, workspace: "default" }));
+    addPull(t, 20, "s1", [{ tx_id: "T-held", project: "held", tenant: "acme", state: "held", workspace: "default", why: "its apply stopped" }]);
+    t.db
+      .prepare("UPDATE pulls SET projects = ?, config = ?, note = 'an earlier note' WHERE number = 20")
+      .run(JSON.stringify(names), JSON.stringify({ apply: "before_merge", runner: "actions", require: [], base_require: [], policy: 1, projects, sha: "s1" }));
+    const plan = (name: string, status = "succeeded", changes: number | undefined = 1) => addRun(t, { id: `p-${name}`, number: 20, project: name, command: "plan", status, tx: `T-${name}`, changes });
+    const apply = (name: string, status: string) => addRun(t, { id: `a-${name}`, number: 20, project: name, command: "apply", status, tx: `T-${name}` });
+    for (const name of ["ready", "applied", "applying", "queued", "stuck", "held"]) plan(name);
+    plan("same", "succeeded", 0);
+    // One that conflicts with another plan fails with its summary known.
+    plan("failed", "failed");
+    addRun(t, { id: "p-planning", number: 20, project: "planning", command: "plan", status: "running", tx: "T-planning" });
+    apply("applied", "succeeded");
+    apply("applying", "running");
+    apply("queued", "dispatched");
+    apply("held", "failed");
+    t.o.gh = async () => github(closeEvent(20, "s1", true));
+    t.o.publish = async () => undefined;
+    const note = [
+      "This pull request was merged before its plans were applied: ready, queued, stuck. `main` now has their changes, which are not live. Apply them from a new pull request.",
+      "This pull request was merged without a finished plan: failed, planning, never. `main` may now have changes that are not live. Plan and apply them from a new pull request.",
+    ].join("\n\n");
+    await t.o.closed(1, REPO, closeEvent(20, "s1", true), false, false);
+    expect(pullRow(t, 20)).toMatchObject({ state: "merged", close_handled: "merged", note });
+    expect(aborted.sort()).toEqual(["T-planning", "T-queued", "T-ready"]);
+    // The server stopped before it recorded the merge as handled: the plans are discarded by now.
+    t.db.prepare("UPDATE pulls SET close_handled = NULL, note = NULL WHERE number = 20").run();
+    await t.o.closed(1, REPO, closeEvent(20, "s1", true), true, false);
+    expect(pullRow(t, 20)).toMatchObject({ close_handled: "merged", note });
+  });
+
+  it("names what had no plan with apply on merge too, but not when it was merged into another branch", async () => {
+    for (const [number, base, note] of [
+      [22, "main", "This pull request was merged without a finished plan: app. `main` may now have changes that are not live. Plan and apply them from a new pull request."],
+      [23, "release", null],
+    ] as const) {
+      const { t } = withAborts();
+      addPull(t, number, "s1");
+      const app = { name: "app", dir: "infra/app", state: "app", workspace: "default" };
+      t.db
+        .prepare(`UPDATE pulls SET projects = '["app"]', config = ?, default_branch = 'main' WHERE number = ?`)
+        .run(JSON.stringify({ apply: "on_merge", runner: "actions", require: [], base_require: [], policy: 1, projects: [app], sha: "s1" }), number);
+      const merged = { ...closeEvent(number, "s1", true), base: { ref: base, repo: { full_name: "acme/infra", id: 1 } } };
+      t.o.gh = async () => github(merged);
+      t.o.publish = async () => undefined;
+      await t.o.closed(1, REPO, merged, false, false);
+      expect(pullRow(t, number)).toMatchObject({ state: "merged", note });
+    }
+  });
+
+  it("names nothing while the projects its head changes are not known", async () => {
+    const { t } = withAborts();
+    addPull(t, 21, "s2");
+    const app = { name: "app", dir: "infra/app", state: "app", workspace: "default" };
+    t.db
+      .prepare(`UPDATE pulls SET projects = '["app"]', config = ? WHERE number = 21`)
+      .run(JSON.stringify({ apply: "before_merge", runner: "actions", require: [], base_require: [], policy: 1, projects: [app], sha: "s1" }));
+    t.o.gh = async () => github(closeEvent(21, "s2", true));
+    t.o.publish = async () => undefined;
+    await t.o.closed(1, REPO, closeEvent(21, "s2", true), false, false);
+    expect(pullRow(t, 21)).toMatchObject({ state: "merged", note: null });
+  });
+});
