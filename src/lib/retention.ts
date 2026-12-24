@@ -79,7 +79,8 @@ export function effectivePolicy(tenant: RetentionPolicy, override: RetentionPoli
  * Returns the revision numbers to delete. A revision is deleted when it is
  * older than max_days, or older than keep_days and outside the newest
  * keep_versions. The head revision and protected revisions (the bases of
- * open transactions) are never deleted. With no policy nothing is deleted.
+ * open transactions) are never deleted; head is 0 for a deleted state, which
+ * has none. With no policy nothing is deleted.
  */
 export function revisionsToDelete(
   revs: RevisionInfo[],

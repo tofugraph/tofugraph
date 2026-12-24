@@ -2386,8 +2386,12 @@ export class StateDO extends DurableObject<Env> {
     const revs = this.sql.exec<{ number: number; created_at: number }>("SELECT number, created_at FROM revisions").toArray();
     const open = this.sql.exec<{ base_revision: number }>("SELECT base_revision FROM transactions WHERE status = 'open'").toArray();
     const protectedRevs = new Set(open.map((o) => o.base_revision));
-    const lastRev = this.meta()?.revision ?? 0;
-    const del = revisionsToDelete(revs, policy, head || lastRev, protectedRevs, Date.now());
+    const m = this.meta();
+    const lastRev = m?.revision ?? 0;
+    // Nothing of a deleted state is current. Its newest revision was until the delete, which updated_at tells, so its
+    // age counts from there: a delete made by mistake can be undone, however long before it the state was last written.
+    if (m?.deleted) for (const r of revs) if (r.number === lastRev) r.created_at = m.updated_at;
+    const del = revisionsToDelete(revs, policy, head, protectedRevs, Date.now());
     this.ctx.storage.transactionSync(() => {
       for (const n of del) {
         this.sql.exec("DELETE FROM revision_chunks WHERE number = ?", n);
@@ -2396,7 +2400,6 @@ export class StateDO extends DurableObject<Env> {
       // Tombstones are only needed while an open transaction is based on an older revision.
       const minBase = open.length ? Math.min(...open.map((o) => o.base_revision)) : lastRev;
       this.sql.exec("DELETE FROM instances WHERE deleted = 1 AND last_rev <= ?", minBase);
-      const m = this.meta();
       const ref = by?.ref ?? (m ? { tenant: m.tenant, state: m.state, workspace: m.workspace } : null);
       if (ref && (by || del.length)) this.outbox(ref, by?.c ?? null, "state.prune", `${JSON.stringify(policy)}; deleted ${del.length} revisions`);
     });

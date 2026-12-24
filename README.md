@@ -174,6 +174,19 @@ A revision is deleted when it is older than `max_days`, or when it is older
 than `keep_days` and not among the newest `keep_versions`. The current
 revision is never deleted. With no policy, everything is kept.
 
+A deleted state has no current revision, so its newest one is deleted by the
+same rules, with its age counted from the delete. Without `max_days`, the
+newest `keep_versions` revisions, or all of them if that is not set either,
+are kept for good, also those of a deleted state. An open transaction keeps
+the revision it began on and the state it holds at least until it is
+committed or discarded.
+
+To bring back a state deleted by mistake, export its newest revision with
+`tofugraph states export --revision` and import that file with
+`tofugraph states import`. Do it before anything else writes to the state,
+such as an apply: from then on the old revision's age counts from the day it
+was written, so the next daily run may delete it.
+
 `retention set --tenant` replaces the tenant's policy with the options
 given. `retention set --state` overrides only the options given; the others
 follow the tenant. The tenant's `keep_days` is a floor: a state's
