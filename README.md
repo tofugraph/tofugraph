@@ -178,8 +178,8 @@ A deleted state has no current revision, so its newest one is deleted by the
 same rules, with its age counted from the delete. Without `max_days`, the
 newest `keep_versions` revisions, or all of them if that is not set either,
 are kept for good, also those of a deleted state. An open transaction keeps
-the revision it began on and the state it holds until it is committed or
-discarded.
+the revision it began on and the state it holds at least until it is
+committed or discarded.
 
 To bring back a state deleted by mistake, export its newest revision with
 `tofugraph states export --revision` and import that file with
