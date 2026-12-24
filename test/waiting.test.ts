@@ -343,7 +343,7 @@ async function registered(link: string): Promise<void> {
 }
 
 describe("a merge that leaves changes unapplied", () => {
-  const unapplied = "This pull request was merged before its plans were applied: app. `main` now has their changes, which are not live. Apply them from a new pull request.";
+  const unapplied = "This pull request was merged before its plans were applied: app. `main` now has their changes, which are not live unless they were applied another way. If they are not, apply them from a new pull request.";
   const unplanned = "This pull request was merged without a finished plan: app. `main` may now have changes that are not live. Plan and apply them from a new pull request.";
 
   it("says so for a plan nobody applied, and for one that still waited", async () => {
@@ -369,6 +369,32 @@ describe("a merge that leaves changes unapplied", () => {
     await close(32, true);
     await commented(32, unapplied);
     await until("the plan released", async () => (await openTxs()).length === 0);
+  });
+
+  it("does not say that changes applied outside the pull request are not live", async () => {
+    await plan(await open(37));
+    // A plain write to the state, as tofu apply on a workstation makes.
+    values.a = "a37";
+    expect((await write(h.adminKey)).status).toBe(200);
+    await close(37, true);
+    await commented(37, unapplied);
+    await until("the plan released", async () => (await openTxs()).length === 0);
+  });
+
+  it("says nothing for an apply that failed and whose transaction was committed by hand since", async () => {
+    await plan(await open(38));
+    await say(38, "tofugraph apply");
+    const j = await nextJob();
+    const saved = (await h.api<{ plan_sha256: string }>("GET", `${TXS}/${j.tx}`, h.adminKey)).body.plan_sha256;
+    expect((await h.api("POST", `${TXS}/${j.tx}/applying`, j.token, { plan_sha256: saved })).status).toBe(200);
+    values.a = "a38";
+    expect((await write(`${j.token}#${j.tx}`)).status).toBe(200);
+    await report(j, { ok: false, error: "the provider failed on the last resource" });
+    await commented(38, "Needs attention");
+    expect((await h.api("POST", `${TXS}/${j.tx}/commit`, h.adminKey, {})).status).toBe(200);
+    await close(38, true);
+    await until("the merge handled", async () => gh.comment(38).includes("| [cancelled]("));
+    expect(gh.comment(38)).not.toContain("was merged");
   });
 
   it("says nothing for a plan without changes, or when it was closed and not merged", async () => {

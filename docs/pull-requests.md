@@ -417,12 +417,14 @@ So:
   (when it has any) and the apply requirements are met, `mergeable` aside,
   and the pull request's other plans are discarded. Otherwise the comment says why nothing was applied, and the plans are
   discarded, as they are when a pull request is closed. With
-  `apply: before_merge`, a merge applies nothing: plans that nobody applied
-  are discarded, and the comment names their projects, since the branch now
-  has changes that are not live. In both modes it also names the projects
-  that had no finished plan, because it failed, still ran or waited, or was
-  never made. Apply them from a new pull request that changes them, or
-  comment `tofugraph plan -p NAME` on one that does not. A close or merge
+  `apply: before_merge`, a merge applies nothing: plans that were not
+  applied are discarded, and the comment names their projects, since the
+  branch now has changes that are not live, unless they were applied another
+  way, for example from a workstation. In both modes it also names the
+  projects that had no finished plan, because it failed, still ran or
+  waited, or was never made; with `apply: on_merge`, only after a merge into
+  the default branch. Apply them from a new pull request that changes them,
+  or comment `tofugraph plan -p NAME` on one that does not. A close or merge
   that cannot be handled, for example while GitHub does not answer, is
   tried again, as every webhook delivery is. A merge tried again goes on
   where it stopped: the applies it already started are kept, and while
