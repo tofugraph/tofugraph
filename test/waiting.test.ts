@@ -298,8 +298,12 @@ describe("a plan that changes what another pull request applied", () => {
     gh.pulls.get(22)!.mergeCommit = "m22";
     await close(22, true);
     gh.contained.add("m22...s24");
-    await plan(await open(24));
+    const j = await open(24);
+    const asked = gh.requests.length;
+    await plan(j);
     await commented(24, "waiting for `tofugraph apply`");
+    // The merge was recorded from its event: one request says that the branch has it.
+    expect(gh.requests.slice(asked).filter((r) => /\/compare\/|\/pulls\/22$/.test(r))).toEqual(["GET /repos/acme/infra/compare/m22...s24"]);
     expect(gh.comment(24)).not.toContain("may undo");
     // A branch from before the merge does not have it.
     await plan(await open(25), [B]);

@@ -546,6 +546,7 @@ export class StateDO extends DurableObject<Env> {
     this.checkLock(url.searchParams.get("ID"));
     const m = this.meta();
     if (!m || m.deleted) return error(404, "no such state");
+    let freed = false;
     this.ctx.storage.transactionSync(() => {
       const now = Date.now();
       // A transaction that began before the delete cannot commit (see deletedAfter), so the instances need no
@@ -554,7 +555,7 @@ export class StateDO extends DurableObject<Env> {
       this.sql.exec("DELETE FROM edges");
       this.sql.exec("DELETE FROM outputs");
       // Nor can their reservations stand in the way of transactions on the new state.
-      this.sql.exec("DELETE FROM reservations");
+      freed = this.sql.exec("DELETE FROM reservations RETURNING address").toArray().length > 0;
       const id = randomId();
       this.sql.exec(
         "INSERT INTO transactions (id, kind, status, base_revision, revision, changes, actor, created_at, committed_at, log) VALUES (?, 'delete', 'committed', ?, NULL, '[]', ?, ?, ?, '[]')",
@@ -564,7 +565,7 @@ export class StateDO extends DurableObject<Env> {
       this.putMeta({ ...m, deleted: true, resources: 0, instances: 0, updated_at: now, revision: m.revision, generation: (m.generation ?? 0) + 1 });
       this.outbox(ref, c, "state.delete", "");
     });
-    this.released();
+    if (freed) this.released();
     this.afterWrite();
     return new Response(null, { status: 200 });
   }
@@ -1110,7 +1111,7 @@ export class StateDO extends DurableObject<Env> {
   /** Reserves the instances at addrs for transaction id, in place of those it had reserved. */
   private reserve(id: string, addrs: string[], c: Caller, planSha: unknown): TxRow {
     let t!: TxRow;
-    let had: string | null = null;
+    let freed = false;
     this.ctx.storage.transactionSync(() => {
       t = this.openTx(id);
       this.mayUse(t, c, true);
@@ -1131,9 +1132,9 @@ export class StateDO extends DurableObject<Env> {
         if (r && r.tx_id !== id) conflicts.push({ address: a, tx_id: r.tx_id, reason: "open" });
       }
       if (conflicts.length) throw new ConflictError("the plan changes resources that other transactions changed or reserved", this.labelled(conflicts));
-      had = t.intent;
       this.sql.exec("UPDATE transactions SET refused_intent = NULL WHERE id = ? AND refused_intent IS NOT NULL", id);
-      this.sql.exec("DELETE FROM reservations WHERE tx_id = ?", id);
+      const keep = new Set(addrs);
+      freed = this.unreserve(id).some((a) => !keep.has(a));
       // What is left on these addresses belongs to transactions from before a delete.
       for (const a of addrs) this.sql.exec("INSERT INTO reservations (address, tx_id) VALUES (?, ?) ON CONFLICT (address) DO UPDATE SET tx_id = excluded.tx_id", a, id);
       t.intent = JSON.stringify(addrs);
@@ -1142,8 +1143,13 @@ export class StateDO extends DurableObject<Env> {
       this.putTx(t);
       this.sql.exec("UPDATE transactions SET intent_plan = ? WHERE id = ?", t.intent_plan, id);
     });
-    if (had !== null && had !== t.intent) this.released();
+    if (freed) this.released();
     return t;
+  }
+
+  /** Gives up the instances transaction id reserved, and returns their addresses. */
+  private unreserve(id: string): string[] {
+    return this.sql.exec<{ address: string }>("DELETE FROM reservations WHERE tx_id = ? RETURNING address", id).toArray().map((r) => r.address);
   }
 
   /**
@@ -1601,6 +1607,7 @@ export class StateDO extends DurableObject<Env> {
     // Without state, nothing is written to the state, so a lock does not matter; with state, it is checked first.
     if (pendingRaw && this.currentLock()) throw new LockedError(this.currentLock()!.info);
     if (!pendingRaw) {
+      let freed = false;
       this.ctx.storage.transactionSync(() => {
         const now = this.openTx(id);
         const refusedNow = this.unsavedRefusal(id);
@@ -1617,13 +1624,13 @@ export class StateDO extends DurableObject<Env> {
         now.committed_at = Date.now();
         now.attention = null;
         this.log(now, "info", "committed with no state written");
-        this.sql.exec("DELETE FROM reservations WHERE tx_id = ?", id);
+        freed = this.unreserve(id).length > 0;
         this.sql.exec("DELETE FROM tx_plan WHERE tx_id = ?", id);
         this.putTx(now);
         Object.assign(t, now);
       });
       this.resolved(t, ref);
-      this.released();
+      if (freed) this.released();
       return t;
     }
     const pending = parseState(pendingRaw);
@@ -1725,6 +1732,7 @@ export class StateDO extends DurableObject<Env> {
     t.actor = actor || t.actor;
     t.attention = null;
     this.log(t, "info", `committed as revision ${(m?.revision ?? 0) + 1}`);
+    let freed = false;
     this.ctx.storage.transactionSync(() => {
       const l = this.currentLock();
       if (l) throw new LockedError(l.info);
@@ -1736,13 +1744,13 @@ export class StateDO extends DurableObject<Env> {
       if (drift.some((a) => now.has(a))) throw new HttpError(503, "another transaction reserved an instance this one changed outside its plan; try again");
       this.writeRevision(ref, prepared, graph, t);
       this.sql.exec("DELETE FROM tx_state WHERE tx_id = ?", id);
-      this.sql.exec("DELETE FROM reservations WHERE tx_id = ?", id);
+      freed = this.unreserve(id).length > 0;
       this.sql.exec("DELETE FROM tx_plan WHERE tx_id = ?", id);
     });
     this.afterWrite();
     const done = this.getTx(id);
     this.resolved(done, ref);
-    this.released();
+    if (freed) this.released();
     return done;
   }
 
@@ -1762,6 +1770,7 @@ export class StateDO extends DurableObject<Env> {
    */
   private abortTx(id: string, reason: string, c: Caller | null, discard = false, ref: StateRef | null = null, audit: string | null = null): TxRow {
     let t!: TxRow;
+    let freed = false;
     this.ctx.storage.transactionSync(() => {
       t = this.openTx(id);
       if (c) this.mayUse(t, c, true);
@@ -1778,13 +1787,13 @@ export class StateDO extends DurableObject<Env> {
       t.attention = null;
       this.log(t, applied ? "warn" : "info", reason);
       if (applied) this.log(t, "warn", `what the apply left was discarded; the state stays readable for ${DISCARDED_STATE_DAYS} days with ${txCommand("state", id)}`);
-      this.sql.exec("DELETE FROM reservations WHERE tx_id = ?", id);
+      freed = this.unreserve(id).length > 0;
       this.sql.exec("DELETE FROM tx_plan WHERE tx_id = ?", id);
       this.putTx(t);
       if (audit !== null && c && ref) this.outbox(ref, c, "tx.abort", audit);
     });
     if (ref) this.resolved(t, ref);
-    this.released();
+    if (freed) this.released();
     return t;
   }
 

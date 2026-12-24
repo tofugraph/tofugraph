@@ -392,8 +392,8 @@ So:
   same commit, once the instances are free: when the other plan is applied,
   or discarded by an unlock, a close or its expiry, or when it no longer
   changes them. A pull request that lets go because it plans again goes
-  first. Of several that wait on a state, the one that has waited longest is
-  planned first, and the others after it, one at a time. A push or
+  first. Of several that wait on a state, the oldest plan is made again
+  first, and the others after it, one at a time. A push or
   `tofugraph plan` plans at once instead, and `tofugraph unlock` or closing
   the pull request ends the wait. After 10 plans in a row that others got
   ahead of, the plan counts as failed until someone comments

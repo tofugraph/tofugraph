@@ -57,6 +57,14 @@ describe("what a refused plan waits for", () => {
     expect((await t.call("POST", "/api/transactions/nope/blockers", "tofugraph", "admin", {})).status).toBe(404);
   });
 
+  it("is kept only for the run that the transaction belongs to", async () => {
+    const t = await setUp();
+    const [one, late] = [await begin(t, "one"), await begin(t, "late")];
+    await reserve(t, one, [A]);
+    expect((await t.call("PUT", `/api/transactions/${late}/intent`, "alice", "admin", { addresses: [A] })).status).toBe(409);
+    expect(await blockers(t, late)).toBeNull();
+  });
+
   it("is nothing once the plan could reserve what it changes", async () => {
     const t = await setUp();
     const [one, two] = [await begin(t, "one"), await begin(t, "two")];
@@ -87,6 +95,54 @@ describe("a release of reservations", () => {
     await abort(t, three);
     await settle();
     expect(t.told()).toBe(1);
+  });
+
+  it("is not told when a transaction ends that reserved nothing", async () => {
+    const t = await setUp();
+    const [one, late, idle, other] = [await begin(t, "one"), await begin(t, "late"), await begin(t, "idle"), await begin(t, "other")];
+    await reserve(t, one, [A]);
+    await reserve(t, late, [A]);
+    await blockers(t, late);
+    // The refused plan's own transaction, as the orchestrator aborts it.
+    await abort(t, late);
+    await abort(t, idle);
+    // Nor when one reserves for the first time, or more.
+    await reserve(t, other, [B]);
+    await reserve(t, other, [B, C]);
+    await settle();
+    expect(t.told()).toBe(0);
+    await reserve(t, other, [C]);
+    await settle();
+    expect(t.told()).toBe(1);
+  });
+
+  it("counts a commit that writes state, and a delete of the state", async () => {
+    const t = await setUp();
+    const [one, late] = [await begin(t, "one"), await begin(t, "late")];
+    await reserve(t, one, [A]);
+    await reserve(t, late, [A]);
+    await blockers(t, late);
+    const state = (serial: number, input: string) => ({
+      version: 4, terraform_version: "1.13.11", serial, lineage: "L", outputs: {},
+      resources: [{ mode: "managed", type: "terraform_data", name: "a", provider: 'provider["terraform.io/builtin/terraform"]', instances: [{ schema_version: 0, attributes: { input } }] }],
+    });
+    const put = await t.call("POST", "/backend/put", "tofugraph", "admin", state(1, "1"), { "x-tg-tx": one });
+    expect(put.status, await put.clone().text()).toBe(200);
+    const done = await t.call("POST", `/api/transactions/${one}/commit`, "tofugraph", "admin", {});
+    expect(done.status, await done.clone().text()).toBe(200);
+    await settle();
+    expect(t.told()).toBe(1);
+
+    const two = await begin(t, "two");
+    await reserve(t, two, [A]);
+    const later = await begin(t, "later");
+    await reserve(t, later, [A]);
+    await blockers(t, later);
+    const gone = await t.call("POST", "/backend/delete", "tofugraph", "admin");
+    expect(gone.status, await gone.clone().text()).toBe(200);
+    await settle();
+    expect(t.told()).toBe(2);
+    expect(await blockers(t, later)).toEqual([]);
   });
 
   it("counts a plan that reserves something else instead, a commit, and an expiry", async () => {

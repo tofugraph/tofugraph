@@ -293,7 +293,11 @@ describe("plans that change what other pull requests change", () => {
     expect(renderComment(input(view("app", {}, apply("succeeded"))))).not.toContain("Check first");
     expect(renderComment(input(view("app", {}, apply("failed"))))).toContain("Check first");
     const seven = Array.from({ length: 7 }, (_, i) => ({ repo: PR.repo, number: 10 + i, address: "a.b", count: 1 }));
-    expect(renderComment(input(view("app", {}, { over: seven })))).toContain("app also changes what 2 more pull requests applied.");
+    expect(renderComment(input(view("app", {}, { over: seven })))).toContain("app also changes what 2 more pull requests applied, whose commits this branch does not have.");
+    // Those that could not be checked share a line.
+    const unknown = renderComment(input(view("app", {}, { over: seven.map((o) => ({ ...o, unknown: true })) })));
+    expect(unknown).toContain("**Check first:** app changes ` a.b ` and 6 more, which #10, #11, #12, #13, #14 and 2 more applied. Whether this branch has their commits could not be checked: if not, applying this plan may undo those changes.");
+    expect(unknown.split("Check first").length).toBe(2);
     // Kept whole when the outputs fill the comment.
     expect(renderComment(input(view("app", { output: "x\n".repeat(60_000) }, { over })))).toContain("**Check first:** app changes ` a.b `");
   });

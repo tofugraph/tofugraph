@@ -29,6 +29,7 @@ export interface FakePull {
   /** The repository (owner/name); the installation's first one unless set. */
   repo?: string;
   /** The commit a merge made. */
+  mergedAt?: string;
   mergeCommit?: string;
 }
 
@@ -171,6 +172,7 @@ export class FakeGitHub {
       merged: !!p.merged,
       merged_by: p.merged && p.mergedBy ? { login: p.mergedBy } : null,
       merge_commit_sha: p.merged ? (p.mergeCommit ?? null) : null,
+      merged_at: p.merged ? (p.mergedAt ?? "2026-01-01T00:00:00Z") : null,
       mergeable: p.mergeable,
       head: { sha: p.sha, ref: p.ref, repo: { full_name: p.fork ? "mallory/infra" : repo.full_name } },
       base: { ref: p.base ?? "main", repo },

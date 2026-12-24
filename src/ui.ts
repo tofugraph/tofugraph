@@ -8,7 +8,7 @@ import { randomSecret } from "./lib/crypto";
 import { githubUrls } from "./lib/github";
 import { drainRefused, HttpError, json } from "./lib/http";
 import { validTenant } from "./lib/names";
-import { cutBy, safeLink, type PlanSummary } from "./lib/orch/render";
+import { cutBy, MAX_OVER_SHOWN, mayUndo, overName, safeLink, unknownOver, type PlanSummary } from "./lib/orch/render";
 
 /** The page of a passkey link's ticket. */
 export const passkeyLink = (origin: string, tenant: string, ticket: string) => `${origin}/ui/passkeys/${encodeURIComponent(tenant)}?ticket=${encodeURIComponent(ticket)}`;
@@ -291,14 +291,18 @@ function settledTitle(p: ConfirmPage): string {
 }
 
 /** The other pull requests whose applied changes a plan may undo. The addresses are in the plan's output. */
-function overwrites(x: ConfirmPage["projects"][number], github: string): string {
-  return x.over
-    .map((o) => {
-      const by = `#${o.number}`;
-      const undo = `applying this plan may undo ${o.count > 1 ? "those changes" : "that change"}.`;
-      return `<p class="notice">This plan changes ${o.count} ${o.count > 1 ? "resources" : "resource"} that ${beside(`${github}/${o.repo}/pull/${o.number}`, by)} applied. ${o.unknown ? `Whether this branch has the commits of ${by} could not be checked: if not, ${undo}` : `This branch does not have the commits of ${by}, so ${undo}`}</p>\n`;
-    })
-    .join("");
+export function overNotices(x: Pick<ConfirmPage["projects"][number], "over">, repo: string, github: string): string {
+  const missing = x.over.filter((o) => !o.unknown);
+  const changes = (count: number) => `This plan changes ${count} ${count > 1 ? "resources" : "resource"} that`;
+  const notes = missing.slice(0, MAX_OVER_SHOWN).map((o) => {
+    const by = esc(overName(o, repo));
+    return `${changes(o.count)} ${beside(`${github}/${o.repo}/pull/${o.number}`, by)} applied. This branch does not have the commits of ${by}, so ${mayUndo(o.count)}`;
+  });
+  const more = missing.length - MAX_OVER_SHOWN;
+  if (more > 0) notes.push(`It also changes what ${more} more pull ${more === 1 ? "request" : "requests"} applied, whose commits this branch does not have.`);
+  const u = unknownOver(x.over, repo);
+  if (u) notes.push(`${changes(u.count)} ${esc(u.by)} applied. Whether this branch has those commits could not be checked: if not, ${mayUndo(u.count)}`);
+  return notes.map((n) => `<p class="notice">${n}</p>\n`).join("");
 }
 
 function confirmPage(tenant: string, p: ConfirmPage, url: URL, github: string): Response {
@@ -317,7 +321,7 @@ ${p.author === null ? "" : `<dt>Opened by</dt><dd>${esc(plain(p.author))}</dd>\n
 <p>${countsHtml([x.summary])}${log ? ` (${beside(log, "log")})` : ""}</p>
 <p class="small">State ${esc(`${x.state}/${x.workspace}`)} · folder <code>${esc(x.dir || ".")}</code></p>
 ${x.closed ? `<p class="notice">This plan is no longer open. Comment <code>tofugraph plan</code> on the pull request.</p>` : ""}
-${overwrites(x, github)}${missingOutput(x.output, log)}${x.output === null ? "" : `<pre>${esc(x.output)}</pre>`}`);
+${overNotices(x, p.repo, github)}${missingOutput(x.output, log)}${x.output === null ? "" : `<pre>${esc(x.output)}</pre>`}`);
   }
   parts.push(...confirmedPlans(p));
   const rest = p.others.filter((n) => !p.confirmed.some((c) => c.project === n));

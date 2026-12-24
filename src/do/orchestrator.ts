@@ -85,6 +85,10 @@ const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   // As they were when the pull request was last read; null for one stored before.
   ["pulls", "title", "TEXT"],
   ["pulls", "author", "TEXT"],
+  // The commit that its merge made on base_ref, and when; null until it is merged, and for one merged before these
+  // were recorded.
+  ["pulls", "merged_sha", "TEXT"],
+  ["pulls", "merged_at", "TEXT"],
   // For a plan that failed since others had reserved what it changes: the JSON list of PlanWait it waits for before it
   // is made again. An empty list is one that is made again now; null, one that waits for nothing.
   ["runs", "waits", "TEXT"],
@@ -312,8 +316,10 @@ const DISPATCH_TRIES = 6;
 const MAX_AGAIN = 10;
 /** How many waiting plans one alarm looks at. */
 const CHECK_BATCH = 50;
-/** How many other pull requests GitHub is asked about for one plan (see overwrites). */
-const MAX_OVER_ASKED = 10;
+/** How often a waiting plan is looked at without being told that anything was released, should that never arrive. */
+const RECHECK = 24 * 60 * MIN;
+/** How many requests GitHub gets to say what a plan's commit has of what others applied (see hasApplied). */
+const MAX_OVER_REQUESTS = 20;
 /** The first wait before a failed delivery or workflow dispatch is tried again; it doubles each time, up to RETRY_MAX. */
 const RETRY = MIN;
 const RETRY_MAX = 30 * MIN;
@@ -444,6 +450,9 @@ interface PullRow {
   /** JSON list of HeldTx: transactions an apply may have changed that no one has committed or discarded yet. */
   held: string;
   updated_at: number;
+  /** See ADDED_COLUMNS. */
+  merged_sha: string | null;
+  merged_at: string | null;
   [k: string]: SqlStorageValue;
 }
 
@@ -561,6 +570,7 @@ interface PullPayload {
   merged_by?: { login: string } | null;
   /** For a merged pull request, the commit the merge made on the base branch. */
   merge_commit_sha?: string | null;
+  merged_at?: string | null;
   head: { sha: string; ref: string; repo: { full_name: string } | null };
   base: { ref: string; repo: { full_name: string; id: number } };
   /**
@@ -1066,15 +1076,16 @@ export class Orchestrator {
   private savePull(p: PullRow): void {
     p.updated_at = Date.now();
     this.sql.exec(
-      `INSERT INTO pulls (repo, number, title, author, repo_id, installation_id, head_sha, base_ref, default_branch, fork, state, config, config_error, projects, note, comment_id, comment_hash, statuses, held, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO pulls (repo, number, title, author, repo_id, installation_id, head_sha, base_ref, default_branch, fork, state, config, config_error, projects, note, comment_id, comment_hash, statuses, held, updated_at, merged_sha, merged_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (repo, number) DO UPDATE SET title = excluded.title, author = excluded.author, repo_id = excluded.repo_id, installation_id = excluded.installation_id, head_sha = excluded.head_sha,
          base_ref = excluded.base_ref, default_branch = excluded.default_branch, fork = excluded.fork, state = excluded.state, config = excluded.config, config_error = excluded.config_error,
          projects = excluded.projects, note = excluded.note, comment_id = excluded.comment_id, comment_hash = excluded.comment_hash,
          statuses = excluded.statuses, held = excluded.held, updated_at = excluded.updated_at,
+         merged_sha = COALESCE(excluded.merged_sha, pulls.merged_sha), merged_at = COALESCE(excluded.merged_at, pulls.merged_at),
          close_handled = CASE WHEN excluded.state = 'open' THEN NULL ELSE pulls.close_handled END`,
       p.repo, p.number, p.title, p.author, p.repo_id, p.installation_id, p.head_sha, p.base_ref, p.default_branch, p.fork, p.state, p.config, p.config_error, p.projects, p.note,
-      p.comment_id, p.comment_hash, p.statuses, p.held, p.updated_at,
+      p.comment_id, p.comment_hash, p.statuses, p.held, p.updated_at, p.merged_sha, p.merged_at,
     );
   }
 
@@ -1083,10 +1094,13 @@ export class Orchestrator {
     const cur = this.pull(repo.full_name, pr.number);
     const fork = pr.head.repo?.full_name !== repo.full_name ? 1 : 0;
     const state = pr.merged ? "merged" : pr.state;
+    // Before a merge, GitHub names the commit it made to try one.
+    const merge = { merged_sha: (pr.merged && pr.merge_commit_sha) || null, merged_at: (pr.merged && pr.merged_at) || null };
     if (cur) {
       const moved = cur.head_sha !== pr.head.sha;
       // The default branch is kept as it was last read from GitHub: the event's may be older.
       Object.assign(cur, { title: pr.title ?? cur.title, author: pr.user?.login ?? cur.author, repo_id: repo.id, installation_id: installation, head_sha: pr.head.sha, base_ref: pr.base.ref, default_branch: cur.default_branch ?? repo.default_branch ?? null, fork, state });
+      if (merge.merged_sha) Object.assign(cur, merge);
       return { pull: cur, moved };
     }
     const pull: PullRow = {
@@ -1110,6 +1124,7 @@ export class Orchestrator {
       statuses: "{}",
       held: "[]",
       updated_at: 0,
+      ...merge,
     };
     return { pull, moved: true };
   }
@@ -2952,7 +2967,8 @@ export class Orchestrator {
   /**
    * What plan run r, which failed, waits for: the open transactions that reserve what it would change, which may be
    * none any more. null when it did not fail because of others; undefined when the state object cannot say. The state
-   * object calls reservationsReleased when any of them lets go.
+   * object calls reservationsReleased when any of them lets go; should that never arrive, they are asked for again
+   * after RECHECK.
    */
   private async blockersOf(r: RunRow): Promise<PlanWait[] | null | undefined> {
     if (r.command !== "plan" || !r.tx_id) return null;
@@ -2980,7 +2996,7 @@ export class Orchestrator {
     if (waits === null) return;
     if (waits === undefined) return this.checkLater(r);
     // With nothing left to wait for, it is made again now.
-    this.sql.exec("UPDATE runs SET waits = ?, check_at = ?, check_tries = 0 WHERE id = ?", JSON.stringify(waits), waits.length ? null : Date.now(), r.id);
+    this.sql.exec("UPDATE runs SET waits = ?, check_at = ?, check_tries = 0 WHERE id = ?", JSON.stringify(waits), Date.now() + (waits.length ? RECHECK : 0), r.id);
     this.armAlarm();
   }
 
@@ -3037,7 +3053,7 @@ export class Orchestrator {
       // It failed for another reason. One that waited, on a transaction that is no longer kept, waits for nothing.
       if (now === null && !before) return void stop();
       const keep = async (waits: PlanWait[]) => {
-        this.sql.exec("UPDATE runs SET waits = ?, check_at = NULL, check_tries = 0 WHERE id = ?", JSON.stringify(waits), id);
+        this.sql.exec("UPDATE runs SET waits = ?, check_at = ?, check_tries = 0 WHERE id = ?", JSON.stringify(waits), Date.now() + RECHECK, id);
         if (JSON.stringify(waits) !== r.waits) await this.publish(pull);
       };
       if (now?.length) return await keep(now);
@@ -3081,7 +3097,7 @@ export class Orchestrator {
   /**
    * Which of the transactions that last changed what a plan of pull changes were applied by other pull requests whose
    * commits its head does not have: applying the plan may undo what they applied. A pull request that was merged
-   * counts as had once its merge is. Never throws: what GitHub cannot say is told as such.
+   * counts as had once its merge is. Those that GitHub cannot say it of are told as such, last. Never throws.
    */
   private async overwrites(pull: PullRow, changes: LastChange[]): Promise<Overwrite[]> {
     const by = new Map<string, Overwrite & { sha: string }>();
@@ -3098,37 +3114,89 @@ export class Orchestrator {
       if (known) known.count += c.count;
       else by.set(`${a.repo}#${a.number}`, { ...a, address: c.address, count: c.count });
     }
-    const out: Overwrite[] = [];
-    let asked = 0;
-    for (const { sha, ...o } of by.values()) {
-      if (o.repo !== pull.repo) {
-        // No commit of this repository has another one's: it is told only while that pull request is not merged.
-        if (this.pull(o.repo, o.number)?.state !== "merged") out.push(o);
-        continue;
-      }
-      let has: boolean | null = null;
-      if (asked++ < MAX_OVER_ASKED) {
-        try {
-          has = await this.hasApplied(await this.gh(pull.installation_id), pull, o.number, sha);
-        } catch (e) {
-          console.error("comparing", pull.repo, pull.number, "with", o.number, e);
-        }
-      }
-      if (!has) out.push(has === null ? { ...o, unknown: true } : o);
+    const all = [...by.values()];
+    const has = await this.hasApplied(pull, all.filter((o) => o.repo === pull.repo));
+    const missing: Overwrite[] = [];
+    const unknown: Overwrite[] = [];
+    for (const { sha: _, ...o } of all) {
+      // No commit of this repository has another one's: it is told only while that pull request is not merged.
+      const had = o.repo === pull.repo ? has.get(o.number) : this.pull(o.repo, o.number)?.state === "merged";
+      if (had === undefined) unknown.push({ ...o, unknown: true });
+      else if (!had) missing.push(o);
     }
-    return out;
+    return [...missing, ...unknown];
   }
 
-  /** Whether the head of pull has commit sha, which pull request number applied, or that pull request's merge. */
-  private async hasApplied(gh: GitHub, pull: PullRow, number: number, sha: string): Promise<boolean> {
-    const has = async (commit: string) => {
-      // The second page leaves out the files changed, which can be large.
-      const c = await gh.json<{ status: string }>("GET", `/repos/${pull.repo}/compare/${encodeURIComponent(commit)}...${encodeURIComponent(pull.head_sha)}?per_page=1&page=2`);
-      return c.status === "ahead" || c.status === "identical";
+  /**
+   * Whether the head of pull has the commit that each of these pull requests of its repository applied, or that pull
+   * request's merge, by number; one that GitHub did not say it of is left out. It makes MAX_OVER_REQUESTS requests at
+   * most, first for those that are not merged. Of those merged into one branch, a head that has the merge of one has
+   * the merges before it too, so a branch that is up to date takes one request however many there are.
+   */
+  private async hasApplied(pull: PullRow, applied: { number: number; sha: string }[]): Promise<Map<number, boolean>> {
+    const out = new Map<number, boolean>();
+    if (!applied.length) return out;
+    let left = MAX_OVER_REQUESTS;
+    /** GitHub's answer, or null when it gives none or was asked enough. */
+    const ask = async <T>(path: string): Promise<T | null> => {
+      if (left <= 0) return null;
+      left--;
+      try {
+        return await (await this.gh(pull.installation_id)).json<T>("GET", `/repos/${pull.repo}/${path}`);
+      } catch (e) {
+        console.error("asking what", pull.repo, pull.number, "has:", path, e);
+        return null;
+      }
     };
-    if (await has(sha)) return true;
-    const pr = await gh.json<PullPayload>("GET", `/repos/${pull.repo}/pulls/${number}`);
-    return !!pr.merged && !!pr.merge_commit_sha && (await has(pr.merge_commit_sha));
+    const contains = async (commit: string): Promise<boolean | null> => {
+      // The second page leaves out the files changed, which can be large.
+      const c = await ask<{ status: string }>(`compare/${encodeURIComponent(commit)}...${encodeURIComponent(pull.head_sha)}?per_page=1&page=2`);
+      return c && (c.status === "ahead" || c.status === "identical");
+    };
+
+    /** Those that are merged, by the branch they were merged into. */
+    const merged = new Map<string, { number: number; sha: string; had?: boolean | null; merge: string; at: string }[]>();
+    const isMerged = (a: { number: number; sha: string; had?: boolean | null }, base: string, merge: string, at: string) =>
+      void merged.set(base, [...(merged.get(base) ?? []), { ...a, merge, at }]);
+    const rows = applied.map((a) => ({ a, row: this.pull(pull.repo, a.number) }));
+    const open = rows.filter(({ row }) => row?.state !== "merged");
+    for (const { a, row } of [...open, ...rows.filter((x) => !open.includes(x))]) {
+      if (row?.merged_sha && row.merged_at) {
+        isMerged(a, row.base_ref, row.merged_sha, row.merged_at);
+        continue;
+      }
+      // One recorded as merged is not asked for its own commit first: after a squash, only its merge is in the branch.
+      const had = row?.state === "merged" ? undefined : await contains(a.sha);
+      if (had) {
+        out.set(a.number, true);
+        continue;
+      }
+      const pr = await ask<PullPayload>(`pulls/${a.number}`);
+      if (pr?.merged && pr.merge_commit_sha && pr.merged_at) {
+        // Kept, so that it is asked once: it was merged before the server recorded this, or its event did not arrive.
+        this.sql.exec("UPDATE pulls SET merged_sha = ?, merged_at = ? WHERE repo = ? AND number = ?", pr.merge_commit_sha, pr.merged_at, pull.repo, a.number);
+        isMerged({ ...a, had }, pr.base.ref, pr.merge_commit_sha, pr.merged_at);
+      } else if (pr && !pr.merged && had === false) out.set(a.number, false);
+    }
+
+    for (const group of merged.values()) {
+      group.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
+      /** When the newest merge that the head has was made. */
+      let since: string | null = null;
+      for (const m of group) {
+        if (since !== null && m.at < since) {
+          out.set(m.number, true);
+          continue;
+        }
+        const merge = await contains(m.merge);
+        if (merge) since ??= m.at;
+        // A branch made from that pull request's branch has its commit without its merge.
+        const had = merge || (m.had !== undefined ? m.had : await contains(m.sha));
+        if (had) out.set(m.number, true);
+        else if (merge === false && had === false) out.set(m.number, false);
+      }
+    }
+    return out;
   }
 
   // ---- runner API ---------------------------------------------------------------
@@ -3830,7 +3898,7 @@ export class Orchestrator {
       for (const pull of this.sql.exec<PullRow>("SELECT * FROM pulls WHERE publish_at IS NOT NULL AND publish_at <= ?", now).toArray()) {
         await this.publish(pull);
       }
-      // The plan that waited longest goes first.
+      // The oldest plan goes first.
       const checks = this.sql.exec<{ id: string }>("SELECT id FROM runs WHERE check_at IS NOT NULL AND check_at <= ? ORDER BY created_at, id LIMIT ?", now, CHECK_BATCH).toArray();
       for (const { id } of checks) {
         try {

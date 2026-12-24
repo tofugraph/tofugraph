@@ -219,24 +219,46 @@ function waitLines(c: CommentInput): string[] {
 const resources = (x: { address: string; count: number }): string => `${inlineCode(x.address, 300)}${x.count > 1 ? ` and ${x.count - 1} more` : ""}`;
 
 /** How many pull requests a project's warning names. */
-const MAX_OVER_SHOWN = 5;
+export const MAX_OVER_SHOWN = 5;
 
-/** The plans that may undo what other pull requests applied, a line for each of those. */
+/**
+ * The plans that may undo what other pull requests applied: a line for each of those, and one for all that GitHub could
+ * not say it of.
+ */
 function overLines(c: CommentInput): string[] {
   return c.projects.flatMap((p) => {
     if (!p.over?.length || !hasChanges(p) || (p.apply && p.apply.status !== "failed" && p.apply.status !== "cancelled")) return [];
-    const lines = p.over.slice(0, MAX_OVER_SHOWN).flatMap((o) => {
-      const by = `${o.repo === c.pull.repo ? "" : o.repo}#${o.number}`;
-      const undo = `applying this plan may undo ${o.count > 1 ? "those changes" : "that change"}.`;
-      return [
-        "",
-        `**Check first:** ${p.name} changes ${resources(o)}, which ${by} applied. ${o.unknown ? `Whether this branch has ${by}'s commits could not be checked: if not, ${undo}` : `This branch does not have ${by}'s commits, so ${undo}`}`,
-      ];
+    const missing = p.over.filter((o) => !o.unknown);
+    const lines = missing.slice(0, MAX_OVER_SHOWN).map((o) => {
+      const by = overName(o, c.pull.repo);
+      return `**Check first:** ${p.name} changes ${resources(o)}, which ${by} applied. This branch does not have ${by}'s commits, so ${mayUndo(o.count)}`;
     });
-    const more = p.over.length - MAX_OVER_SHOWN;
-    if (more > 0) lines.push("", `${p.name} also changes what ${more} more pull ${more === 1 ? "request" : "requests"} applied.`);
-    return lines;
+    const more = missing.length - MAX_OVER_SHOWN;
+    if (more > 0) lines.push(`${p.name} also changes what ${more} more pull ${more === 1 ? "request" : "requests"} applied, whose commits this branch does not have.`);
+    const u = unknownOver(p.over, c.pull.repo);
+    if (u) lines.push(`**Check first:** ${p.name} changes ${resources(u)}, which ${u.by} applied. Whether this branch has ${u.whose} commits could not be checked: if not, ${mayUndo(u.count)}`);
+    return lines.flatMap((l) => ["", l]);
   });
+}
+
+/** How another pull request is named on one of repo. */
+export const overName = (o: Overwrite, repo: string): string => `${o.repo === repo ? "" : o.repo}#${o.number}`;
+
+export const mayUndo = (count: number): string => `applying this plan may undo ${count > 1 ? "those changes" : "that change"}.`;
+
+/** The pull requests that GitHub could not say it of, as one: their names, and how much they applied together. */
+export function unknownOver(over: Overwrite[], repo: string): { by: string; whose: string; address: string; count: number } | null {
+  const all = over.filter((o) => o.unknown);
+  if (!all.length) return null;
+  const names = all.slice(0, MAX_OVER_SHOWN).map((o) => overName(o, repo));
+  if (all.length > MAX_OVER_SHOWN) names.push(`${all.length - MAX_OVER_SHOWN} more`);
+  const last = names.pop()!;
+  return {
+    by: names.length ? `${names.join(", ")} and ${last}` : last,
+    whose: names.length ? "their" : `${last}'s`,
+    address: all[0]!.address,
+    count: all.reduce((n, o) => n + o.count, 0),
+  };
 }
 
 /** applying says whether an apply of the pull request is under way, which plans wait for; waited, what a failed plan waits for. */

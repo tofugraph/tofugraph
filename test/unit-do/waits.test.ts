@@ -3,6 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 import { GitHubError } from "../../src/lib/github";
+import { overNotices } from "../../src/ui";
 import { addPull, addRun, json, orchDb, pullRow, type OrchDb } from "./orchdb";
 
 const app = { name: "app", dir: "infra/app", state: "app", workspace: "default", autoplan: true, when_modified: [] };
@@ -50,6 +51,9 @@ function addWaiting(t: Setup, id: string, n: number, waits: object[] | null = [w
   t.db.prepare("UPDATE runs SET waits = ?, check_at = 1, error = 'it conflicts' WHERE id = ?").run(waits && JSON.stringify(waits), id);
 }
 
+/** Whether a run is looked at again in a day, should nobody tell of a release before. */
+const inADay = (t: Setup, id: string) => Math.abs(t.run(id).check_at - Date.now() - 24 * 60 * 60_000) < 60_000;
+
 const plans = (t: Setup, n: number) => t.db.prepare("SELECT status, again, waits FROM runs WHERE number = ? AND command = 'plan' ORDER BY created_at").all(n);
 
 describe("a failed plan", () => {
@@ -67,8 +71,41 @@ describe("a failed plan", () => {
     t.db.exec("UPDATE runs SET check_at = 1 WHERE id = 'p'");
     await t.orch.alarm();
     expect(JSON.parse(t.run("p").waits)).toEqual([{ ...blocker, pull: { repo: "acme/infra", number: 1, project: "app" } }]);
-    expect(t.run("p")).toMatchObject({ check_at: null, check_tries: 0 });
+    expect(t.run("p").check_tries).toBe(0);
+    expect(inADay(t, "p")).toBe(true);
     expect(t.dispatched).toEqual([]);
+  });
+
+  it("waits also when its runner stopped before it reported that", async () => {
+    const t = setUp(2);
+    addRun(t, { id: "p", number: 2, project: "app", command: "plan", status: "running", tx: "T-p" });
+    t.blockers = [blocker];
+    await t.o.fail(t.orch.getRun("p"), "the runner stopped sending heartbeats");
+    expect(t.run("p").status).toBe("failed");
+    expect(JSON.parse(t.run("p").waits)).toEqual([wait]);
+    expect(inADay(t, "p")).toBe(true);
+  });
+
+  it("is looked at after a release that came while it was asked what it waits for", async () => {
+    const t = setUp(2);
+    addRun(t, { id: "p", number: 2, project: "app", command: "plan", status: "running", tx: "T-p" });
+    let asked!: () => void;
+    const asking = new Promise<void>((r) => (asked = r));
+    let answer!: (r: Response) => void;
+    const handle = t.handle;
+    t.handle = (state, path, req) => {
+      if (!path.endsWith("/blockers")) return handle(state, path, req);
+      asked();
+      return new Promise((r) => (answer = r));
+    };
+    const reported = t.o.report("p", { ok: false, error: "it conflicts" });
+    await asking;
+    // The state object answers with what it knew before the release.
+    const released = t.orch.reservationsReleased("app", "default");
+    await new Promise((r) => setTimeout(r, 10));
+    answer(json({ blockers: [blocker] }));
+    await Promise.all([reported, released]);
+    expect(t.run("p").check_at).toBeLessThanOrEqual(Date.now());
   });
 
   it("waits for nothing when it failed for another reason", async () => {
@@ -94,10 +131,11 @@ describe("a plan that waited", () => {
   it("is made again once the state object says that nothing is left to wait for", async () => {
     const t = setUp(2);
     addWaiting(t, "p", 2);
-    t.db.exec("UPDATE runs SET check_at = NULL");
+    const later = Date.now() + 60_000;
+    t.db.prepare("UPDATE runs SET check_at = ?").run(later);
     t.blockers = [{ ...blocker, tx_id: "OTHER", label: null }];
     await t.orch.reservationsReleased("app", "other");
-    expect(t.run("p").check_at).toBeNull();
+    expect(t.run("p").check_at).toBe(later);
     await t.orch.reservationsReleased("app", "default");
     await t.orch.alarm();
     // Someone else has it now.
@@ -180,13 +218,13 @@ describe("a plan that waited", () => {
     addRun(t, { id: "one", number: 1, project: "app", command: "plan", status: "running", tx: "ONE" });
     await t.orch.alarm();
     expect(t.dispatched).toEqual([]);
-    expect(t.run("p2")).toMatchObject({ check_at: null });
+    expect(inADay(t, "p2")).toBe(true);
     expect(t.published).toBe(0);
     // The end of that plan has them looked at again: the older one is made, and the other one waits for that.
     t.blockers = null;
     await t.o.report("one", { ok: false, error: "invalid" });
     t.blockers = [];
-    expect(t.run("p2").check_at).not.toBeNull();
+    expect(t.run("p2").check_at).toBeLessThanOrEqual(Date.now());
     await t.orch.alarm();
     expect(t.dispatched).toEqual([2]);
     expect(t.run("p3").waits).not.toBeNull();
@@ -208,33 +246,51 @@ describe("a plan that waited", () => {
 
 describe("what a plan changes that others applied", () => {
   const change = (tx_id: string, address: string, count = 1) => ({ tx_id, address, count });
-  const applied = (t: Setup, n: number, tx: string, at = n) => addRun(t, { id: `a-${tx}`, number: n, project: "app", command: "apply", status: "succeeded", tx, at });
+  /** Pull request n applied commit s<n> in transaction tx. */
+  const applied = (t: Setup, n: number, tx = `T${n}`) => {
+    addRun(t, { id: `a-${tx}`, number: n, project: "app", command: "apply", status: "succeeded", tx, at: n });
+    t.db.prepare("UPDATE runs SET sha = ? WHERE id = ?").run(`s${n}`, `a-${tx}`);
+  };
+  /** Records that pull request n was merged as commit m<n>, on day n of a month. */
+  const merged = (t: Setup, n: number, base = "main") => {
+    addPull(t, n, `s${n}`);
+    t.db.prepare("UPDATE pulls SET state = 'merged', base_ref = ?, merged_sha = ?, merged_at = ? WHERE number = ?").run(base, `m${n}`, day(n), n);
+  };
+  const day = (n: number) => `2026-01-${String(n).padStart(2, "0")}T00:00:00Z`;
+
+  /** Plays GitHub: the commits the head has, and its pull requests. Returns what it was asked, in short. */
+  function github(t: Setup, has: string[], pulls: Record<number, object> = {}, fails: string[] = []): string[] {
+    const asked: string[] = [];
+    t.o.gh = async () => ({
+      json: async (_: string, path: string) => {
+        const [, what, id] = /^\/repos\/acme\/infra\/(compare|pulls)\/([^.?]+)/.exec(path)!;
+        asked.push(id!);
+        if (fails.includes(id!)) throw new GitHubError(502, "bad gateway");
+        if (what === "compare") return { status: has.includes(id!) ? "ahead" : "diverged" };
+        return pulls[Number(id)] ?? { merged: false, merge_commit_sha: "a test merge", merged_at: null };
+      },
+    });
+    return asked;
+  }
+
+  const told = async (t: Setup, changes: object[]) => ((await t.o.overwrites(pullRow(t, 1), changes)) as { number: number; unknown?: boolean }[]).map((o) => (o.unknown ? `${o.number}?` : `${o.number}`));
 
   it("is told by pull request, and is not known when GitHub cannot say", async () => {
     const t = setUp(1, 2, 3, 4);
     applied(t, 1, "OWN");
     applied(t, 2, "TWO-B");
     applied(t, 2, "TWO-A");
-    applied(t, 3, "THREE");
-    applied(t, 4, "FOUR");
-    t.db.exec("UPDATE runs SET sha = 's' || number");
-    const asked: string[] = [];
-    t.o.gh = async () => ({
-      json: async (_: string, path: string) => {
-        asked.push(path);
-        if (path.includes("/compare/s3...")) throw new GitHubError(502, "bad gateway");
-        if (path.includes("/compare/s4...")) return { status: "identical" };
-        if (path.includes("/compare/")) return { status: "diverged" };
-        return { merged: false, merge_commit_sha: "a test merge" };
-      },
-    });
-    const over = await t.o.overwrites(pullRow(t, 1), [change("CLI", "x.cli"), change("TWO-B", "x.b", 2), change("OWN", "x.own"), change("THREE", "x.c"), change("TWO-A", "x.a"), change("FOUR", "x.d")]);
+    applied(t, 3);
+    applied(t, 4);
+    const asked = github(t, ["s4"], {}, ["s3"]);
+    const over = await t.o.overwrites(pullRow(t, 1), [change("CLI", "x.cli"), change("T3", "x.c"), change("TWO-B", "x.b", 2), change("OWN", "x.own"), change("TWO-A", "x.a"), change("T4", "x.d")]);
+    // What is not known comes last, though it was applied last.
     expect(over).toEqual([
       { repo: "acme/infra", number: 2, address: "x.b", count: 3 },
       { repo: "acme/infra", number: 3, address: "x.c", count: 1, unknown: true },
     ]);
     // The commit GitHub made to try the merge of an open pull request is not asked about.
-    expect(asked.filter((p) => p.includes("test"))).toEqual([]);
+    expect(asked).toEqual(["s3", "3", "s2", "2", "s4"]);
   });
 
   it("is told for another repository's pull request until that is merged", async () => {
@@ -246,13 +302,82 @@ describe("what a plan changes that others applied", () => {
     expect(await t.o.overwrites(pullRow(t, 1), [change("TWO", "x.a")])).toEqual([]);
   });
 
-  it("asks GitHub about 10 pull requests at most, and says the others are not known", async () => {
+  it("takes one request for any number of merged ones when the branch is up to date", async () => {
     const t = setUp(1);
-    const changes = Array.from({ length: 12 }, (_, i) => change(`T${i}`, `x.r${i}`));
-    changes.forEach((c, i) => applied(t, 50 + i, c.tx_id));
-    let asked = 0;
-    t.o.gh = async () => ({ json: async () => (asked++, { status: "ahead" }) });
-    expect(await t.o.overwrites(pullRow(t, 1), changes)).toEqual([60, 61].map((number) => expect.objectContaining({ number, unknown: true })));
-    expect(asked).toBe(10);
+    const ns = Array.from({ length: 28 }, (_, i) => i + 2);
+    for (const n of ns) {
+      applied(t, n);
+      merged(t, n);
+    }
+    const asked = github(t, ns.map((n) => `m${n}`));
+    expect(await told(t, ns.map((n) => change(`T${n}`, "x.a")))).toEqual([]);
+    expect(asked).toEqual(["m29"]);
+  });
+
+  it("is told for the merges since the branch was made, but for one whose branch it was made from", async () => {
+    const t = setUp(1);
+    for (const n of [2, 3, 4, 5]) {
+      applied(t, n);
+      merged(t, n);
+    }
+    // One merged into another branch says nothing about main.
+    applied(t, 9);
+    merged(t, 9, "release");
+    const asked = github(t, ["m2", "m3", "s4"]);
+    expect(await told(t, [2, 3, 4, 5, 9].map((n) => change(`T${n}`, "x.a")))).toEqual(["5", "9"]);
+    expect(asked).toEqual(["m5", "s5", "m4", "s4", "m3", "m9", "s9"]);
+  });
+
+  it("goes on with an older merge when two were made at the same time, or one cannot be asked about", async () => {
+    const t = setUp(1);
+    for (const n of [2, 3, 4]) {
+      applied(t, n);
+      merged(t, n);
+    }
+    t.db.prepare("UPDATE pulls SET merged_at = ? WHERE number = 2").run(day(3));
+    const asked = github(t, ["m3"], {}, ["m4"]);
+    expect(await told(t, [4, 3, 2].map((n) => change(`T${n}`, "x.a")))).toEqual(["2", "4?"]);
+    expect(asked).toEqual(["m4", "s4", "m3", "m2", "s2"]);
+  });
+
+  it("reads a merge that was not recorded once", async () => {
+    const t = setUp(1, 3);
+    // Pull request 2 was merged before merges were recorded, and the event of 3's merge did not arrive.
+    applied(t, 2);
+    merged(t, 2);
+    t.db.exec("UPDATE pulls SET merged_sha = NULL, merged_at = NULL WHERE number = 2");
+    applied(t, 3);
+    const pr = (n: number) => ({ merged: true, merge_commit_sha: `m${n}`, merged_at: day(n), base: { ref: "main" } });
+    const asked = github(t, ["m2", "m3"], { 2: pr(2), 3: pr(3) });
+    const changes = [change("T2", "x.a"), change("T3", "x.b")];
+    expect(await told(t, changes)).toEqual([]);
+    expect(asked.splice(0)).toEqual(["s3", "3", "2", "m3"]);
+    expect(await told(t, changes)).toEqual([]);
+    expect(asked).toEqual(["m3"]);
+  });
+
+  it("asks GitHub 20 times at most, about those not merged first, and says the others are not known", async () => {
+    const t = setUp(1);
+    for (const n of [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]) {
+      applied(t, n);
+      if (n > 2) merged(t, n);
+    }
+    const asked = github(t, []);
+    expect(await told(t, [12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2].map((n) => change(`T${n}`, "x.a")))).toEqual(["12", "11", "10", "9", "8", "7", "6", "5", "4", "2", "3?"]);
+    expect(asked.length).toBe(20);
+    expect(asked.slice(0, 2)).toEqual(["s2", "2"]);
+  });
+
+  it("is told on the confirmation page, which names five of them at most", () => {
+    const REPO = "acme/infra";
+    const o = (number: number, more = {}) => ({ repo: REPO, number, address: "a.b", count: 1, ...more });
+    const html = overNotices({ over: [o(3, { repo: "acme/other", count: 2 }), ...[4, 5, 6, 7, 8, 9].map((n) => o(n)), o(10, { unknown: true }), o(11, { unknown: true })] }, REPO, "https://github.com");
+    expect(html).toContain(`This plan changes 2 resources that <a href="https://github.com/acme/other/pull/3" target="_blank" rel="noopener">acme/other#3</a> applied. This branch does not have the commits of acme/other#3, so applying this plan may undo those changes.`);
+    expect(html).toContain(">#7</a>");
+    expect(html).not.toContain("#8");
+    expect(html).toContain("It also changes what 2 more pull requests applied, whose commits this branch does not have.");
+    expect(html).toContain("This plan changes 2 resources that #10 and #11 applied. Whether this branch has those commits could not be checked: if not, applying this plan may undo those changes.");
+    expect(html.split("<p ").length).toBe(8);
+    expect(overNotices({ over: [] }, REPO, "https://github.com")).toBe("");
   });
 });
