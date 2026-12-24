@@ -3,6 +3,7 @@
 
 import { DatabaseSync } from "node:sqlite";
 import { vi } from "vitest";
+import type { RetentionPolicy } from "../../src/lib/retention";
 import { sqlStorage } from "./orchdb";
 
 vi.mock("cloudflare:workers", () => ({
@@ -19,12 +20,16 @@ vi.mock("cloudflare:workers", () => ({
 /** What the test answers for the tenant the state object calls. */
 export interface FakeTenant {
   legacyApplyRun: (state: string, workspace: string, tx: string) => Promise<string | null>;
+  /** The tenant's retention policy; none when left out. */
+  retention?: RetentionPolicy;
 }
 
 export interface StateDb {
   db: DatabaseSync;
   /** Sends a request to the state object as principal, with role and headers added. */
   call: (method: string, path: string, principal: string, role: string, body?: unknown, headers?: Record<string, string>) => Promise<Response>;
+  /** Runs the state object's alarm, as the platform does once a day. */
+  alarm: () => Promise<void>;
   tenant: FakeTenant;
 }
 
@@ -65,7 +70,7 @@ export async function stateDb(tenant: FakeTenant): Promise<StateDb> {
         legacyApplyRun: (s: string, w: string, t: string) => tenant.legacyApplyRun(s, w, t),
         stateChanged: async () => undefined,
         txResolved: async () => undefined,
-        retention: async () => ({}),
+        retention: async () => tenant.retention ?? {},
         recordAudits: async () => undefined,
       }),
     },
@@ -81,5 +86,5 @@ export async function stateDb(tenant: FakeTenant): Promise<StateDb> {
         body: body === undefined ? undefined : JSON.stringify(body),
       }),
     );
-  return { db, call, tenant };
+  return { db, call, alarm: () => obj.alarm(), tenant };
 }
