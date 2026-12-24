@@ -136,7 +136,9 @@ abort it.
 
 A transaction can carry a label, such as the pull request that opened it.
 Conflicts name the other transaction's label, so `tofugraph plan` reports
-`reserved by acme/infra#12 (network)` rather than only a transaction id.
+`reserved by acme/infra#12 (network)` rather than only a transaction id. A
+[pull request's plan](pull-requests.md#what-happens) that conflicts is made
+again by itself once the instances are free.
 
 ## How a commit is merged
 

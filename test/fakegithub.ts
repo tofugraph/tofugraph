@@ -29,6 +29,7 @@ export interface FakePull {
   /** The repository (owner/name); the installation's first one unless set. */
   repo?: string;
   /** The commit a merge made. */
+  mergedAt?: string;
   mergeCommit?: string;
 }
 
@@ -92,6 +93,8 @@ export class FakeGitHub {
   /** The bodies of installation token requests. */
   tokenRequests: Record<string, unknown>[] = [];
   pulls = new Map<number, FakePull>();
+  /** The commits that hold another one, as "<other>...<commit>"; for any other two, GitHub says they diverged. */
+  contained = new Set<string>();
   permissions = new Map<string, string>();
   /** Members of each team, by "org/slug". */
   teams = new Map<string, Set<string>>();
@@ -169,6 +172,7 @@ export class FakeGitHub {
       merged: !!p.merged,
       merged_by: p.merged && p.mergedBy ? { login: p.mergedBy } : null,
       merge_commit_sha: p.merged ? (p.mergeCommit ?? null) : null,
+      merged_at: p.merged ? (p.mergedAt ?? "2026-01-01T00:00:00Z") : null,
       mergeable: p.mergeable,
       head: { sha: p.sha, ref: p.ref, repo: { full_name: p.fork ? "mallory/infra" : repo.full_name } },
       base: { ref: p.base ?? "main", repo },
@@ -284,6 +288,7 @@ export class FakeGitHub {
       if (r[2] === "/reviews") return this.send(res, 200, this.page(p.reviews.map((x) => ({ user: { login: x.user }, state: x.state, commit_id: x.commit ?? p.sha, author_association: x.association ?? "COLLABORATOR" })), page));
       return this.send(res, 200, this.pullJson(p));
     }
+    if ((r = /^\/compare\/([^/]+\.\.\.[^/]+)$/.exec(rest))) return this.send(res, 200, { status: this.contained.has(r[1]!) ? "ahead" : "diverged" });
     if (rest === "/collaborators") {
       const perm = (p: string) => ({ admin: p === "admin", maintain: p === "maintain", push: ["admin", "maintain", "write"].includes(p), pull: true });
       return this.send(res, 200, page > 1 ? [] : [...this.permissions].map(([login, p]) => ({ login, permissions: perm(p) })));

@@ -52,6 +52,35 @@ export interface ProjectView {
   workspace: string;
   plan: RunView | null;
   apply: RunView | null;
+  /**
+   * What the plan, which failed since others had reserved what it changes, waits for before it is made again by
+   * itself; empty when it is made again now. null when it does not wait.
+   */
+  waits?: PlanWait[] | null;
+  /** What the plan changes that other pull requests applied and this commit does not have. */
+  over?: Overwrite[];
+}
+
+/** A transaction that reserved instances that a plan changes. */
+export interface PlanWait {
+  tx_id: string;
+  label: string | null;
+  /** The first of those instances, and how many there are. */
+  address: string;
+  count: number;
+  /** The pull request and the project whose plan it is; null for a transaction opened otherwise. */
+  pull: { repo: string; number: number; project: string } | null;
+}
+
+/** Another pull request that applied instances that a plan changes, and whose commits the plan's commit does not have. */
+export interface Overwrite {
+  repo: string;
+  number: number;
+  /** The first of those instances, and how many there are. */
+  address: string;
+  count: number;
+  /** GitHub could not say whether the plan's commit has them. */
+  unknown?: boolean;
 }
 
 /**
@@ -73,6 +102,8 @@ export interface HeldTx {
 }
 
 export interface CommentInput {
+  /** The pull request the comment is on. */
+  pull: { repo: string; number: number };
   sha: string;
   apply: ApplyMode;
   projects: ProjectView[];
@@ -146,8 +177,92 @@ function summaryText(s: PlanSummary | null): string {
   return t;
 }
 
-/** applying says whether an apply of the pull request is under way, which plans wait for. */
-export function planCell(r: RunView | null, applying = false): string {
+/** Whether a project's plan failed and is made again by itself. */
+const waits = (p: ProjectView): boolean => p.plan?.status === "failed" && !!p.waits;
+
+/** The names of what plans wait for, each once, as "#1 and 2 more". */
+function waitedFor(ws: PlanWait[], on: CommentInput["pull"]): string {
+  const names = [
+    ...new Set(
+      ws.map(({ pull: by }) => {
+        if (!by) return "another transaction";
+        if (by.repo !== on.repo) return `${by.repo}#${by.number}`;
+        return by.number === on.number ? by.project : `#${by.number}`;
+      }),
+    ),
+  ];
+  return `${names[0]}${names.length > 1 ? ` and ${names.length - 1} more` : ""}`;
+}
+
+/** How many transactions a waiting project's line names. */
+const MAX_WAITS_SHOWN = 5;
+
+/** What the projects that wait wait for, a line each. */
+function waitLines(c: CommentInput): string[] {
+  return c.projects.flatMap((p) => {
+    if (!waits(p) || !p.waits!.length) return [];
+    const parts = p.waits!.slice(0, MAX_WAITS_SHOWN).map((w) => {
+      const by = w.pull
+        ? w.pull.repo === c.pull.repo && w.pull.number === c.pull.number
+          ? `${w.pull.project} in this pull request`
+          : waitedFor([w], c.pull)
+        : `transaction ${inlineCode(w.tx_id, 100)}${w.label ? ` (${inlineCode(w.label, 100)})` : ""}`;
+      return `${resources(w)}, which ${by} reserved first`;
+    });
+    const more = p.waits!.length - parts.length;
+    if (more > 0) parts.push(`what ${more} more ${more === 1 ? "transaction" : "transactions"} reserved first`);
+    return ["", `${p.name} changes ${parts.join("; ")}. It is planned again by itself once ${p.waits!.length === 1 ? "that is" : "those are"} applied or discarded.`];
+  });
+}
+
+/** An address, with how many more there are. */
+const resources = (x: { address: string; count: number }): string => `${inlineCode(x.address, 300)}${x.count > 1 ? ` and ${x.count - 1} more` : ""}`;
+
+/** How many pull requests a project's warning names. */
+export const MAX_OVER_SHOWN = 5;
+
+/**
+ * The plans that may undo what other pull requests applied: a line for each of those, and one for all that GitHub could
+ * not say it of.
+ */
+function overLines(c: CommentInput): string[] {
+  return c.projects.flatMap((p) => {
+    if (!p.over?.length || !hasChanges(p) || (p.apply && p.apply.status !== "failed" && p.apply.status !== "cancelled")) return [];
+    const missing = p.over.filter((o) => !o.unknown);
+    const lines = missing.slice(0, MAX_OVER_SHOWN).map((o) => {
+      const by = overName(o, c.pull.repo);
+      return `**Check first:** ${p.name} changes ${resources(o)}, which ${by} applied. This branch does not have ${by}'s commits, so ${mayUndo(o.count)}`;
+    });
+    const more = missing.length - MAX_OVER_SHOWN;
+    if (more > 0) lines.push(`${p.name} also changes what ${more} more pull ${more === 1 ? "request" : "requests"} applied, whose commits this branch does not have.`);
+    const u = unknownOver(p.over, c.pull.repo);
+    if (u) lines.push(`**Check first:** ${p.name} changes ${resources(u)}, which ${u.by} applied. Whether this branch has ${u.whose} commits could not be checked: if not, ${mayUndo(u.count)}`);
+    return lines.flatMap((l) => ["", l]);
+  });
+}
+
+/** How another pull request is named on one of repo. */
+export const overName = (o: Overwrite, repo: string): string => `${o.repo === repo ? "" : o.repo}#${o.number}`;
+
+export const mayUndo = (count: number): string => `applying this plan may undo ${count > 1 ? "those changes" : "that change"}.`;
+
+/** The pull requests that GitHub could not say it of, as one: their names, and how much they applied together. */
+export function unknownOver(over: Overwrite[], repo: string): { by: string; whose: string; address: string; count: number } | null {
+  const all = over.filter((o) => o.unknown);
+  if (!all.length) return null;
+  const names = all.slice(0, MAX_OVER_SHOWN).map((o) => overName(o, repo));
+  if (all.length > MAX_OVER_SHOWN) names.push(`${all.length - MAX_OVER_SHOWN} more`);
+  const last = names.pop()!;
+  return {
+    by: names.length ? `${names.join(", ")} and ${last}` : last,
+    whose: names.length ? "their" : `${last}'s`,
+    address: all[0]!.address,
+    count: all.reduce((n, o) => n + o.count, 0),
+  };
+}
+
+/** applying says whether an apply of the pull request is under way, which plans wait for; waited, what a failed plan waits for. */
+export function planCell(r: RunView | null, applying = false, waited: string | null = null): string {
   if (!r) return "not planned";
   switch (r.status) {
     case "waiting":
@@ -159,7 +274,7 @@ export function planCell(r: RunView | null, applying = false): string {
     case "succeeded":
       return summaryText(r.summary);
     case "failed":
-      return "**failed**";
+      return waited ?? "**failed**";
     case "cancelled":
       return "cancelled";
   }
@@ -312,19 +427,20 @@ export function renderComment(c: CommentInput): string {
   lines.push(`Commit ${c.sha.slice(0, 7)}`, "", "| Project | State | Plan | Apply |", "| --- | --- | --- | --- |");
   const applying = c.projects.some((p) => p.apply && ["waiting", "dispatched", "running"].includes(p.apply.status));
   for (const p of c.projects) {
-    const plan = link(planCell(p.plan, applying), p.plan?.log_url ?? null);
+    const plan = link(planCell(p.plan, applying, waits(p) ? (p.waits!.length ? `waiting for ${waitedFor(p.waits!, c.pull)}` : "queued") : null), p.plan?.log_url ?? null);
     const apply = link(applyCell(p, c.apply, !!c.replan?.includes(p.name), !!c.offBase, !!c.confirm?.waiting.includes(p.name)), p.apply?.log_url ?? null);
     lines.push(`| ${p.name} | ${p.state}/${p.workspace} | ${plan} | ${apply} |`);
   }
+  lines.push(...waitLines(c));
   const details: { title: string; body: string }[] = [];
   for (const p of c.projects) {
     for (const r of [p.plan, p.apply]) {
       if (!r || (r.status !== "succeeded" && r.status !== "failed")) continue;
       const text = [r.error ? `Error: ${r.error}` : "", r.output ?? ""].filter(Boolean).join("\n\n");
-      if (text) details.push({ title: `${p.name}: ${r.command} ${r.status === "failed" ? "failed" : "output"}`, body: text });
+      if (text) details.push({ title: `${p.name}: ${r.command} ${r.status !== "failed" ? "output" : r === p.plan && waits(p) ? "waiting" : "failed"}`, body: text });
     }
   }
-  const footer: string[] = confirmLines(c.confirm, c.apply);
+  const footer: string[] = [...overLines(c), ...confirmLines(c.confirm, c.apply)];
   const pending = c.projects.filter((p) => hasChanges(p) && !p.apply && !c.confirm?.waiting.includes(p.name));
   if (pending.length && c.apply === "before_merge") {
     footer.push("", "Comment `tofugraph apply` to apply these plans, or `tofugraph help` for more.");
@@ -365,13 +481,17 @@ export interface CommitStatus {
 /** The tofugraph/plan and tofugraph/apply statuses for a pull request's head commit. */
 export function statuses(c: CommentInput): Record<"tofugraph/plan" | "tofugraph/apply", CommitStatus> {
   const plans = c.projects.map((p) => p.plan);
+  const waiting = c.projects.filter(waits);
+  const settled = c.projects.filter((p) => !waits(p)).map((p) => p.plan);
   let plan: CommitStatus;
   if (c.configError) plan = { state: "error", description: "invalid configuration" };
   else if (c.unread) plan = { state: "pending", description: "configuration not read at this commit yet" };
   else if (!c.projects.length) plan = { state: "success", description: "no project changed" };
-  else if (plans.some((r) => !r || r.status === "failed" || r.status === "cancelled")) {
-    const n = plans.filter((r) => r?.status === "failed").length;
+  else if (settled.some((r) => !r || r.status === "failed" || r.status === "cancelled")) {
+    const n = settled.filter((r) => r?.status === "failed").length;
     plan = n ? { state: "failure", description: `${n} of ${plans.length} plans failed` } : { state: "pending", description: "some projects are not planned" };
+  } else if (waiting.some((p) => p.waits!.length)) {
+    plan = { state: "pending", description: `waiting for ${waitedFor(waiting.flatMap((p) => p.waits!), c.pull)}; plans again by itself` };
   } else if (plans.some((r) => r!.status !== "succeeded")) plan = { state: "pending", description: `planning ${plans.length} ${plans.length === 1 ? "project" : "projects"}` };
   else {
     const changed = c.projects.filter(hasChanges).length;

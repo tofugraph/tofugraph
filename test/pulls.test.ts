@@ -219,12 +219,12 @@ describe.skipIf(!BIN)("pull requests", () => {
       ]),
     );
 
-    // #3 also changes a, which #1 reserved: its plan fails and names #1.
+    // #3 also changes a, which #1 reserved: its plan fails, names #1 and waits for it.
     await gh.webhook(url, "pull_request", gh.pullEvent("opened", 3));
     const [p3] = await finished(3, "plan");
     expect(p3!.status).toBe("failed");
     expect(p3!.error).toContain("terraform_data.a: reserved by acme/infra#1 (app)");
-    expect(gh.comment(3)).toContain("acme/infra#1");
+    expect(gh.comment(3)).toContain("app changes ` terraform_data.a ` and 1 more, which #1 reserved first.");
 
     // #4 touches no project: its statuses pass, and it gets a comment only once there is something to tell it.
     await gh.webhook(url, "pull_request", gh.pullEvent("opened", 4));
@@ -271,10 +271,10 @@ describe.skipIf(!BIN)("pull requests", () => {
     expect(gh.comment(1)).toMatch(/\| \[applied\]\(https:\/\/github\.example\/acme\/infra\/actions\/runs\/\d+\) \|/);
     expect(gh.latestStatuses("sha2")).toEqual(expect.arrayContaining([expect.objectContaining({ context: "tofugraph/apply", state: "success" })]));
 
-    // #3 can plan again now that #1 released a.
-    await gh.webhook(url, "issue_comment", gh.commentEvent(3, "alice", "tofugraph plan"));
+    // #3 is planned again by itself now that #1 released a, and says that it may undo what #1 applied.
     const [p3b] = await finished(3, "plan", 2);
     expect(p3b!.status, p3b!.error ?? "").toBe("succeeded");
+    await until("warning on #3", async () => gh.comment(3).includes("app changes ` terraform_data.a ` and 1 more, which #1 applied. This branch does not have #1's commits"));
 
     // A new push discards the old plan and releases its reservation.
     commit("sha3b", "a4", "b2");

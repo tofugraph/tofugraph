@@ -90,13 +90,13 @@ export function addRun(
   const at = r.at ?? Date.now();
   t.db
     .prepare(
-      `INSERT INTO runs (id, repo, number, project, project_json, command, executor, status, sha, tx_id, token_hash, summary, actor, created_at, started_at, finished_at, protocol)
-       VALUES (?, 'acme/infra', ?, ?, ?, ?, 'actions', ?, 's1', ?, ?, ?, 'alice', ?, ?, ?, ?)`,
+      `INSERT INTO runs (id, repo, number, project, project_json, command, executor, status, sha, tx_id, token_hash, summary, actor, created_at, started_at, finished_at, protocol, state)
+       VALUES (?, 'acme/infra', ?, ?, ?, ?, 'actions', ?, 's1', ?, ?, ?, 'alice', ?, ?, ?, ?, ?)`,
     )
     .run(
       r.id, r.number, r.project, project(r.project), r.command, r.status, r.tx, `hash-${r.id}`,
       r.changes === undefined ? null : JSON.stringify({ add: r.changes, change: 0, destroy: 0, instances: r.changes }),
-      at, at, r.status === "running" ? null : at, r.protocol === undefined ? 2 : r.protocol,
+      at, at, r.status === "running" ? null : at, r.protocol === undefined ? 2 : r.protocol, r.project,
     );
 }
 

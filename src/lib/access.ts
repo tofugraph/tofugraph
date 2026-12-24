@@ -93,7 +93,8 @@ export type StateOp =
   | "tx.unsaved.put"
   | "tx.freeze"
   | "tx.applying"
-  | "tx.fence";
+  | "tx.fence"
+  | "tx.blockers";
 
 /** A route: method, path pattern ("*" matches one segment), operation and the permission it needs. */
 type Route = readonly [method: string, pattern: readonly string[], op: StateOp, perm: Permission];
@@ -129,6 +130,8 @@ const ROUTES: readonly Route[] = [
   ["POST", ["transactions", "*", "applying"], "tx.applying", "apply"],
   // Only the orchestrator fences off a run that timed out before it started its apply.
   ["POST", ["transactions", "*", "fence"], "tx.fence", "admin"],
+  // Only the orchestrator asks what a refused plan waits for, and to be told when that is released.
+  ["POST", ["transactions", "*", "blockers"], "tx.blockers", "admin"],
   ["POST", ["transactions", "*", "commit"], "tx.commit", "apply"],
 ];
 
