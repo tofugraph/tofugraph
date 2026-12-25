@@ -154,7 +154,7 @@ section > h2 { text-align: center; margin-inline: auto; max-width: 36ch; }
 .steps li { position: relative; }
 .steps .tray { max-width: 15rem; margin-bottom: 1rem; }
 .steps li + li::before { content: ""; position: absolute; left: -1.55rem; top: 4rem; width: .7rem; height: .7rem; border: solid var(--soft); border-width: 2.5px 2.5px 0 0; rotate: 45deg; }
-.steps p, .cards p, .stop-box p, .swap p, .todo p { color: var(--soft); margin-top: .45rem; }
+.steps p, .cards p, .stop-box p, .swap p, .todo p, .users p { color: var(--soft); margin-top: .45rem; }
 .more { text-align: center; margin-top: 2.25rem; font-weight: 650; }
 
 .cards { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 1.25rem; margin-top: clamp(2rem, 4vw, 3.25rem); }
@@ -218,6 +218,9 @@ th, td { text-align: left; vertical-align: top; padding: .55rem .9rem .55rem 0; 
 .know dl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2.25rem 2.5rem; margin: clamp(2rem, 4vw, 3.25rem) 0 0; }
 dt { font: 700 1.25rem/1.25 var(--head); margin-bottom: .4rem; }
 dd { margin: 0; color: var(--soft); }
+.users { list-style: none; display: flex; flex-wrap: wrap; justify-content: center; gap: 1.25rem; margin: clamp(2rem, 4vw, 3.25rem) 0 0; padding: 0; }
+.users li { width: min(100%, 23rem); border: 1px solid var(--rule); border-radius: 20px; background: var(--card); padding: 1.4rem 1.6rem; text-align: center; }
+.users p::first-letter { text-transform: uppercase; }
 .close { background: var(--field); color: var(--field-ink); }
 .close .actions { margin-top: 1.75rem; }
 .close .quiet { border-color: currentColor; }

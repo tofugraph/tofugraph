@@ -213,6 +213,13 @@ follow the tenant. The tenant's `keep_days` is a floor: a state's
 - [docs/architecture.md](docs/architecture.md): how it runs on Workers and Durable Objects
 - [docs/development.md](docs/development.md): building and testing
 
+## Who uses Tofugraph
+
+- [Namegarage](https://namegarage.com): premium domain names for sale
+
+Do you use Tofugraph too? Add yourself to this list with a pull request. The
+[website](https://tofugraph.dev/#users) shows the same list.
+
 ## License
 
 [MIT](LICENSE)
