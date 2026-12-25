@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { countsText, settingChanges } from "../../src/ui";
+import { countsText, outputHtml, settingChanges } from "../../src/ui";
 
 describe("what a plan changes, in words", () => {
   it("names what is destroyed first, and leaves out what is not there", () => {
@@ -40,5 +40,39 @@ describe("the settings that change", () => {
   it("are not known when the stored ones cannot be read", () => {
     expect(settingChanges("{broken", {})).toBeNull();
     expect(settingChanges("[]", {})).toBeNull();
+  });
+});
+
+describe("a plan's output on the confirmation page", () => {
+  const output = `- Installing hashicorp/random...
+
+OpenTofu will perform the following actions:
+
+  # terraform_data.a will be updated in-place
+  ~ resource "terraform_data" "a" {
+      ~ input = <<-EOT
+            - one
+          + - <two>
+        EOT
+    }
++/- resource "terraform_data" "b" {
+    }
+
+Plan: 1 to add, 1 to change, 1 to destroy.
+`;
+
+  it("keeps its text and has the lines that change something in color", () => {
+    const html = outputHtml(output);
+    expect(html).toContain('\n<span class="change">  ~ resource &#34;terraform_data&#34; &#34;a&#34; {</span>\n');
+    expect(html).toContain('\n            - one\n<span class="add">          + - &#60;two&#62;</span>\n');
+    expect(html).toContain('\n<span class="destroy">+/- resource ');
+    expect(html.match(/<span/g)).toHaveLength(4);
+    const text = html.replace(/<\/?span[^>]*>/g, "").replace(/&#(\d+);/g, (_, c) => String.fromCharCode(Number(c)));
+    expect(text).toBe(output);
+  });
+
+  it("is read as cut when its start is missing", () => {
+    expect(outputHtml('... (12 characters cut)\n      - id = "x"')).toBe('... (12 characters cut)\n<span class="destroy">      - id = &#34;x&#34;</span>');
+    expect(outputHtml('      - id = "x"')).not.toContain("<span");
   });
 });

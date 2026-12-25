@@ -9,6 +9,7 @@ import { githubUrls } from "./lib/github";
 import { drainRefused, HttpError, json } from "./lib/http";
 import { validTenant } from "./lib/names";
 import { cutBy, MAX_OVER_SHOWN, mayUndo, overName, safeLink, unknownOver, type PlanSummary } from "./lib/orch/render";
+import { planLines } from "./lib/orch/plan-text";
 
 /** The page of a passkey link's ticket. */
 export const passkeyLink = (origin: string, tenant: string, ticket: string) => `${origin}/ui/passkeys/${encodeURIComponent(tenant)}?ticket=${encodeURIComponent(ticket)}`;
@@ -19,8 +20,8 @@ const MAX_BODY = 64 * 1024;
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 const STYLE = `
-:root{color-scheme:light dark;--paper:#fff;--ink:#17241a;--soft:#4c5a4e;--link:#2d5f1c;--on-link:#fff;--link-over:#23490f;--red:#b8311a;--focus:#2450cf;--rule:#d5decb;--wash:#f3f7ea;--warn:#fff4d6;--warn-rule:#d9a520}
-@media (prefers-color-scheme:dark){:root{--paper:#101a13;--ink:#e9f1df;--soft:#aebcab;--link:#b5dc72;--on-link:#101a13;--link-over:#cbec92;--red:#ff8f78;--focus:#8cabff;--rule:#2c3b2f;--wash:#16241a;--warn:#33290c;--warn-rule:#8d6d1a}}
+:root{color-scheme:light dark;--paper:#fff;--ink:#17241a;--soft:#4c5a4e;--link:#2d5f1c;--on-link:#fff;--link-over:#23490f;--red:#b8311a;--focus:#2450cf;--rule:#d5decb;--wash:#f3f7ea;--warn:#fff4d6;--warn-rule:#d9a520;--add:#1d6b2c;--change:#875000}
+@media (prefers-color-scheme:dark){:root{--paper:#101a13;--ink:#e9f1df;--soft:#aebcab;--link:#b5dc72;--on-link:#101a13;--link-over:#cbec92;--red:#ff8f78;--focus:#8cabff;--rule:#2c3b2f;--wash:#16241a;--warn:#33290c;--warn-rule:#8d6d1a;--add:#7ed68c;--change:#f0b95c}}
 body{font:16px/1.5 system-ui,sans-serif;max-width:60rem;margin:0 auto;padding:1.25rem 1rem 4rem;background:var(--paper);color:var(--ink)}
 header{color:var(--soft);font-size:.9rem;margin-bottom:2rem}
 h1{font-size:1.6rem;line-height:1.25;margin:0 0 1rem}h1:focus{outline:none}h2{font-size:1.15rem;margin:2.25rem 0 .25rem}
@@ -33,7 +34,7 @@ table{border-collapse:collapse;width:100%;table-layout:fixed}th,td{text-align:le
 button{font:inherit;font-weight:600;padding:.7rem 1.3rem;border:0;border-radius:.4rem;background:var(--link);color:var(--on-link);cursor:pointer}
 button:hover{background:var(--link-over)}button[aria-disabled=true]{opacity:.6;cursor:progress}
 :is(a,button,summary):focus-visible{outline:3px solid var(--focus);outline-offset:3px;border-radius:.2rem}
-.destroys{color:var(--red)}.total{font-size:1.1rem;margin-top:2.25rem}
+.destroys,pre .destroy{color:var(--red)}pre .add{color:var(--add)}pre .change{color:var(--change)}.total{font-size:1.1rem;margin-top:2.25rem}
 .notice{border:1px solid var(--warn-rule);border-radius:.4rem;background:var(--warn);padding:.6rem .8rem}
 .small{color:var(--soft);font-size:.9rem}
 #says:empty,#step:empty{display:none}#says[data-state]{font-weight:600}#says[data-state=waiting]{color:var(--soft)}#says[data-state=failed]{color:var(--red)}`;
@@ -226,6 +227,12 @@ function missingOutput(output: string | null, log: string | null): string {
   return `<p class="notice">${what} ${where}</p>\n`;
 }
 
+/** A plan's output, unchanged, with the lines that add, change or destroy something in color. */
+export const outputHtml = (output: string) =>
+  planLines(output, cutBy(output) > 0)
+    .map(({ text, mark }) => (mark ? `<span class="${mark}">${esc(text)}</span>` : esc(text)))
+    .join("\n");
+
 /** A link that opens beside the page, which stays as it is. */
 const beside = (url: string, html: string) => `<a href="${esc(url)}" target="_blank" rel="noopener">${html}</a>`;
 
@@ -321,7 +328,7 @@ ${p.author === null ? "" : `<dt>Opened by</dt><dd>${esc(plain(p.author))}</dd>\n
 <p>${countsHtml([x.summary])}${log ? ` (${beside(log, "log")})` : ""}</p>
 <p class="small">State ${esc(`${x.state}/${x.workspace}`)} · folder <code>${esc(x.dir || ".")}</code></p>
 ${x.closed ? `<p class="notice">This plan is no longer open. Comment <code>tofugraph plan</code> on the pull request.</p>` : ""}
-${overNotices(x, p.repo, github)}${missingOutput(x.output, log)}${x.output === null ? "" : `<pre>${esc(x.output)}</pre>`}`);
+${overNotices(x, p.repo, github)}${missingOutput(x.output, log)}${x.output === null ? "" : `<pre>${outputHtml(x.output)}</pre>`}`);
   }
   parts.push(...confirmedPlans(p));
   const rest = p.others.filter((n) => !p.confirmed.some((c) => c.project === n));

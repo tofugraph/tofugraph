@@ -2,6 +2,7 @@
 
 import type { ApplyMode } from "./config";
 import { txCommand } from "../names";
+import { asDiff } from "./plan-text";
 
 export const COMMENT_MARKER = "<!-- tofugraph -->";
 /** GitHub's limit is 65,536 characters; leave room for the table and notes. */
@@ -163,9 +164,12 @@ export function escapeFence(text: string): string {
   return text.replace(/``(?=`)/g, "``\u200b");
 }
 
-/** A code block. Escape the text before cutting it to size: escaping an escaped text does not make it longer. */
+/**
+ * A code block that GitHub colors as a diff, for text from asDiff. Escape the text before cutting it to size:
+ * escaping an escaped text does not make it longer.
+ */
 function fence(text: string): string {
-  return "```\n" + escapeFence(text).replace(/\s+$/, "") + "\n```";
+  return "```diff\n" + escapeFence(text).replace(/\s+$/, "") + "\n```";
 }
 
 function summaryText(s: PlanSummary | null): string {
@@ -436,7 +440,7 @@ export function renderComment(c: CommentInput): string {
   for (const p of c.projects) {
     for (const r of [p.plan, p.apply]) {
       if (!r || (r.status !== "succeeded" && r.status !== "failed")) continue;
-      const text = [r.error ? `Error: ${r.error}` : "", r.output ?? ""].filter(Boolean).join("\n\n");
+      const text = [r.error ? asDiff(`Error: ${r.error}`) : "", r.output ? asDiff(r.output, cutBy(r.output) > 0) : ""].filter(Boolean).join("\n\n");
       if (text) details.push({ title: `${p.name}: ${r.command} ${r.status !== "failed" ? "output" : r === p.plan && waits(p) ? "waiting" : "failed"}`, body: text });
     }
   }
@@ -455,7 +459,7 @@ export function renderComment(c: CommentInput): string {
   let left = details.length;
   for (const d of details) {
     // Room for the block around the text, and for the note tail puts in front of a cut text.
-    const wrap = `\n\n<details><summary>${d.title}</summary>\n\n\`\`\`\n\n\`\`\`\n\n</details>`.length + 64;
+    const wrap = `\n\n<details><summary>${d.title}</summary>\n\n\`\`\`diff\n\n\`\`\`\n\n</details>`.length + 64;
     const share = Math.floor(room / left) - wrap;
     if (share < MIN_DETAIL) break;
     const block = ["", `<details><summary>${d.title}</summary>`, "", fence(tail(escapeFence(d.body), share)), "", "</details>"];

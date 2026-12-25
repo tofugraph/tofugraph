@@ -212,6 +212,12 @@ describe.skipIf(!BIN)("pull requests", () => {
     const one = await api<{ output: string }>("GET", `/api/v1/tenants/acme/runs/${p1!.id}`, adminKey);
     expect(one.body.output).toMatch(/Plan: 0 to add, 2 to change, 0 to destroy/);
     expect(gh.comment(1)).toMatch(/Plan: 0 to add, 2 to change, 0 to destroy/);
+    // The job's log is in color; what the runner reports is not, and the comment shows it as a diff.
+    await until("the jobs of #1 and #2", async () => runnerResults.length === 2);
+    for (const r of runnerResults) expect(r.stdout).toMatch(/^\s*\x1b\[[^]*Initializing[^]*\x1b\[33m~\x1b\[0m/);
+    expect(one.body.output).not.toContain("\x1b");
+    expect(one.body.output).toMatch(/^  ~ resource "/m);
+    expect(gh.comment(1)).toMatch(/```diff\n[^]*^!   resource "/m);
     expect(gh.latestStatuses("sha1")).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ context: "tofugraph/plan", state: "success" }),
@@ -220,8 +226,13 @@ describe.skipIf(!BIN)("pull requests", () => {
     );
 
     // #3 also changes a, which #1 reserved: its plan fails, names #1 and waits for it.
+    h.runnerEnv.NO_COLOR = "1";
     await gh.webhook(url, "pull_request", gh.pullEvent("opened", 3));
     const [p3] = await finished(3, "plan");
+    delete h.runnerEnv.NO_COLOR;
+    await until("the job of #3", async () => runnerResults.length === 3);
+    expect(runnerResults[2]!.stdout).toMatch(/^\s*Initializing/);
+    expect(runnerResults[2]!.stdout).not.toContain("\x1b");
     expect(p3!.status).toBe("failed");
     expect(p3!.error).toContain("terraform_data.a: reserved by acme/infra#1 (app)");
     expect(gh.comment(3)).toContain("app changes ` terraform_data.a ` and 1 more, which #1 reserved first.");
@@ -265,6 +276,7 @@ describe.skipIf(!BIN)("pull requests", () => {
     await gh.webhook(url, "issue_comment", gh.commentEvent(2, "alice", "tofugraph apply"));
     const [a1] = await finished(1, "apply");
     const [a2] = await finished(2, "apply");
+    await until("both applies in color", async () => runnerResults.filter((r) => /\x1b\[[0-9;]*m\s*Apply complete!/.test(r.stdout)).length === 2);
     expect(a1!.status, a1!.error ?? "").toBe("succeeded");
     expect(a2!.status, a2!.error ?? "").toBe("succeeded");
     expect(await state()).toEqual({ "terraform_data.a": "a2", "terraform_data.b": "b2", "terraform_data.c": "a2" });

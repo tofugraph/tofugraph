@@ -86,6 +86,19 @@ export function plannedChanges(showJson: string): string[] {
   return [...seen].sort();
 }
 
+/**
+ * Returns a function that takes a text piece by piece and returns each piece without the escape sequences that color
+ * it in a terminal or a job's log. A sequence that a piece ends in the middle of is held back until the next one.
+ */
+export function withoutColor(): (piece: string) => string {
+  let held = "";
+  return (piece) => {
+    const text = held + piece;
+    held = /\x1b(\[[0-?]*[ -/]*)?$/.exec(text)?.[0] ?? "";
+    return text.slice(0, text.length - held.length).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
+  };
+}
+
 export class Runner {
   private readonly client: Client;
   private readonly state: StateRef;
@@ -102,6 +115,8 @@ export class Runner {
     private readonly bin: string,
     private readonly log: (s: string) => void = (s) => process.stderr.write(s + "\n"),
     private readonly pin = false,
+    /** Whether output that is also handed to a tee is in color; without a tee, the binary decides. */
+    private readonly color = false,
   ) {
     this.client = conn.client;
     this.state = conn.state!;
@@ -150,7 +165,7 @@ export class Runner {
 
   /**
    * Runs the binary. With capture, returns its stdout instead of passing it
-   * through. With tee, output is passed through and also handed to tee.
+   * through. With tee, output is passed through and also handed to tee, without its colors.
    */
   async run(txId: string, args: string[], capture = false, tee?: (s: string) => void): Promise<string> {
     return (await this.exec(txId, args, capture, tee)).out;
@@ -176,16 +191,18 @@ export class Runner {
       const child = spawn(this.bin, args, { env: this.env(txId, process.env, pinned), stdio: ["inherit", piped ? "pipe" : "inherit", tee ? "pipe" : "inherit"] });
       hold?.child(child.pid);
       const chunks: Buffer[] = [];
+      // One for each stream: a piece of one can come while an escape sequence of the other is not complete.
+      const plain = { out: withoutColor(), err: withoutColor() };
       child.stdout?.on("data", (c: Buffer) => {
         if (capture) chunks.push(c);
         else {
           process.stdout.write(c);
-          tee?.(c.toString("utf8"));
+          tee?.(plain.out(c.toString("utf8")));
         }
       });
       child.stderr?.on("data", (c: Buffer) => {
         process.stderr.write(c);
-        tee?.(c.toString("utf8"));
+        tee?.(plain.err(c.toString("utf8")));
       });
       child.on("error", (e) => {
         hold?.child(undefined);
@@ -225,7 +242,7 @@ export class Runner {
       work = mkdtempSync(join(dirname(resolve(planPath)), ".tofugraph-plan-"));
       const own = join(work, "plan.tfplan");
       // With -detailed-exitcode, 0 means no changes and 2 means changes.
-      const planned = await this.exec(tx.id, ["plan", "-input=false", "-detailed-exitcode", ...(tee ? ["-no-color"] : []), `-out=${own}`, ...extra], false, tee, [0, 2]);
+      const planned = await this.exec(tx.id, ["plan", "-input=false", "-detailed-exitcode", ...(tee && !this.color ? ["-no-color"] : []), `-out=${own}`, ...extra], false, tee, [0, 2]);
       const hasChanges = planned.code === 2;
       showJson = await this.run(tx.id, ["show", "-json", own], true);
       const keys = plannedChanges(showJson);
@@ -310,7 +327,7 @@ export class Runner {
         throw e;
       }
       try {
-        await this.exec(txId, ["apply", "-input=false", ...(tee ? ["-no-color"] : []), ...extra, copy], false, tee, [0], true);
+        await this.exec(txId, ["apply", "-input=false", ...(tee && !this.color ? ["-no-color"] : []), ...extra, copy], false, tee, [0], true);
       } catch (e) {
         applyErr = e;
       }
@@ -458,7 +475,7 @@ export class Runner {
    * cannot send the run's token and state to another server.
    */
   async init(txId: string, tee?: (s: string) => void): Promise<void> {
-    const args = ["init", "-input=false", ...(tee ? ["-no-color"] : [])];
+    const args = ["init", "-input=false", ...(tee && !this.color ? ["-no-color"] : [])];
     const want = this.addresses();
     if (this.pin) {
       args.push(
