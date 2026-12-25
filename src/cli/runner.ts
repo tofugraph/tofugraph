@@ -83,19 +83,6 @@ export function planSummary(showJson: string, instances: number, changes: boolea
 const HEARTBEAT_MS = 2 * 60_000;
 const OUTPUT_KEEP = 256 * 1024;
 
-/**
- * Returns a function that takes a text piece by piece and returns each piece without the escape sequences that color
- * it in a terminal or a job's log. A sequence that a piece ends in the middle of is held back until the next one.
- */
-export function withoutColor(): (piece: string) => string {
-  let held = "";
-  return (piece) => {
-    const text = held + piece;
-    held = /\x1b(\[[0-?]*[ -/]*)?$/.exec(text)?.[0] ?? "";
-    return text.slice(0, text.length - held.length).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
-  };
-}
-
 /** Asks GitHub Actions for an OIDC token with the given audience. */
 async function actionsToken(audience: string, env = process.env): Promise<string> {
   const url = env.ACTIONS_ID_TOKEN_REQUEST_URL;
@@ -142,9 +129,8 @@ export async function executeRun(
   opts.log(`tofugraph: ${run.command} of ${run.project.name} (${run.repo}#${run.number}) at ${run.sha.slice(0, 7)} on ${run.state.state}/${run.state.workspace}`);
 
   let output = "";
-  const plain = withoutColor();
   const tee = (s: string) => {
-    output += plain(s);
+    output += s;
     if (output.length > OUTPUT_KEEP * 2) output = output.slice(-OUTPUT_KEEP);
   };
   const report = (body: Record<string, unknown>) =>
@@ -170,7 +156,7 @@ export async function executeRun(
     const head = opts.verifyCheckout ? spawnSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }) : null;
     if (head && head.status === 0 && head.stdout.trim() !== run.sha) throw new Error(`the checkout is at ${head.stdout.trim()}, but the run is for ${run.sha}`);
     process.chdir(resolve(cwd, run.project.dir || "."));
-    // A GitHub Actions log shows colors; an agent's log may be a file or a journal. What is reported has none.
+    // A GitHub Actions log shows colors; an agent's log may be a file or a journal. What reaches tee has none.
     const color = env.GITHUB_ACTIONS === "true" && !env.NO_COLOR;
     const r = new Runner({ client, state: run.state }, tfCommand(env), opts.log, true, color);
     const varArgs = run.project.var_files.map((f) => `-var-file=${f}`);

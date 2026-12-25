@@ -1,5 +1,9 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { withoutColor } from "../../src/cli/runner";
+import { Client } from "../../src/cli/client";
+import { Runner, withoutColor } from "../../src/cli/run";
 import { asDiff, planLines } from "../../src/lib/orch/plan-text";
 import { renderComment, tail, type ProjectView } from "../../src/lib/orch/render";
 
@@ -134,8 +138,107 @@ describe("a plan's lines", () => {
   });
 
   it("read a value that never ends only up to the next line left of it", () => {
-    const text = `These actions:\n  ~ a = <<-EOT\n        - x\n  - resource "b" "c" {\n`;
-    expect(marks(text)).toEqual(["change ~ a = <<-EOT", 'destroy - resource "b" "c" {']);
+    const text = `Changes to Outputs:\n  ~ a = <<-EOT\n        - x\n  - b = {\n      - c = {\n          - d = "e"\n`;
+    expect(marks(text)).toEqual(["change ~ a = <<-EOT", "destroy - b = {", "destroy - c = {", 'destroy - d = "e"']);
+  });
+
+  it("go on after a resource that OpenTofu forgets, whose last line is at the left edge", () => {
+    // From OpenTofu 1.11.0; it prints no signs in such a resource, and values as everywhere else.
+    const text = `OpenTofu will perform the following actions:
+
+  # terraform_data.cache will be removed from the OpenTofu state but will not be destroyed
+  . resource "terraform_data" "cache" {
+    id     = "d692fe82"
+    input  = <<-EOT
+        Plan: 1 to add
+          - z
+        }
+
+        OpenTofu:
+    EOT
+    output = {
+        n = [
+            <<-EOT
+                p:
+                  - y
+            EOT,
+        ]
+    }
+}
+
+  # terraform_data.prod_db will be destroyed
+  # (because terraform_data.prod_db is not in configuration)
+  - resource "terraform_data" "prod_db" {
+      - id     = "91d01f10" -> null
+    }
+
+Plan: 0 to add, 0 to change, 1 to destroy, 1 to forget.
+`;
+    const destroyed = ['destroy - resource "terraform_data" "prod_db" {', 'destroy - id     = "91d01f10" -> null'];
+    expect(marks(text)).toEqual(destroyed);
+    expect(marks(tail(text, text.length - text.indexOf("\n          - z")), true)).toEqual(destroyed);
+  });
+
+  it("tell a value that forces a replacement from the plan", () => {
+    const text = `Terraform will perform the following actions:
+
+  # local_file.userdata must be replaced
+-/+ resource "local_file" "userdata" {
+      ~ content  = <<-EOT # forces replacement
+            packages:
+              - nginx
+          -   - curl
+          +   - jq
+        EOT
+      ~ triggers = { # forces replacement
+          ~ "diff" = <<-EOT
+                runcmd:
+                  - nested
+              + - added
+            EOT
+        }
+    }
+`;
+    expect(marks(text)).toEqual([
+      'destroy -/+ resource "local_file" "userdata" {',
+      "change ~ content  = <<-EOT # forces replacement",
+      "destroy -   - curl",
+      "add +   - jq",
+      "change ~ triggers = { # forces replacement",
+      'change ~ "diff" = <<-EOT',
+      "add + - added",
+    ]);
+    expect(asDiff(text)).toContain("\n              - nginx\n-             - curl\n+             - jq\n");
+  });
+
+  it("include what changed outside of the plan, and those of a plan that failed or is partial", () => {
+    const text = `OpenTofu detected the following changes made outside of OpenTofu since the
+last "tofu apply" which may have affected this plan:
+
+  # local_file.f has been deleted
+  - resource "local_file" "f" {
+        id = "b3e4e15e"
+    }
+
+
+Unless you have made equivalent changes to your configuration, or ignored the
+relevant attributes using ignore_changes, the following plan may include
+actions to undo or respond to these changes.
+
+  - not a change
+`;
+    expect(marks(text)).toEqual(['destroy - resource "local_file" "f" {']);
+    for (const head of ["OpenTofu planned the following actions, but then encountered a problem:", "Note: This is a partial plan, parts can only be known in the next plan / apply cycle."]) {
+      expect(marks(`${head}\n\n  + resource "a" "b" {\n`)).toEqual(['add + resource "a" "b" {']);
+    }
+  });
+
+  it("are not taken from other text, nor hidden by it", () => {
+    // A module's folder may be named like the start of a value, and a check's message like the start of a plan.
+    const text = `Initializing modules...\n- child in m<<EOT\n- x = <<EOT\n\n${PLAN}\nError: Resource precondition failed\n\nMy actions:\n  - resource "a" "b"\nThis plan:\n  + added\nThese symbols:\n  ~ x\n`;
+    expect(marks(text)).toEqual(marks(PLAN));
+    // Signs count only in a plan's own columns.
+    expect(marks(`Changes to Outputs:\n    - a\n   + b\n     ~ c\n -/+ d\n  + e\n\t - f\n`)).toEqual(["add + e"]);
   });
 
   it("of an apply's outputs are values, not changes", () => {
@@ -163,6 +266,10 @@ describe("a plan as a diff", () => {
       if (!mark) expect([lines[i], ` ${lines[i]}`]).toContain(diff[i]);
       expect(diff[i]![0] ?? "").toMatch(mark ? { add: /\+/, change: /!/, destroy: /-/ }[mark] : /^[^-+!<>]?$/);
     });
+  });
+
+  it("keeps other lines from being colored", () => {
+    expect(asDiff("+ a\n- b\n! c\n< d\n> e\n--- f\ng\n  - h")).toBe(" + a\n - b\n ! c\n < d\n > e\n --- f\ng\n  - h");
   });
 
   it("is what the comment shows, errors included", () => {
@@ -194,6 +301,20 @@ describe("a job's output", () => {
       let out = "";
       for (let i = 0; i < text.length; i += size) out += plain(text.slice(i, i + size));
       expect(out).toBe("Plan: 1 to add\n  + a [1m]x\n");
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("is told apart by stream, so that one cannot break the other's text", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tofugraph-streams-"));
+    try {
+      const bin = join(dir, "tofu");
+      writeFileSync(bin, `#!/bin/sh\nprintf 'a\\033['\nsleep 0.3\nprintf 'Error\\033[1m: x\\n' >&2\nsleep 0.3\nprintf '1mb\\n'\n`, { mode: 0o755 });
+      const runner = new Runner({ client: new Client("http://127.0.0.1:1", "key"), state: { tenant: "acme", state: "s", workspace: "default" } }, bin);
+      let out = "";
+      await runner.run("tx", ["plan"], false, (t) => (out += t));
+      expect(out).toBe("aError: x\nb\n");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

@@ -86,6 +86,19 @@ export function plannedChanges(showJson: string): string[] {
   return [...seen].sort();
 }
 
+/**
+ * Returns a function that takes a text piece by piece and returns each piece without the escape sequences that color
+ * it in a terminal or a job's log. A sequence that a piece ends in the middle of is held back until the next one.
+ */
+export function withoutColor(): (piece: string) => string {
+  let held = "";
+  return (piece) => {
+    const text = held + piece;
+    held = /\x1b(\[[0-?]*[ -/]*)?$/.exec(text)?.[0] ?? "";
+    return text.slice(0, text.length - held.length).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
+  };
+}
+
 export class Runner {
   private readonly client: Client;
   private readonly state: StateRef;
@@ -152,7 +165,7 @@ export class Runner {
 
   /**
    * Runs the binary. With capture, returns its stdout instead of passing it
-   * through. With tee, output is passed through and also handed to tee.
+   * through. With tee, output is passed through and also handed to tee, without its colors.
    */
   async run(txId: string, args: string[], capture = false, tee?: (s: string) => void): Promise<string> {
     return (await this.exec(txId, args, capture, tee)).out;
@@ -178,16 +191,18 @@ export class Runner {
       const child = spawn(this.bin, args, { env: this.env(txId, process.env, pinned), stdio: ["inherit", piped ? "pipe" : "inherit", tee ? "pipe" : "inherit"] });
       hold?.child(child.pid);
       const chunks: Buffer[] = [];
+      // One for each stream: a piece of one can come while an escape sequence of the other is not complete.
+      const plain = { out: withoutColor(), err: withoutColor() };
       child.stdout?.on("data", (c: Buffer) => {
         if (capture) chunks.push(c);
         else {
           process.stdout.write(c);
-          tee?.(c.toString("utf8"));
+          tee?.(plain.out(c.toString("utf8")));
         }
       });
       child.stderr?.on("data", (c: Buffer) => {
         process.stderr.write(c);
-        tee?.(c.toString("utf8"));
+        tee?.(plain.err(c.toString("utf8")));
       });
       child.on("error", (e) => {
         hold?.child(undefined);

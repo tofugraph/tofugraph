@@ -443,7 +443,8 @@ line by its first character, so the comment moves the plan's `+`, `~` and
 `-` there and writes `~` as `!`. The
 [confirmation page](#passkey-confirmations) colors the same lines and leaves
 their text as it is, and a GitHub Actions job's log has the colors of `tofu`
-itself, unless the job sets `NO_COLOR`.
+itself, unless the job sets `NO_COLOR`. With colors, `tofu` and `terraform`
+print a frame around errors and warnings, which the comment then shows too.
 
 A pull request that changes no project gets passing statuses and no comment,
 unless there is something to report, such as an invalid `.tofugraph.yml`. A

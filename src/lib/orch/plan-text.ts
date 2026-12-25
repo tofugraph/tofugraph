@@ -16,8 +16,12 @@ export interface PlanLine {
 /** The signs a plan puts in front of what it changes. A replacement destroys, whichever of the two it does first. */
 const SIGNS: Record<string, Mark> = { "+": "add", "~": "change", "-": "destroy", "-/+": "destroy", "+/-": "destroy" };
 
-/** The lines that a plan, a part of it or the legend of its signs follows. */
-const PLAN_FOLLOWS = /^(?!Error|Warning).*\b(symbols|actions|plan|Outputs)\b.*:\s*$/;
+/** The lines at the left edge that a plan, a part of it or the legend of its signs follows. */
+const PLAN_FOLLOWS =
+  /^(.* (will perform|planned) the following actions\b.*:|.*\bactions are indicated with the following symbols:|.*\baffected this plan:|Changes to Outputs:|Note: This is a partial plan,.*)\s*$/;
+
+/** The end of a line that the lines of a value follow. Text that is a value itself ends with a quote. */
+const VALUE_FOLLOWS = /<<[-~]?EOT( # forces replacement)?$/;
 
 /**
  * The lines of a plan's or an apply's output with what each one does. cut says that the start of the output is
@@ -31,7 +35,8 @@ const PLAN_FOLLOWS = /^(?!Error|Warning).*\b(symbols|actions|plan|Outputs)\b.*:\
  * - The lines of a value between <<-EOT and EOT are 4 columns further in than what starts it. What changes in them
  *   has its sign 2 columns before them, where the lines themselves have only spaces.
  * - A plan starts after a line at the left edge such as "OpenTofu will perform the following actions:" or "Changes to
- *   Outputs:", and ends at the next line at the left edge.
+ *   Outputs:", and ends at the next line at the left edge. Only the "}" that OpenTofu prints there after a resource
+ *   that it forgets does not end it.
  */
 export function planLines(output: string, cut = false): PlanLine[] {
   const lines = output.split("\n");
@@ -40,29 +45,32 @@ export function planLines(output: string, cut = false): PlanLine[] {
   let value = cut ? cutValue(lines) : null;
   return lines.map((text, i) => {
     const none: PlanLine = { text, mark: null, at: 0, sign: "" };
-    const indent = text.search(/\S/);
+    const indent = text.search(/[^ ]/);
     if (indent < 0 || (cut && i === 0)) return none;
     if (value !== null && indent >= value) {
       if (indent === value && text.startsWith("EOT", indent)) {
         value = null;
         return none;
       }
-      const sign = text[indent]!;
       const changed = indent === value + 2 && /^[-+]( |$)/.test(text.slice(indent));
-      return inPlan && changed ? { text, mark: SIGNS[sign]!, at: indent, sign } : none;
+      return changed ? marked(text, indent, text[indent]!) : none;
     }
+    value = null;
     const sign = /^(-\/\+|\+\/-|[-+~]) /.exec(text.slice(indent))?.[1] ?? "";
     const placed = sign !== "" && (sign.length === 1 ? indent % 4 === 2 : indent % 4 === 0);
-    if (indent === 0 && !placed) inPlan = PLAN_FOLLOWS.test(text);
-    value = /<<[-~]?EOT$/.test(text) ? indent + (placed ? sign.length + 1 : 0) : null;
-    return inPlan && placed ? { text, mark: SIGNS[sign]!, at: indent, sign } : none;
+    if (indent === 0 && !placed && text !== "}") inPlan = PLAN_FOLLOWS.test(text);
+    if (!inPlan) return none;
+    if (VALUE_FOLLOWS.test(text)) value = indent + (placed ? sign.length + 1 : 0);
+    return placed ? marked(text, indent, sign) : none;
   });
 }
+
+const marked = (text: string, at: number, sign: string): PlanLine => ({ text, mark: SIGNS[sign]!, at, sign });
 
 /** The column of the EOT that ends the value a cut output starts in; null when it does not start in one. */
 function cutValue(lines: string[]): number | null {
   for (const l of lines) {
-    if (/<<[-~]?EOT$/.test(l)) return null;
+    if (VALUE_FOLLOWS.test(l)) return null;
     const end = /^ *(?=EOT\b)/.exec(l);
     if (end) return end[0].length;
   }
