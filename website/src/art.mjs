@@ -86,6 +86,15 @@ export const clash = () =>
     after: `<g class="alert" transform="translate(190 44)"><circle r="17"/><path d="M0-8V2M0 8v.1"/></g>`,
   });
 
+/** One block with a fingerprint on top, in the colour of the pull request it belongs to. */
+export function confirmed() {
+  const at = surface(46, 160, 62);
+  const base = box(at, -EDGE, -EDGE, 2.2 + 2 * EDGE, 2.2 + 2 * EDGE, 0.24, -0.24);
+  const [cx, cy] = at(1.1, 1.1, 0.8).map(r);
+  const print = "M0-2V13M-9 21V-1a9 9 0 0 1 18 0V9M9 18v5M-18 14V-1a18 18 0 0 1 29-14M17-7q1 3 1 6V20M-27 5V-1a27 27 0 0 1 9-20M-10-26A27 27 0 0 1 27-1V11";
+  return `<svg class="tray" viewBox="0 0 320 212" role="img" aria-label="A fingerprint on the plan of pull request 12, which is confirmed"><g class="board"><path class="l" d="${base.left}"/><path class="r" d="${base.right}"/><path class="t" d="${base.top}"/></g><g class="pr-a">${faces(box(at, 0, 0, 2.2, 2.2, 0.8))}</g><path class="print" transform="matrix(1.126 .65 -1.126 .65 ${cx} ${cy})" d="${print}"/><g class="tick" transform="translate(236 34)"><circle r="17"/><path d="m-7 0 5 5 9-10"/></g></svg>`;
+}
+
 /** Slabs in a pile, the newest on top. */
 export function revisions() {
   const at = surface(40, 118, 58);

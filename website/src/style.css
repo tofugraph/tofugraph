@@ -115,6 +115,9 @@ html:not(.js) .copy { display: none; }
 .padlock .hole { fill: none; stroke: #fff; stroke-width: 6; stroke-linecap: round; }
 .alert circle { fill: #b3261e; }
 .alert path { fill: none; stroke: #fff; stroke-width: 5; stroke-linecap: round; }
+.print { fill: none; stroke: #fff; stroke-width: 4; stroke-linecap: round; }
+.tick circle { fill: var(--act); }
+.tick path { fill: none; stroke: var(--act-ink); stroke-width: 4.5; stroke-linecap: round; stroke-linejoin: round; }
 .newest, .fresh { --t: #b9df72; --l: #95bd4b; --r: #7ba235; }
 .lead { stroke: var(--soft); stroke-width: 1.5; }
 .tray .tag { font-weight: 550; font-size: 16px; fill: var(--ink); }
@@ -259,12 +262,10 @@ dd { margin: 0; color: var(--soft); }
   .steps li:nth-child(3)::before { display: none; }
   .cards article, .cards .wide, .cards .half { grid-column: span 3; }
   .cards .wide { grid-column: 1 / -1; }
+  .find .row { font-size: .8125rem; }
   .roles { padding-inline: .8rem; }
   .roles table { font-size: .9rem; }
   .roles :is(th, td) { padding-inline: .25rem; }
-  .cards article:nth-child(2) { grid-row: 2; }
-  .cards article:nth-child(3) { grid-row: 2; }
-  .cards .half { grid-column: span 3; }
   .flow, .swap { grid-template-columns: minmax(0, 1fr); }
   .from { grid-template-columns: 1fr 1fr; }
   .flow { gap: 2.75rem; }
@@ -293,12 +294,11 @@ dd { margin: 0; color: var(--soft); }
   .top nav a:nth-child(-n + 2) { display: none; }
   .compare, .know dl { grid-template-columns: minmax(0, 1fr); }
   .cards { grid-template-columns: minmax(0, 1fr); }
-  .cards article, .cards .wide, .cards .half, .cards article:nth-child(n) { grid-column: 1; grid-row: auto; }
+  .cards article, .cards .wide, .cards .half { grid-column: 1; }
   .cards article { padding-inline: 1.25rem; }
   .art { margin-inline: -1.25rem; padding-inline: 1rem; }
   .copyable pre { white-space: pre-wrap; }
   .copyable code { overflow-wrap: anywhere; }
-  .find .row { font-size: .8125rem; }
 }
 @media (max-width: 30rem) {
   .top .small { padding-inline: .8rem; }
@@ -318,6 +318,7 @@ dd { margin: 0; color: var(--soft); }
 @media (max-width: 23rem) {
   .top .small { display: none; }
   .talk .row { font-size: .8125rem; gap: .35rem; }
+  .find .row, .query { font-size: .75rem; }
   .talk .done { font-size: .8125rem; padding-inline: .4rem; }
 }
 @media (prefers-reduced-motion: no-preference) {

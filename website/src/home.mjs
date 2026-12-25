@@ -1,5 +1,5 @@
 // The home page: one idea to a section, and a picture for each idea.
-import { clash, lockedTray, revisions, sharedTray, steps } from "./art.mjs";
+import { clash, confirmed, lockedTray, revisions, sharedTray, steps } from "./art.mjs";
 import { code, copyBlock } from "./code.mjs";
 
 export const REPO = "https://github.com/tofugraph/tofugraph";
@@ -57,6 +57,11 @@ export const home = () => `
       <p>The plan arrives as a comment. Reply to apply exactly that plan once your rules pass. <a href="/docs/pull-requests/">Set up pull requests</a></p>
     </article>
     <article>
+      <div class="art">${confirmed()}</div>
+      <h3>Confirm an apply with Touch ID</h3>
+      <p>Let pull requests apply only after a person's passkey, such as Touch ID or a security key, confirms the exact plan. <a href="/docs/pull-requests/#passkey-confirmations">Set up passkeys</a></p>
+    </article>
+    <article>
       <div class="art">${clash()}</div>
       <h3>A clash is caught at plan time</h3>
       <p>If #15 needs a resource that #12 holds, its plan is refused, and the comment names #12.</p>
@@ -68,21 +73,21 @@ export const home = () => `
       <h3>Follow the dependencies</h3>
       <p>Changing the VPC? Get the subnets and servers that hang off it, and how far away each one is.</p>
     </article>
-    <article class="wide">
+    <article>
+      <div class="art">${revisions()}</div>
+      <h3>Every write is a revision</h3>
+      <p>Compare any two and see what changed. They are encrypted at rest and kept until your retention policy says otherwise.</p>
+    </article>
+    <article class="half">
       <div class="art find">
         <p class="query"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.500" cy="8.500" r="5.500"/><path d="m13 13 4.500 4.500"/></svg><code>type == "aws_instance"</code></p>
         <div class="table">
           <p class="row"><span>app/prod</span><span>aws_instance.api</span></p>
-          <p class="row"><span>network/default</span><span>aws_instance.web</span></p>
+          <p class="row"><span>network/prod</span><span>aws_instance.web</span></p>
         </div>
       </div>
       <h3>Search every state at once</h3>
       <p>Find any resource across your team's states with one filter, from the command line or the <a href="/docs/api/#searching-resources">HTTP API</a>.</p>
-    </article>
-    <article class="half">
-      <div class="art">${revisions()}</div>
-      <h3>Every write is a revision</h3>
-      <p>Compare any two and see what changed. They are encrypted at rest and kept until your retention policy says otherwise.</p>
     </article>
     <article class="half">
       <div class="art roles"><table>
