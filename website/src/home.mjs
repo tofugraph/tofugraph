@@ -59,7 +59,7 @@ export const home = () => `
     <article>
       <div class="art">${confirmed()}</div>
       <h3>Confirm an apply with Touch ID</h3>
-      <p>Let pull requests apply only after a person's passkey, such as Touch ID or a security key, confirms exactly that plan. <a href="/docs/pull-requests/#passkey-confirmations">Set up passkeys</a></p>
+      <p>Let pull requests apply only after a person's passkey, such as Touch ID or a security key, confirms the exact plan. <a href="/docs/pull-requests/#passkey-confirmations">Set up passkeys</a></p>
     </article>
     <article>
       <div class="art">${clash()}</div>
