@@ -102,6 +102,8 @@ export class Runner {
     private readonly bin: string,
     private readonly log: (s: string) => void = (s) => process.stderr.write(s + "\n"),
     private readonly pin = false,
+    /** Whether output that is also handed to a tee is in color; without a tee, the binary decides. */
+    private readonly color = false,
   ) {
     this.client = conn.client;
     this.state = conn.state!;
@@ -225,7 +227,7 @@ export class Runner {
       work = mkdtempSync(join(dirname(resolve(planPath)), ".tofugraph-plan-"));
       const own = join(work, "plan.tfplan");
       // With -detailed-exitcode, 0 means no changes and 2 means changes.
-      const planned = await this.exec(tx.id, ["plan", "-input=false", "-detailed-exitcode", ...(tee ? ["-no-color"] : []), `-out=${own}`, ...extra], false, tee, [0, 2]);
+      const planned = await this.exec(tx.id, ["plan", "-input=false", "-detailed-exitcode", ...(tee && !this.color ? ["-no-color"] : []), `-out=${own}`, ...extra], false, tee, [0, 2]);
       const hasChanges = planned.code === 2;
       showJson = await this.run(tx.id, ["show", "-json", own], true);
       const keys = plannedChanges(showJson);
@@ -310,7 +312,7 @@ export class Runner {
         throw e;
       }
       try {
-        await this.exec(txId, ["apply", "-input=false", ...(tee ? ["-no-color"] : []), ...extra, copy], false, tee, [0], true);
+        await this.exec(txId, ["apply", "-input=false", ...(tee && !this.color ? ["-no-color"] : []), ...extra, copy], false, tee, [0], true);
       } catch (e) {
         applyErr = e;
       }
@@ -458,7 +460,7 @@ export class Runner {
    * cannot send the run's token and state to another server.
    */
   async init(txId: string, tee?: (s: string) => void): Promise<void> {
-    const args = ["init", "-input=false", ...(tee ? ["-no-color"] : [])];
+    const args = ["init", "-input=false", ...(tee && !this.color ? ["-no-color"] : [])];
     const want = this.addresses();
     if (this.pin) {
       args.push(

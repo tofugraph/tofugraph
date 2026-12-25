@@ -223,6 +223,7 @@ export class Harness {
   async actionsJob(d: Dispatch): Promise<void> {
     const dir = this.checkouts.get(d.inputs.sha!)!;
     const r = await run(process.execPath, [await this.runner()], dir, {
+      GITHUB_ACTIONS: "true",
       TOFUGRAPH_URL: this.url,
       TOFUGRAPH_RUN: d.inputs.run!,
       ACTIONS_ID_TOKEN_REQUEST_URL: `${this.gh.url}/oidc-token?workflow=${d.workflow}&ref=${encodeURIComponent(d.ref)}&run_id=${d.run_id}`,

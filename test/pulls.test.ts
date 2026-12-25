@@ -212,6 +212,11 @@ describe.skipIf(!BIN)("pull requests", () => {
     const one = await api<{ output: string }>("GET", `/api/v1/tenants/acme/runs/${p1!.id}`, adminKey);
     expect(one.body.output).toMatch(/Plan: 0 to add, 2 to change, 0 to destroy/);
     expect(gh.comment(1)).toMatch(/Plan: 0 to add, 2 to change, 0 to destroy/);
+    // The job's log is in color; what the runner reports is not, and the comment shows it as a diff.
+    expect(runnerResults.some((r) => r.stdout.includes("\x1b[33m~\x1b[0m"))).toBe(true);
+    expect(one.body.output).not.toContain("\x1b");
+    expect(one.body.output).toMatch(/^  ~ resource "/m);
+    expect(gh.comment(1)).toMatch(/```diff\n[^]*^!   resource "/m);
     expect(gh.latestStatuses("sha1")).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ context: "tofugraph/plan", state: "success" }),
