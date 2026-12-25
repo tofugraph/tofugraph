@@ -1,6 +1,6 @@
 // The home page: one idea to a section, and a picture for each idea.
 import { clash, confirmed, lockedTray, revisions, sharedTray, steps } from "./art.mjs";
-import { code, copyBlock } from "./code.mjs";
+import { code, copyBlock, esc } from "./code.mjs";
 
 export const REPO = "https://github.com/tofugraph/tofugraph";
 
@@ -9,7 +9,8 @@ const pull = (n, title, state) => `<li class="pr-${n === 12 ? "a" : "b"}"><b>#${
 const ROLES = [["Viewer", 1], ["Planner", 2], ["Applier", 3], ["Admin", 4]];
 const RIGHTS = ["read", "reserve", "write", "manage"];
 
-export const home = () => `
+/** `users` is the list in README.md under "Who uses Tofugraph". */
+export const home = (users) => `
 <section class="hero band">
   <div class="pitch">
     <h1>Lock the resource, not the whole state</h1>
@@ -152,6 +153,12 @@ export const home = () => `
     <div><dt>How large can a state be?</dt><dd>8 MiB by default. You can raise the limit, within the memory a Worker has.</dd></div>
     <div><dt>Do workspaces work?</dt><dd>Each workspace gets its own address. The <code>tofu workspace</code> command does not work with the HTTP backend.</dd></div>
   </dl>
+</section>
+
+<section class="band" id="users">
+  <h2>Who uses Tofugraph</h2>
+  <ul class="users">${users.map((u) => `<li><h3><a href="${esc(u.url)}">${esc(u.name)}</a></h3><p>${esc(u.about)}</p></li>`).join("")}</ul>
+  <p class="more"><a href="${REPO}#who-uses-tofugraph">Add yourself to the list</a></p>
 </section>
 
 <section class="band close">

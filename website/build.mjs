@@ -176,11 +176,23 @@ function docPage(doc, i) {
 
 // ---- pages ---------------------------------------------------------------------
 
+/** The list in README.md under "Who uses Tofugraph", so that adding a line there is enough. */
+const listing = read(root, "README.md").split("\n## Who uses Tofugraph\n\n")[1]?.split("\n## ")[0];
+if (!listing) throw new Error('README.md: found no section "## Who uses Tofugraph"');
+const [list, ...rest] = listing.split("\n\n");
+const users = list.split("\n").map((line) => {
+  const [, name, url, about] = /^- \[([^\]]+)\]\((https:\/\/[^)\s]+)\): (.+)$/.exec(line) ?? [];
+  if (!name) throw new Error(`README.md: write each user as "- [Name](https://...): What it does" on one line, not "${line}"`);
+  return { name, url, about };
+});
+const stray = /^\s*[-*+] .*/m.exec(rest.join("\n\n"));
+if (stray) throw new Error(`README.md: keep the list of users in one block, with no blank line before "${stray[0].trim()}"`);
+
 page({
   url: "/",
   title: "Tofugraph: OpenTofu and Terraform state with resource-level locks",
   about: "A free, open-source state server for OpenTofu and Terraform. Runs reserve only the resources they change, so pull requests plan and apply in parallel. Runs on Cloudflare Workers in your own account.",
-  body: home(),
+  body: home(users),
   kind: "is-home",
 });
 DOCS.forEach(docPage);

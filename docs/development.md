@@ -45,7 +45,8 @@ npm run dev         # builds the site and serves it on http://localhost:8787
 ```
 
 The home page is written in `website/src/home.mjs`. The pages under `/docs`
-are generated from `README.md` and `docs/`, so edit those files instead.
+are generated from `README.md` and `docs/`, so edit those files instead. The
+home page takes its list of users from "Who uses Tofugraph" in `README.md`.
 The build fails on a link to a page or heading that does not exist.
 
 Every push to `main` publishes the site to GitHub Pages
