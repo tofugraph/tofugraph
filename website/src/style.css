@@ -219,8 +219,7 @@ th, td { text-align: left; vertical-align: top; padding: .55rem .9rem .55rem 0; 
 dt { font: 700 1.25rem/1.25 var(--head); margin-bottom: .4rem; }
 dd { margin: 0; color: var(--soft); }
 .users { list-style: none; display: flex; flex-wrap: wrap; justify-content: center; gap: 1.25rem; margin: clamp(2rem, 4vw, 3.25rem) 0 0; padding: 0; }
-.users li { width: min(100%, 23rem); border: 1px solid var(--rule); border-radius: 20px; background: var(--card); padding: 1.4rem 1.6rem; text-align: center; }
-.users p::first-letter { text-transform: uppercase; }
+.users li { width: min(100%, 23rem); border: 1px solid var(--rule); border-radius: 20px; background: var(--card); padding: 1.4rem 1.6rem; text-align: center; overflow-wrap: anywhere; }
 .close { background: var(--field); color: var(--field-ink); }
 .close .actions { margin-top: 1.75rem; }
 .close .quiet { border-color: currentColor; }

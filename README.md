@@ -215,7 +215,7 @@ follow the tenant. The tenant's `keep_days` is a floor: a state's
 
 ## Who uses Tofugraph
 
-- [Namegarage](https://namegarage.com): premium domain names for sale
+- [Namegarage](https://namegarage.com): Premium domain names for sale
 
 Do you use Tofugraph too? Add yourself to this list with a pull request. The
 [website](https://tofugraph.dev/#users) shows the same list.
