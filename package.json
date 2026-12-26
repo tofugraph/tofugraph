@@ -1,6 +1,6 @@
 {
   "name": "@tofugraph/cli",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "description": "A state server for OpenTofu and Terraform that runs on Cloudflare Workers.",
   "license": "MIT",
   "repository": {

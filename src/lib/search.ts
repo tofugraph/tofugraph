@@ -149,7 +149,9 @@ async function maskCopies(attrs: unknown, secrets: ReadonlySet<string>, digest: 
     const enc = new TextEncoder();
     for (const s of secrets) {
       const forms = [enc.encode(s)];
-      if (s.length % 4 === 0 && BASE64.test(s)) forms.push(fromBase64(s));
+      // Decoders of base64 skip line breaks, which many programs put in when they encode.
+      const joined = s.replace(/[\r\n]/g, "");
+      if (joined.length % 4 === 0 && BASE64.test(joined)) forms.push(fromBase64(joined));
       for (const h of await Promise.all(forms.flatMap((f) => HASHES.map((a) => digest(a, f))))) {
         const bytes = new Uint8Array(h);
         needles.add(toHex(bytes)).add(base64(bytes));
