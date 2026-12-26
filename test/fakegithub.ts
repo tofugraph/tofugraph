@@ -16,7 +16,8 @@ export interface FakePull {
   mergeable: boolean | null;
   title?: string;
   /** Who opened it; alice unless set. */
-  author?: string;
+  /** alice without one; null when GitHub does not say. */
+  author?: string | null;
   /** commit defaults to the pull request's head, association to COLLABORATOR. */
   reviews: { user: string; state: string; commit?: string; association?: string }[];
   fork?: boolean;
@@ -177,7 +178,7 @@ export class FakeGitHub {
     return {
       number: p.number,
       title: p.title ?? `Change ${p.number}`,
-      user: { id: this.idOf(p.author ?? "alice"), login: p.author ?? "alice" },
+      user: p.author === null ? null : { id: this.idOf(p.author ?? "alice"), login: p.author ?? "alice" },
       state: p.state ?? "open",
       merged: !!p.merged,
       merged_by: p.merged && p.mergedBy ? { login: p.mergedBy } : null,

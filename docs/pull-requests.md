@@ -395,7 +395,8 @@ setting `confirmations` says more for some states:
 {
   "require": ["confirmed", "mergeable"],
   "confirmations": [
-    { "states": ["prod-*"], "people": 2, "from": ["acme/platform"], "author": false }
+    { "states": ["*"], "author": false },
+    { "states": ["prod-*"], "people": 2, "from": ["acme/platform"] }
   ]
 }
 ```
@@ -414,6 +415,13 @@ all of them; one person can count for more than one. A state that no rule
 names needs one passkey, as before. There can be 20 rules, each with up to
 10 teams and names in `from`.
 
+A rule goes by the state's name, and a pull request can name another state in
+its `.tofugraph.yml`, also for a folder whose usual state has a strict rule.
+So give every state a rule, with `"states": ["*"]`, and let it ask for what
+you need of any pull request at all. With `states` and `repo_states` in the
+[tenant settings](#tenant-settings), you can also limit which states
+repositories may name.
+
 The comment and the page say what each plan still needs, such as "1 of 2
 confirmed, by @alice. One more person from acme/platform must confirm."
 Someone whose confirmation would not count is told why. Where the page shows
@@ -421,9 +429,9 @@ several plans, theirs counts for those it can.
 
 With `"author": false`, Tofugraph asks GitHub who changed the branch, from
 the commit that is confirmed back to when the branch was made, also by a
-force push. If GitHub cannot say that for every change, such as one by a
-deploy key, or if there were more than 1,000, nobody can confirm the plan.
-Open the pull request from a new branch then.
+force push. If GitHub's list has a gap or does not say who made a change,
+such as one by a deploy key, or if there were more than 1,000, nobody can
+confirm the plan. Open the pull request from a new branch then.
 
 Leaving a team is checked as losing access is: when the apply is asked for
 and when a runner claims it.
@@ -432,15 +440,31 @@ Tofugraph refuses rules that ask for more people than have a passkey that
 belongs to an account. A change of the rules needs a registered passkey or
 the root key, and plans that are open then must be made and confirmed again.
 
+**Going back to a version without rules.** Tofugraph 0.1.13 and earlier
+cannot read settings that have `confirmations`: every apply is refused, and
+so are confirmations, until someone sets the settings again without them.
+For that version an admin key is enough, without a passkey. After an upgrade
+the rules are then gone, and must be set again. If nobody changed the
+settings, the rules and the confirmations given before hold again.
+
 #### What it does not protect against
 
 - Rules do not stop someone with a tenant admin key and a passkey: they can
   change the rules, or invite an account that they control. Both are in the
   audit log. Anyone who holds such a key and a passkey, and can use someone
   else's GitHub session, can make a passkey that counts as that person.
+- A pull request chooses which states it names, and so which rules it must
+  meet. Where no rule covers the name, its author's own passkey is enough. A
+  rule for `*` holds whatever the name is. An admin key alone, without a
+  passkey, can change `states`, `repo_states` and `repos`, and so which names
+  repositories may use.
 - `"author": false` looks at who pushed the branch, not at who wrote the
   commits. What someone pushed to another branch, and someone else then
-  brought into this one, counts as the second one's.
+  brought into this one, counts as the second one's. What a workflow or a bot
+  pushed counts as the bot's, such as `github-actions[bot]`, and so does a
+  pull request that it opened. Anyone who can write to the repository can
+  make a workflow push their commit, and then confirm it themselves where one
+  person is enough. Ask for two people where that matters.
 - Plans still run a branch's code without a confirmation, with the same
   cloud credentials as applies; see
   [What a plan can reach](#what-a-plan-can-reach). That code can also change

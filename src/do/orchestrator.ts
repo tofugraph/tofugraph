@@ -2117,7 +2117,8 @@ export class Orchestrator {
 
   /**
    * Who opened a pull request and who pushed to its branch since it was made, by the ids of their accounts. unsure says
-   * why others may have, when GitHub's list of the branch's changes does not go from its head back to where it was made.
+   * why others may have, when GitHub's list of the branch's changes does not go from its head back to where it was made,
+   * each change starting where the one before it ended.
    */
   private async authors(gh: GitHub, pull: PullRow): Promise<{ ids: Set<number>; unsure: string | null }> {
     const pr = await gh.json<PullPayload>("GET", `/repos/${pull.repo}/pulls/${pull.number}`);
@@ -2127,6 +2128,8 @@ export class Orchestrator {
     ids.add(pr.user.id);
     let path: string | null = `/repos/${pull.repo}/activity?ref=${encodeURIComponent(`refs/heads/${pr.head.ref}`)}&per_page=100`;
     let reached = false;
+    // Where the change read last started, and where the branch was made, once that was read.
+    let from: string | null = null;
     let made: string | null = null;
     for (let n = 0; path && n < ACTIVITY_PAGES; n++) {
       const page: { items: Activity[]; next: string | null } = await gh.page<Activity>(path);
@@ -2135,13 +2138,19 @@ export class Orchestrator {
         reached ||= a.after === pull.head_sha;
         if (!reached) continue;
         const deleted = a.activity_type === "branch_deletion";
-        // Making the branch again where it was deleted only brings it back.
-        if (made !== null && !(deleted && a.before === made)) return { ids, unsure: null };
-        made = null;
-        if (deleted) continue;
+        if (made !== null) {
+          // Making the branch again where it was deleted only brings it back.
+          if (!deleted || a.before !== made) return { ids, unsure: null };
+          from = made;
+          made = null;
+          continue;
+        }
+        // A change between this one and the one read before it is not listed.
+        if (deleted || (from !== null && a.after !== from)) return unsure;
         if (!a.actor) return unsure;
         ids.add(a.actor.id);
         if (a.activity_type === "branch_creation") made = a.after;
+        else from = a.before;
       }
       path = page.next;
     }
@@ -2281,6 +2290,8 @@ export class Orchestrator {
       const k = await this.passkeys.assert(answer, t.challenge, origin);
       const seen = await this.waitingPlans(id);
       if (!seen) throw new HttpError(404, "no such page");
+      // What GitHub is asked about the person is for these plans, so they must be those that are confirmed.
+      if (seen.set !== t.data.set) throw new HttpError(409, PLANS_CHANGED);
       const person = await this.person(seen.pull, seen.plans.map((x) => x.what), k.github_id);
       if ((await this.closedPlans(seen.pull, seen.plans.map((x) => ({ project: x.p.name, tx_id: x.what.tx_id })))).length) throw new HttpError(409, PLANS_CHANGED);
       // Read last, with nothing awaited between this and the record.
@@ -2330,7 +2341,8 @@ export class Orchestrator {
     let writes: boolean;
     let login = this.passkeys.loginOf(id);
     const from: string[] = [];
-    let authors: { ids: Set<number>; unsure: string | null } = { ids: new Set(), unsure: null };
+    // Until GitHub is asked, it is not known, and whoever may be an author does not count where authors do not.
+    let authors: { ids: Set<number>; unsure: string | null } = { ids: new Set(), unsure: "it was not checked who pushed to the branch" };
     try {
       const gh = await this.gh(pull.installation_id);
       writes = (await this.writingAccounts(gh, pull.repo, new Set([id]))).has(id);

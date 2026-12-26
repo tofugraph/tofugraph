@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Passkey } from "./authenticator";
 import { Harness, until } from "./harness";
-import { confirmWith, follow, open, signInFor } from "./pages";
+import { confirmWith, follow, open, post, signInFor } from "./pages";
 import { Planned, YML } from "./planned";
 import { ROOT_KEY } from "./server";
 
@@ -247,14 +247,78 @@ describe("whoever pushed to the branch", () => {
       // The list does not go back to where the branch was made.
       [{ type: "push", before: "x1", after: at(n), actor: "alice" }],
       [made, { type: "push", before: "x1", after: at(n), actor: null }],
+      // One in between is not listed, before a push or before the branch was made again.
+      [made, { type: "push", before: "x1", after: "x2", actor: "alice" }, { type: "push", before: "x3", after: at(n), actor: "alice" }],
+      [made, { type: "branch_deletion", before: "x2", after: "0", actor: "alice" }, { type: "branch_creation", after: "x2", actor: "alice" }, { type: "push", before: "x2", after: at(n), actor: "alice" }],
+      [made, { type: "branch_deletion", before: at(n), after: "0", actor: "alice" }, { type: "branch_creation", after: at(n), actor: "alice" }],
+      [made, { type: "branch_deletion", before: "x1", after: "0", actor: "alice" }, { type: "push", before: "x1", after: at(n), actor: "alice" }],
     ]) {
       gh.activity.set(`pr${n}`, list);
       expect(await confirm(link, "bob")).toMatchObject(unsure);
     }
+    // Ten pages are read: the branch was made at the end of the tenth, but what came before it is on the next.
+    const pushes = Array.from({ length: 9 }, (_, i) => ({ type: "push", before: `y${i}`, after: i === 8 ? at(n) : `y${i + 1}`, actor: "alice" }));
+    gh.activityPage = 1;
+    gh.activity.set(`pr${n}`, [{ type: "branch_deletion", before: "y0", after: "0", actor: "alice" }, { type: "branch_creation", after: "y0", actor: "alice" }, ...pushes]);
+    expect(await confirm(link, "bob")).toMatchObject(unsure);
+    gh.activityPage = 100;
+    gh.activity.set(`pr${n}`, [{ type: "branch_creation", after: at(n), actor: "alice" }]);
+    gh.pulls.get(n)!.author = null;
+    expect(await confirm(link, "bob")).toMatchObject(unsure);
+    gh.pulls.get(n)!.author = "alice";
     // Those known to have pushed are told that.
+    gh.activity.set(`pr${n}`, [{ type: "push", before: "x1", after: at(n), actor: "alice" }]);
     expect(await confirm(link, "alice")).toMatchObject(refused("alice"));
     gh.activity.set(`pr${n}`, [made, { type: "push", before: "x1", after: at(n), actor: "alice" }]);
     expect((await confirm(link, "bob")).status).toBe(200);
+  });
+
+  it("does not count when another confirmation ends while theirs is checked", async () => {
+    expect((await setRules(ROOT_KEY, { ...TWO, people: 1 })).status).toBe(200);
+    pr.yml = `${YML}  - name: web\n    dir: infra/app\n    state: web\n`;
+    const { link } = await planned();
+    pr.yml = YML;
+    const asked = await post(`${link}/options`, (await open(link)).body);
+    expect((await confirm(link, "bob")).status).toBe(200);
+    // Nothing waits when alice's answer comes, and both plans do again once GitHub was asked about her.
+    const bob = (await h.api<{ passkeys: { id: string; github: string }[] }>("GET", KEYS, ROOT_KEY)).body.passkeys.find((k) => k.github === "bob")!.id;
+    let removed = false;
+    const remove = async () => {
+      if (removed) return;
+      removed = true;
+      expect((await h.api("DELETE", `${KEYS}/${bob}`, ROOT_KEY)).status).toBe(204);
+    };
+    gh.onRequest = (_, path) => (path.endsWith("/collaborators") ? remove() : undefined);
+    expect(await post(`${link}/answer`, { answer: keys.alice!.get(asked.body.options) })).toMatchObject({ status: 409 });
+    gh.onRequest = () => undefined;
+    await remove();
+    expect(await confirm(link, "alice")).toMatchObject({ status: 200, body: { done: expect.stringContaining("does not count for app: @alice opened this pull request") } });
+    await join_("bob");
+  });
+
+  it("counts for a rule of the same state that lets them, and not for one that does not", async () => {
+    expect((await setRules(ROOT_KEY, { states: ["app"], from: ["alice"] }, { states: ["app"], author: false })).status).toBe(200);
+    const { n, link } = await planned();
+    expect((await confirm(link, "alice")).status).toBe(200);
+    await pr.commented(n, `app: 0 of 1 confirmed. One person must confirm. ${NOT_AUTHOR}`);
+    await pr.say(n, "tofugraph apply");
+    await pr.commented(n, "refused");
+    expect((await confirm(link, "carol")).status).toBe(200);
+    expect((await applied(n)).status).toBe(201);
+  });
+
+  it("counts by the name that the account has now", async () => {
+    expect((await setRules(ROOT_KEY, { states: ["app"], from: ["acme/platform"] })).status).toBe(200);
+    const { n, link } = await planned();
+    gh.rename("bob", "bobby");
+    const team = gh.teams.get("acme/platform")!;
+    team.delete("bob");
+    team.add("bobby");
+    expect((await confirm(link, "bob")).status).toBe(200);
+    await pr.commented(n, "app: confirmed by @bobby");
+    gh.rename("bobby", "bob");
+    team.delete("bobby");
+    team.add("bob");
   });
 
   it("counts where the rule lets the author confirm, without asking GitHub who that is", async () => {
