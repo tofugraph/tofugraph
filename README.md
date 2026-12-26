@@ -20,10 +20,11 @@ in your own Cloudflare account. It works on the Workers Free plan.
   such as Touch ID, for exactly the plan they reviewed.
 - **State queries.** Search resource instances across every state of a
   tenant with [CEL](https://cel.dev) filters, count them by type, module and
-  provider, diff revisions, and list what depends on a resource.
-- **Teams.** Many tenants in one deployment, API keys with roles (viewer,
-  planner, applier, admin) that can be limited to some states, an audit log,
-  and retention policies for old revisions.
+  provider, diff revisions, and list what depends on a resource. AI agents
+  can do the same with a key that never sees a secret.
+- **Teams.** Many tenants in one deployment, API keys with roles (querier,
+  viewer, planner, applier, admin) that can be limited to some states, an
+  audit log, and retention policies for old revisions.
 
 ## Quick start
 
@@ -154,12 +155,22 @@ tofugraph states diff --state acme/network --from 41 --to 42
 Sensitive values recorded in the state are shown as `(sensitive)` unless an
 applier passes `--show-sensitive`. This keeps them off screens and logs; it
 does not keep them from a key that can read the state, since the state file
-itself holds them.
+itself holds them. A key with the role `querier` can run these queries but
+never read the state or a [secret in it](docs/api.md#keys-that-never-see-a-secret).
 
 These commands take `--json`, and so do the others that print tables or
 text. Commands that always print JSON, such as `tofugraph tx show`, have no
 such option. The HTTP API behind them is described in
 [docs/api.md](docs/api.md).
+
+AI agents can ask the same questions over the
+[Model Context Protocol](docs/api.md#ai-agents). For Claude Code:
+
+```sh
+AGENT_KEY=$(tofugraph keys create --tenant acme --name agents --role querier)
+claude mcp add --transport http tofugraph "$TOFUGRAPH_URL/api/v1/mcp" \
+  --header "Authorization: Bearer $AGENT_KEY"
+```
 
 ## Retention
 

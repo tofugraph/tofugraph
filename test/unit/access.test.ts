@@ -46,16 +46,19 @@ describe("permissions", () => {
   it("state API routes", () => {
     const q = (s = "") => new URLSearchParams(s);
     const perm = (m: string, path: string[], query = q()) => stateRoute(m, path, query)?.perm ?? null;
-    expect(stateRoute("GET", ["meta"], q())).toEqual({ op: "meta", perm: "read" });
+    expect(stateRoute("GET", ["meta"], q())).toEqual({ op: "meta", perm: "query" });
     expect(perm("GET", ["resources"], q("show_sensitive=true"))).toBe("apply");
-    expect(perm("GET", ["outputs"], q("show_sensitive=false&show_sensitive=true"))).toBe("read");
+    expect(perm("GET", ["outputs"], q("show_sensitive=false&show_sensitive=true"))).toBe("query");
     expect(perm("GET", ["outputs"], q("show_sensitive=true&show_sensitive=false"))).toBe("apply");
     expect(stateRoute("GET", ["transactions", "T", "plan"], q())).toEqual({ op: "tx.plan.get", perm: "plan" });
     // show_sensitive means nothing for a raw plan file, so it does not raise the permission.
     expect(perm("GET", ["transactions", "T", "plan"], q("show_sensitive=true"))).toBe("plan");
     expect(perm("PUT", ["transactions", "T", "plan"])).toBe("plan");
     expect(perm("GET", ["transactions", "T", "state"])).toBe("plan");
-    expect(perm("GET", ["transactions", "T"])).toBe("read");
+    expect(perm("GET", ["transactions", "T"])).toBe("query");
+    // A revision is a whole state file.
+    expect(perm("GET", ["revisions", "1"])).toBe("read");
+    expect(perm("GET", ["retention"])).toBe("read");
     expect(perm("POST", ["transactions", "T", "freeze"])).toBe("admin");
     expect(perm("POST", ["transactions", "T", "blockers"])).toBe("admin");
     expect(perm("POST", ["transactions", "T", "applying"])).toBe("apply");

@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { Command, Option } from "commander";
 import { refString, txCommand } from "../lib/names";
+import { ROLES } from "../lib/roles";
 import { openRecovery } from "../lib/recovery";
 import { ApiError, type Connection, UsageError, apiStatePath, connect, statePath, tenantOf } from "./client";
 import { deploy } from "./deploy";
@@ -495,7 +496,7 @@ keys
   .command("create")
   .addOption(tenantOption())
   .requiredOption("--name <name>", "what the key is for, for example ci or alice")
-  .addOption(new Option("--role <role>", "what the key may do").choices(["viewer", "planner", "applier", "admin"]))
+  .addOption(new Option("--role <role>", "what the key may do").choices([...ROLES]))
   .option("--states <globs...>", "limit the key to these state name globs")
   .option("--agent", "a key for tofugraph agent, which can only claim pull request runs")
   .option("--repos <globs...>", "with --agent: the repositories, as OWNER/REPO globs, whose runs the agent takes (default: all)")

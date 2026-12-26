@@ -69,23 +69,133 @@ export function maskSensitive(attrs: unknown, paths: unknown): unknown {
   return out;
 }
 
-function mask(root: unknown, path: PathStep[]): void {
-  let cur = root as Record<string, unknown> | unknown[] | null;
-  for (let i = 0; i < path.length; i++) {
-    if (cur === null || typeof cur !== "object") return;
-    // The paths come from an uploaded state: a step may be anything, and a key may name a property every object
-    // inherits, such as "__proto__" or "constructor". Only the value's own keys and indexes are followed, so that
-    // masking never reaches, or writes to, a prototype shared with the rest of the isolate.
-    const step = path[i] as unknown;
-    if (step === null || typeof step !== "object") return;
-    // Index steps carry a typed value: {"value": 0, "type": "number"}.
-    const v = (step as PathStep).value;
-    const k = v !== null && typeof v === "object" && "value" in v ? (v as { value: unknown }).value : v;
-    if (typeof k !== "string" && typeof k !== "number") return;
-    const key = Array.isArray(cur) ? (typeof k === "number" ? k : Number(k)) : String(k);
-    if (Array.isArray(cur) && !(Number.isInteger(key) && (key as number) >= 0)) return;
-    if (!Object.hasOwn(cur, key)) return;
-    if (i === path.length - 1) Object.defineProperty(cur, key, { value: MASKED, writable: true, enumerable: true, configurable: true });
-    else cur = (cur as Record<string | number, unknown>)[key] as typeof cur;
+/**
+ * Terraform and OpenTofu record in a state which attributes the provider's schema marks as sensitive only since
+ * 1.8. Before that they recorded only what the configuration marked, so a generated password was in the state with
+ * nothing to say that it is one.
+ */
+export function recordsProviderSecrets(version: string): boolean {
+  const m = /^(\d+)\.(\d+)\.(\d+)(-?)/.exec(version);
+  if (!m) return false;
+  const [major, minor, patch] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  if (major !== 1) return major > 1;
+  return minor > 8 || (minor === 8 && !(patch === 0 && m[4] === "-"));
+}
+
+/** Names that say that a value is a secret, as whole words of a name in snake_case. */
+const SECRET_NAME =
+  /(?:^|_)(?:pass|password|passwd|passphrase|secret|token|credential|kubeconfig|kube_config|connection_string|apikey|(?:private|api|access|secret|client|shared|account|signing|encryption|master)_key)s?(?:_|$)/;
+
+function namesSecret(name: string): boolean {
+  return SECRET_NAME.test(
+    name
+      .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+      .replace(/[^A-Za-z0-9]+/g, "_")
+      .toLowerCase(),
+  );
+}
+
+/** Masks, in place, every value under a name that says it is a secret. Null, true and false tell nothing and stay. */
+function maskNamed(v: unknown): void {
+  if (v === null || typeof v !== "object") return;
+  for (const k of Object.keys(v)) {
+    const child = (v as Record<string, unknown>)[k];
+    if (child === null || typeof child === "boolean") continue;
+    if (!Array.isArray(v) && namesSecret(k)) Object.defineProperty(v, k, { value: MASKED, writable: true, enumerable: true, configurable: true });
+    else maskNamed(child);
   }
+}
+
+/** A shorter secret is only looked for as a whole value, not inside others, where it would be found by chance. */
+const MIN_EMBEDDED = 4;
+
+/** Adds the strings and numbers in v to into, as text. */
+function collect(v: unknown, into: Set<string>): void {
+  if (typeof v === "string" || typeof v === "number") {
+    if (v !== "" && v !== MASKED) into.add(String(v));
+  } else if (v !== null && typeof v === "object") for (const x of Object.values(v)) collect(x, into);
+}
+
+/** Masks, in place, every value that is one of the secrets, and all text that has one of embedded in it. */
+function maskCopies(v: unknown, secrets: ReadonlySet<string>, embedded: readonly string[]): unknown {
+  if (typeof v === "string" || typeof v === "number") {
+    const s = String(v);
+    return secrets.has(s) || embedded.some((x) => s.includes(x)) ? MASKED : v;
+  }
+  if (v === null || typeof v !== "object") return v;
+  for (const [k, x] of Object.entries(v)) Object.defineProperty(v, k, { value: maskCopies(x, secrets, embedded), writable: true, enumerable: true, configurable: true });
+  return v;
+}
+
+/**
+ * Masks an instance's attributes for a caller that must never see a secret. Besides the paths the state records as
+ * sensitive, this masks:
+ *
+ * - everything, when the state was written by a version that does not record what providers mark as sensitive, or when
+ *   what is recorded cannot be read;
+ * - the closest value that can be reached, when a recorded path cannot be followed to its end;
+ * - copies of a recorded value elsewhere in the instance: a provider can return what it was given in another attribute,
+ *   as terraform_data does, and nothing marks that one;
+ * - values whose names say they are secrets, and all of a resource whose type says so while nothing is recorded for it:
+ *   an instance can be carried over unchanged from an older version's state into a newer one's, still without its marks.
+ */
+export function maskSecrets(attrs: unknown, paths: unknown, type: string, version: string): unknown {
+  if (!recordsProviderSecrets(version)) return MASKED;
+  if (paths !== null && paths !== undefined && !Array.isArray(paths)) return MASKED;
+  const recorded = (paths ?? []) as unknown[];
+  if (recorded.length === 0 && namesSecret(type)) return MASKED;
+  // Held in an object, so that a path that leads nowhere can mask the attributes as a whole.
+  const box = { attrs: structuredClone(attrs) };
+  const secrets = new Set<string>();
+  for (const p of recorded) {
+    if (!Array.isArray(p)) return MASKED;
+    mask(box, [{ value: "attrs" }, ...(p as PathStep[])], true, (v) => collect(v, secrets));
+  }
+  if (secrets.size) {
+    // As it is, and as JSON escapes it.
+    const embedded = new Set([...secrets].filter((s) => s.length >= MIN_EMBEDDED).flatMap((s) => [s, JSON.stringify(s).slice(1, -1)]));
+    box.attrs = maskCopies(box.attrs, secrets, [...embedded]);
+  }
+  maskNamed(box.attrs);
+  return box.attrs;
+}
+
+/**
+ * Masks the value at path, in place. A path that cannot be followed masks nothing, or with closest the last value on
+ * it that can be reached. masked is called with each value that is replaced.
+ */
+function mask(root: unknown, path: PathStep[], closest = false, masked?: (v: unknown) => void): void {
+  let cur = root as Record<string, unknown> | unknown[] | null;
+  let reached: (() => void) | null = null;
+  for (let i = 0; i < path.length; i++) {
+    const key = ownKey(cur, path[i]);
+    if (key === null) {
+      if (closest) reached?.();
+      return;
+    }
+    const at = cur as Record<string | number, unknown>;
+    reached = () => {
+      masked?.(at[key]);
+      Object.defineProperty(at, key, { value: MASKED, writable: true, enumerable: true, configurable: true });
+    };
+    if (i === path.length - 1) reached();
+    else cur = at[key] as typeof cur;
+  }
+}
+
+/**
+ * The key or index of v that a path step names, or null when v has none such. The paths come from an uploaded state:
+ * a step may be anything, and a key may name a property every object inherits, such as "__proto__" or "constructor".
+ * Only the value's own keys and indexes are followed, so that masking never reaches, or writes to, a prototype shared
+ * with the rest of the isolate.
+ */
+function ownKey(v: unknown, step: unknown): string | number | null {
+  if (v === null || typeof v !== "object" || step === null || typeof step !== "object") return null;
+  // Index steps carry a typed value: {"value": 0, "type": "number"}.
+  const w = (step as PathStep).value;
+  const k = w !== null && typeof w === "object" && "value" in w ? (w as { value: unknown }).value : w;
+  if (typeof k !== "string" && typeof k !== "number") return null;
+  const key = Array.isArray(v) ? (typeof k === "number" ? k : Number(k)) : String(k);
+  if (Array.isArray(v) && !(Number.isInteger(key) && (key as number) >= 0)) return null;
+  return Object.hasOwn(v, key) ? key : null;
 }

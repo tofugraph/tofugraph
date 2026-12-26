@@ -33,16 +33,18 @@ Roles build on each other:
 
 | Role | Can |
 | --- | --- |
-| `viewer` | read states, revisions, outputs, resources and transactions |
+| `querier` | list states, search resources, and read outputs, metadata and history, never with a [secret](#keys-that-never-see-a-secret) |
+| `viewer` | also read state files and their revisions, and what pull request runs printed |
 | `planner` | also lock states, open transactions and reserve plans |
 | `applier` | also write states, commit transactions, and see sensitive values |
 | `admin` | also delete states, set retention, manage the tenant's keys and read its audit log |
 
 Outputs and resource queries mask sensitive values unless an applier asks
-for them, so they are not shown by accident. Masking is not access control:
-any key that can read a state can download the state file and its old
-revisions, which hold the sensitive values in plain text. Give a key read
-access only to states whose secrets its holder may see.
+for them, so they are not shown by accident. For a viewer and the roles
+above it, masking is not access control: any such key can download the state
+file and its old revisions, which hold the sensitive values in plain text.
+Give a key that role only for states whose secrets its holder may see, and
+make it a querier otherwise.
 
 Keys are stored as SHA-256 hashes. A deleted key may keep working for up to
 a minute, because lookups are cached.
@@ -56,6 +58,66 @@ and deletes only keys limited to states within its own: each of their globs
 must be one of its globs, or a plain state name that one of them matches.
 It cannot create agent keys.
 
+### Keys that never see a secret
+
+A `querier` key is for AI agents, dashboards and anyone else who needs to
+know what exists but not its secrets. It cannot read a state file, a
+revision, a plan or a run's output, so OpenTofu and Terraform cannot use it.
+What it can query leaves out or shows as `(sensitive)`:
+
+- outputs and attributes that the state records as sensitive, and copies of
+  such an attribute's value elsewhere in the same resource instance;
+- attributes whose name says they are a secret, such as `db_password`,
+  `apiToken` or `private_key_pem`, and all attributes of a resource whose
+  type says so, such as `random_password`, when the state records nothing as
+  sensitive for it;
+- every attribute and output of a state last written by a version before
+  1.8. Those versions of OpenTofu and Terraform do not record what a provider
+  marks as sensitive, a generated password for example;
+- what a run printed and its error, a transaction's log, and the hashes of
+  state and plan files, which would confirm a guess.
+
+A filter sees the same masked values, so it cannot be used to guess one. It
+still sees the names of states, resources and outputs, who changed what and
+when, and every other value, so:
+
+- A value that nothing marks as sensitive is shown, whatever it is. That is
+  so for one passed through `nonsensitive()`, a password in an instance's
+  `user_data`, a secret that a data source returns in an ordinary attribute,
+  or a hash of a secret that a provider returns. Mark such values as
+  sensitive in the configuration.
+- After you upgrade OpenTofu or Terraform from a version before 1.8, run one
+  full apply in each state, not only with `-target`. Until then resources that
+  were not part of a run can stay without their marks, and only the names
+  above hide their secrets.
+
+## AI agents
+
+`POST /api/v1/mcp` is a [Model Context Protocol](https://modelcontextprotocol.io)
+server with which AI agents query states. It takes a tenant key as a bearer
+token. For Claude Code:
+
+```sh
+AGENT_KEY=$(tofugraph keys create --tenant acme --name agents --role querier)
+claude mcp add --transport http tofugraph "$TOFUGRAPH_URL/api/v1/mcp" \
+  --header "Authorization: Bearer $AGENT_KEY"
+```
+
+Its tools only read: `list_states`, `get_state`, `search_resources`,
+`summarize_resources`, `blast_radius`, `list_outputs`, `list_revisions`,
+`diff_revisions`, `list_transactions`, `get_transaction`, `list_runs` and
+`get_run`. They return what a `querier` key may see, even when the key has a
+stronger role. Still, give an agent a `querier` key: it holds the key, and
+with a stronger one it could use the rest of this API. `--states` limits the
+key to some states.
+
+The server speaks the Streamable HTTP transport, in the protocol versions
+2026-07-28, 2025-11-25 and 2025-06-18, and keeps no session. It refuses admin
+keys, the root key and run tokens, and requests with an `Origin` header of
+another site. An answer holds at most about 100,000 characters:
+`search_resources` continues on another page, and other tools say that the
+answer was cut off.
+
 ## Endpoints
 
 | Method and path | Role | Does |
@@ -66,24 +128,24 @@ It cannot create agent keys.
 | `GET, POST /admin-keys`, `DELETE /admin-keys/{id}` | root | manage admin keys |
 | `GET, POST /tenants/{t}/keys` `{name, role, states}`, `DELETE /tenants/{t}/keys/{id}` | admin | manage tenant keys; the secret is returned once. Role `agent` with `repos` (1 to 50 OWNER/REPO globs, matched case-insensitively) makes an agent key, which needs the root key while the tenant's `require` has `confirmed` |
 | `GET, PUT /tenants/{t}/retention` | viewer, admin | the tenant's retention policy `{keep_days, keep_versions, max_days}`; a PUT replaces it, and fields left out or null are not set; a revision's age counts from when it [stopped being current](../README.md#retention) |
-| `GET /tenants/{t}/states[?deleted=true]` | viewer | the tenant's states and workspaces |
+| `GET /tenants/{t}/states[?deleted=true]` | querier | the tenant's states and workspaces |
 | `GET /tenants/{t}/audit[?limit=&before=]` | admin | audit log, newest first; see below |
-| `GET /tenants/{t}/resources` | viewer | search every state; see below |
-| `GET /tenants/{t}/resources/summary[?state=GLOB][&after=S/W]` | viewer | instance counts by type, module, provider and state, from the tenant's catalog; states that could not be counted are listed under `incomplete` (up to 100, the rest counted in `incomplete_more`). A large tenant answers in pages: `next` names the last state counted, and the same request with `after` set to it counts the states after it; the CLI adds the pages up |
-| `GET /states/{t}/{s}/{w}` | viewer | metadata of one state |
-| `GET /states/{t}/{s}/{w}/revisions[?limit=&before=]` | viewer | revisions, newest first |
+| `GET /tenants/{t}/resources` | querier | search every state; see below |
+| `GET /tenants/{t}/resources/summary[?state=GLOB][&after=S/W]` | querier | instance counts by type, module, provider and state, from the tenant's catalog; states that could not be counted are listed under `incomplete` (up to 100, the rest counted in `incomplete_more`). A large tenant answers in pages: `next` names the last state counted, and the same request with `after` set to it counts the states after it; the CLI adds the pages up |
+| `GET /states/{t}/{s}/{w}` | querier | metadata of one state |
+| `GET /states/{t}/{s}/{w}/revisions[?limit=&before=]` | querier | revisions, newest first |
 | `GET /states/{t}/{s}/{w}/revisions/{n}` | viewer | the state file of revision n |
-| `GET /states/{t}/{s}/{w}/outputs[?show_sensitive=true]` | viewer; applier with `show_sensitive=true` | root outputs, sensitive values masked unless `show_sensitive=true` |
-| `GET /states/{t}/{s}/{w}/resources` | viewer | search one state |
-| `GET /states/{t}/{s}/{w}/summary` | viewer | instance counts |
-| `GET /states/{t}/{s}/{w}/diff?from=&to=` | viewer | instances that changed between two revisions |
-| `GET /states/{t}/{s}/{w}/blast-radius?address=` | viewer | resources that depend on a resource, directly or not |
-| `GET /states/{t}/{s}/{w}/lock` | viewer | the lock holder, or 404 |
+| `GET /states/{t}/{s}/{w}/outputs[?show_sensitive=true]` | querier; applier with `show_sensitive=true` | root outputs, sensitive values masked unless `show_sensitive=true` |
+| `GET /states/{t}/{s}/{w}/resources` | querier | search one state |
+| `GET /states/{t}/{s}/{w}/summary` | querier | instance counts |
+| `GET /states/{t}/{s}/{w}/diff?from=&to=` | querier | instances that changed between two revisions |
+| `GET /states/{t}/{s}/{w}/blast-radius?address=` | querier | resources that depend on a resource, directly or not |
+| `GET /states/{t}/{s}/{w}/lock` | querier | the lock holder, or 404 |
 | `GET, PUT /states/{t}/{s}/{w}/retention` | viewer, admin | the state's retention override, or null; a PUT needs a JSON body, and `null` removes the override; fields left out or null follow the tenant, and `keep_days` and `max_days` may not be lower than the tenant's `keep_days`; a key limited to some states is not told the tenant's numbers |
 | `POST /states/{t}/{s}/{w}/prune` `{keep_days, keep_versions, max_days}` | admin | apply the state's retention policy now, with the fields given replaced for this run; returns the policy used (left out for a key limited to some states) and the deleted revisions |
-| `GET /states/{t}/{s}/{w}/transactions[?status=]` | viewer | transactions, newest first |
+| `GET /states/{t}/{s}/{w}/transactions[?status=]` | querier | transactions, newest first |
 | `POST /states/{t}/{s}/{w}/transactions` `{label}` | planner | open a transaction owned by the calling key, with an optional label shown in conflicts |
-| `GET /states/{t}/{s}/{w}/transactions/{id}` | viewer | a transaction with its log; `applied` says whether an apply may have changed it (see below) |
+| `GET /states/{t}/{s}/{w}/transactions/{id}` | querier | a transaction with its log; `applied` says whether an apply may have changed it (see below) |
 | `PUT /states/{t}/{s}/{w}/transactions/{id}/intent` `{addresses, plan_sha256}` | owner or applier | reserve planned changes; `plan_sha256`, optional, is the SHA-256 of the plan file they come from, which `applying` then requires |
 | `PUT, GET /states/{t}/{s}/{w}/transactions/{id}/plan` | owner or applier | save or download the transaction's plan file (raw bytes, up to 64 MiB, stored and sent in 1 MiB chunks); a download carries the file's sha256 in `x-tofugraph-sha256`, and fails part way if the file is replaced while it is read |
 | `GET /states/{t}/{s}/{w}/transactions/{id}/state` | owner or applier | the state the transaction holds: what was written to it, else its base revision, or once committed the revision it committed; 410 once that is gone |
@@ -103,7 +165,8 @@ It cannot create agent keys.
 | `GET /tenants/{t}/github` | admin | the GitHub App and the tenant's installations |
 | `POST /tenants/{t}/github/install` `{account}` | admin | a link that installs the App on a GitHub account for the tenant |
 | `GET /tenants/{t}/github/workflow` | admin | the workflow file for repositories |
-| `GET /tenants/{t}/runs[?repo=&pr=&limit=]`, `GET /tenants/{t}/runs/{id}` | viewer | pull request runs, newest first, with the `state` and `workspace` each runs on; a list leaves out each run's `output`, which reading the run gives |
+| `GET /tenants/{t}/runs[?repo=&pr=&limit=]`, `GET /tenants/{t}/runs/{id}` | querier | pull request runs, newest first, with the `state` and `workspace` each runs on; a list leaves out each run's `output`, which reading the run gives; a querier gets `(sensitive)` for `output` and `error` |
+| `POST /mcp` | querier | the [Model Context Protocol](#ai-agents) server |
 | `GET, HEAD /runner.js` | none | the runner that pull request jobs run with `node`, as JavaScript with its dependencies bundled; the `x-tofugraph-sha256` header gives its SHA-256 and `x-tofugraph-version` the server version |
 | `POST /tenants/{t}/runs/{id}/claim` `{protocol}` | GitHub OIDC token or agent key | claim a run; returns a run token, how often to send heartbeats (`heartbeat_seconds`), and for an agent a read-only GitHub token and tarball URL for the run's commit; a runner whose `protocol` is older than the server's gets 426. With an OIDC token, the workflow run the token names must be the one the server started for this run (its title is `tofugraph TENANT/ID`), or the claim gets 403 |
 | `GET /agent/runs` | agent key | the runs waiting for this agent |
@@ -118,7 +181,7 @@ A transaction belongs to the key that opened it. Its plan and pending
 state can be written and read, its intent changed, and it can be aborted,
 only by that key or by an applier or admin key. Its metadata, the intent
 (the instance addresses it reserves) and its log included, can be read by
-any key of the tenant, viewers too. A pull request run's token (`tgr_...`)
+any key of the tenant, except that a querier is not shown the log and the hashes. A pull request run's token (`tgr_...`)
 is bound to its run's state, workspace and transaction, and can use nothing
 else. A transaction opened before owners were recorded has none, so only
 applier and admin keys can use it.
@@ -190,7 +253,7 @@ The resource endpoints return `{resources: [...], next}`. Pass `next` back as
   instance is written as in the state file; with `for_each` on the provider
   it ends in the key, as in
   `provider["registry.opentofu.org/hashicorp/aws"].by_region["eu"]`.
-- `address`: a glob on the instance address (one state only). Only `*` and
+- `address`: a glob on the instance address. Only `*` and
   `?` are wildcards; brackets match themselves, so `aws_instance.web[*]`
   matches every instance of `aws_instance.web`.
 - `state`, `workspace`: a glob on state names and an exact workspace (tenant only).

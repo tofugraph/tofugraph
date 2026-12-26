@@ -77,6 +77,12 @@ describe("run output at rest", () => {
     const second = await planWithOutput(2, "s2", "secret plan output");
     expect(await runOutput(second)).toBe("secret plan output");
     expect(h.gh.comment(2)).toContain("secret plan output");
+    // A key that may only query learns that there is output, and no more.
+    const querier = (await h.api<{ secret: string }>("POST", "/api/v1/tenants/acme/keys", h.adminKey, { name: "q", role: "querier" })).body.secret;
+    const hidden = { id: second, status: "failed", output: "(sensitive)", error: "(sensitive)" };
+    expect((await h.api("GET", `/api/v1/tenants/acme/runs/${second}`, querier)).body).toMatchObject(hidden);
+    const listed = await h.api<{ runs: { id: string }[] }>("GET", "/api/v1/tenants/acme/runs", querier);
+    expect(listed.body.runs.find((r) => r.id === second)).toMatchObject({ ...hidden, output: null });
     await h.mf.dispose();
     for (const id of [first, second]) {
       const row = storedRuns().find((r) => r.id === id)!;
