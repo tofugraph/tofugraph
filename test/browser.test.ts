@@ -193,6 +193,76 @@ describe.skipIf(!CHROME && !process.env.CI)("the passkey pages in a browser", ()
     expect(await chrome.evaluate("[document.documentElement, document.querySelector('pre')].map((e) => [e.scrollWidth > e.clientWidth, e.matches('pre') && e.scrollHeight > e.clientHeight])")).toEqual([[false, false], [false, false]]);
   });
 
+  it("lists who has access, and invites and removes people with an administrator's passkey", async () => {
+    const wide = () => chrome.evaluate<boolean>("document.documentElement.scrollWidth > document.documentElement.clientWidth");
+    const dialog = () => chrome.evaluate<string>("document.querySelector('dialog[open] h2')?.textContent ?? ''");
+    const keys = (await h.api<{ passkeys: { id: string; github: string | null }[] }>("GET", KEYS, h.adminKey)).body.passkeys;
+    let page = "";
+    for (const k of keys.filter((x) => x.github !== "bob")) page = (await h.api<{ url: string }>("PUT", `${KEYS}/${k.id}/admin`, ROOT_KEY, { admin: true })).body.url;
+    await chrome.open(page);
+    expect(await chrome.text()).not.toContain("bob");
+    await chrome.verifies(false);
+    await chrome.pressNamed("Open with a passkey");
+    await chrome.shows("No passkey was used.");
+    await chrome.verifies(true);
+    await chrome.pressNamed("Open with a passkey");
+    await chrome.shows("Opened with passkey");
+    expect(await focused()).toBe("Who has access");
+    await chrome.shows("Passkey laptop belongs to no GitHub account");
+    expect(await wide()).toBe(false);
+
+    // A dialog closed before the passkey is used does nothing.
+    await chrome.pressNamed("Remove passkey bob");
+    expect(await dialog()).toBe("Remove passkey bob of @bob from acme?");
+    expect(await focused()).toBe("Cancel");
+    await chrome.pressNamed("Cancel");
+    expect(await dialog()).toBe("");
+    expect(await focused()).toBe("Remove");
+    expect(await names()).toContain("bob");
+
+    await chrome.pressNamed("Invite someone");
+    await chrome.evaluate("document.querySelector('#invite-github').value = 'erin'");
+    await chrome.evaluate("document.querySelector('#invite-name').value = 'not <ok>'");
+    await chrome.pressNamed("Invite with your passkey");
+    await chrome.shows("Name must be 1 to 64 letters");
+    await chrome.evaluate("document.querySelector('#invite-name').value = ''");
+    await chrome.pressNamed("Invite with your passkey");
+    await chrome.shows("@erin is invited");
+    expect(await dialog()).toBe("");
+    expect(await chrome.evaluate("document.activeElement.id")).toBe("did");
+    const link = await chrome.evaluate<string>("document.querySelector('#link').textContent");
+    expect(await wide()).toBe(false);
+
+    const mine = await chrome.credentials();
+    await chrome.otherDevice();
+    h.gh.browserUser = "erin";
+    await chrome.open(link);
+    await chrome.follow("Sign in to GitHub");
+    await chrome.press("Create the passkey");
+    await chrome.shows("Tell the person who invited you this code");
+    const code = await chrome.evaluate<string>("document.querySelector('.code').textContent");
+
+    await chrome.otherDevice(mine);
+    await chrome.open(page);
+    await chrome.pressNamed("Open with a passkey");
+    await chrome.shows("Waits for an approval");
+    expect(await chrome.text()).not.toContain(code);
+    await chrome.pressNamed("Approve the passkey of @erin");
+    await chrome.shows(code);
+    await chrome.pressNamed("Approve it with your passkey");
+    await chrome.shows("Passkey erin of @erin was approved.");
+    expect(await names()).toContain("erin");
+
+    await chrome.pressNamed("Remove passkey erin");
+    // Presses while one is handled do nothing.
+    await chrome.evaluate("(() => { const b = document.querySelector('dialog[open] [data-act]'); b.click(); b.click(); })()");
+    await chrome.shows("Passkey erin was removed.");
+    expect(await names()).not.toContain("erin");
+    // Nothing is kept: the page opened again shows nothing.
+    await chrome.open(page);
+    expect(await chrome.text()).not.toContain("laptop");
+  });
+
   it("loads nothing that the pages' policy blocks", () => {
     expect(chrome.logged.filter((l) => !/status of 4\d\d/.test(l))).toEqual([]);
   });

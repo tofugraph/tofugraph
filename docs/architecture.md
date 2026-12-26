@@ -78,7 +78,8 @@ Object duration.
 
 [Passkey confirmations](pull-requests.md#passkey-confirmations) are kept
 here too: `passkeys` (each passkey's public key, signature counter and host
-name, with the id and login of the GitHub account it belongs to, if any),
+name, with the id and login of the GitHub account it belongs to, if any, and
+whether it is an administrator's),
 `passkey_links` (the hashes of single-use links, with what each may do),
 `passkey_signins` (who signed in to GitHub for a link, for ten minutes),
 `passkey_invites` (invitations, each with the passkey made with it until that
@@ -91,6 +92,15 @@ pages under `/ui` that ask for a passkey, with a policy that allows only
 their own script and no framing. A confirmation is recorded only if, after
 its signature was checked, the plans waiting are still the ones its
 challenge was made for.
+
+The page that lists who has access has an address that anyone can guess, so
+asking it for a challenge stores nothing: the challenge carries its own end
+and an HMAC over that and what it is for, made with the tenant's key in
+`access_secret`. Once a registered passkey answered one, `access_used`
+remembers it until its end, so each works once. For a tenant that does not exist, the
+answers are the same and no storage is created. After GitHub was asked who
+can write to the repositories, the passkey is read again before anything is
+done.
 
 A page that needs to know someone's GitHub account sends them to GitHub's
 sign-in for the App, with a single-use state that the RootDO keeps and a

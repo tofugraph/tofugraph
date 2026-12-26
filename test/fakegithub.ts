@@ -97,6 +97,8 @@ export class FakeGitHub {
   /** The commits that hold another one, as "<other>...<commit>"; for any other two, GitHub says they diverged. */
   contained = new Set<string>();
   permissions = new Map<string, string>();
+  /** Who can do what in one repository, by full name, where that is not what permissions says. */
+  repoPermissions = new Map<string, Map<string, string>>();
   /** The id of each user, given to a login when it is first seen. */
   readonly ids = new Map<string, number>();
   /** How many more collaborators, who can only read, the list starts with. */
@@ -282,6 +284,11 @@ export class FakeGitHub {
       const member = this.teams.get(`${r[1]}/${r[2]}`)?.has(decodeURIComponent(r[3]!));
       return member ? this.send(res, 200, { state: "active", role: "member" }) : this.send(res, 404, { message: "Not Found" });
     }
+    if (path === "/installation/repositories") {
+      if (!this.tokenAuth(req)) return this.send(res, 401, { message: "Bad credentials" });
+      const all = [...this.repos.values()].map((x) => ({ archived: false, ...x }));
+      return this.send(res, 200, { total_count: all.length, repositories: this.page(all, Number(u.searchParams.get("page") ?? "1")) });
+    }
     const named = /^\/repos\/([^/]+\/[^/]+)(\/.*)?$/.exec(path);
     const repo = named ? this.repos.get(named[1]!) : undefined;
     if (!repo) return this.send(res, 404, { message: "Not Found" });
@@ -325,12 +332,13 @@ export class FakeGitHub {
       return this.send(res, 200, [...all].reverse().slice(from, to).map((a) => ({ activity_type: a.type, before: a.before ?? zero, after: a.after, ref: `refs/heads/${ref}`, actor: a.actor === null ? null : { id: this.idOf(a.actor), login: a.actor } })));
     }
     if ((r = /^\/compare\/([^/]+\.\.\.[^/]+)$/.exec(rest))) return this.send(res, 200, { status: this.contained.has(r[1]!) ? "ahead" : "diverged" });
+    const permissions = this.repoPermissions.get(repo.full_name) ?? this.permissions;
     if (rest === "/collaborators") {
       const perm = (p: string) => ({ admin: p === "admin", maintain: p === "maintain", push: ["admin", "maintain", "write"].includes(p), pull: true });
       const readers = Array.from({ length: this.readers }, (_, i) => ({ id: 900_000 + i, login: `reader-${i}`, permissions: perm("read") }));
-      return this.send(res, 200, this.page([...readers, ...[...this.permissions].map(([login, p]) => ({ id: this.idOf(login), login, permissions: perm(p) }))], page));
+      return this.send(res, 200, this.page([...readers, ...[...permissions].map(([login, p]) => ({ id: this.idOf(login), login, permissions: perm(p) }))], page));
     }
-    if ((r = /^\/collaborators\/([^/]+)\/permission$/.exec(rest))) return this.send(res, 200, { permission: this.permissions.get(r[1]!) ?? "read" });
+    if ((r = /^\/collaborators\/([^/]+)\/permission$/.exec(rest))) return this.send(res, 200, { permission: permissions.get(r[1]!) ?? "read" });
     if ((r = /^\/commits\/([^/]+)\/status$/.exec(rest))) return this.send(res, 200, { statuses: this.latestStatuses(r[1]!) });
     if ((r = /^\/commits\/([^/]+)\/statuses$/.exec(rest))) {
       const all = this.statuses.filter((x) => x.sha === r![1]).reverse();

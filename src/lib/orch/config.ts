@@ -280,3 +280,10 @@ export function repoStateGlobs(central: CentralConfig, repo: string): string[] |
   const hits = Object.entries(central.repo_states).filter(([g]) => pathGlob(g.toLowerCase()).test(repo.toLowerCase()));
   return hits.length ? hits.flatMap(([, states]) => states) : null;
 }
+
+/** Whether the repos setting names this one repository alone, without wildcards, which then may name any state the tenant allows. */
+export const onlyRepo = (central: CentralConfig, repo: string): boolean =>
+  central.repos.length === 1 && !/[*?]/.test(central.repos[0]!) && central.repos[0]!.toLowerCase() === repo.toLowerCase();
+
+/** Whether pull requests of a repository may name any state of the tenant: without one, they plan and apply nothing. */
+export const repoReachesStates = (central: CentralConfig, repo: string): boolean => repoAllowed(central, repo) && (repoStateGlobs(central, repo) !== null || (!Object.keys(central.repo_states).length && onlyRepo(central, repo)));

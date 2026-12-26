@@ -123,6 +123,13 @@ export class Chrome {
     await this.evaluate(`(() => { const b = document.querySelector("button"); b.focus(); b.click(); })()`);
   }
 
+  /** Presses the button with this name, in the dialog that is open or else on the page, as a person would. */
+  async pressNamed(name: string): Promise<void> {
+    const find = `[...(document.querySelector("dialog[open]") ?? document).querySelectorAll("button")].find((b) => b.checkVisibility() && (b.ariaLabel ?? b.textContent) === ${JSON.stringify(name)})`;
+    await until(`the button "${name}"`, () => this.evaluate<boolean>(`(() => { const b = ${find}; return !!b && b.ariaDisabled !== "true"; })()`), 15_000);
+    await this.evaluate(`(() => { const b = ${find}; b.focus(); b.click(); })()`);
+  }
+
   /** Follows the page's link with this text, as a person would. */
   async follow(text: string): Promise<void> {
     await this.evaluate(`[...document.querySelectorAll("a")].find((a) => a.textContent === ${JSON.stringify(text)}).click()`);

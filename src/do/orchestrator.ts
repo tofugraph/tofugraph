@@ -17,8 +17,10 @@ import {
   ConfigError,
   parseCentral,
   parseRepoConfig,
+  onlyRepo,
   projectMatches,
   repoAllowed,
+  repoReachesStates,
   repoStateGlobs,
   stateAllowed,
   type ApplyMode,
@@ -262,6 +264,15 @@ export interface AgentInfo {
   connected_at?: number;
 }
 
+/** Who can write to the tenant's repositories, as far as GitHub said. */
+export interface Reach {
+  repos: { name: string; writers: Account[] }[];
+  /** Repositories, or groups of them, that were not read, or not all of it. */
+  unread: string[];
+  /** Repositories with more collaborators than were read: of the others, only the accounts of passkeys were looked up. */
+  long: string[];
+}
+
 /** Whether an agent key covers a repository. GitHub names are case-insensitive, and so is this. */
 export const agentServes = (a: Pick<AgentInfo, "repos">, repo: string) => a.repos.some((g) => globMatch(g.toLowerCase(), repo.toLowerCase()));
 const LAST_SEEN_EVERY = 5 * 60_000;
@@ -269,6 +280,14 @@ const LAST_SEEN_EVERY = 5 * 60_000;
 const AGENT_ALIVE = 2 * LAST_SEEN_EVERY;
 /** Pages of a repository's collaborators read to find who can write; beyond that, users are looked up one by one. */
 const COLLABORATOR_PAGES = 5;
+/** Pages of an installation's repositories read to list who has access. */
+const REPOSITORY_PAGES = 3;
+/** The most requests to GitHub that listing who has access makes: Workers on the free plan may make 50 in all. */
+const REACH_REQUESTS = 40;
+/** How many repositories are read at once for it. */
+const REACH_AT_ONCE = 4;
+/** How many requests a list of this many items took, of at most max pages (see GitHub.list). */
+const pagesOf = (items: number, max: number) => Math.min(max, Math.floor(items / 100) + 1);
 /** A WebSocket counts as an agent's only while it pings; agents ping every 30 seconds. */
 const SOCKET_ALIVE = 90_000;
 /** How soon a run whose agent looked free is checked again, before it fails. */
@@ -1272,7 +1291,7 @@ export class Orchestrator {
   private checkStates(central: CentralConfig, repo: string, projects: Project[]): void {
     const allowed = repoStateGlobs(central, repo);
     const listed = Object.keys(central.repo_states).length > 0;
-    const only = central.repos.length === 1 && !/[*?]/.test(central.repos[0]!) && central.repos[0]!.toLowerCase() === repo.toLowerCase();
+    const only = onlyRepo(central, repo);
     for (const p of projects) {
       if (!stateAllowed(central, p.state)) throw new ConfigError(`project ${p.name}: state ${p.state} is not allowed in this tenant`);
       if (allowed === null && listed) throw new ConfigError(`project ${p.name}: the tenant's repo_states setting names no states for ${repo}`);
@@ -1953,6 +1972,83 @@ export class Orchestrator {
       if (e instanceof GitHubError && e.status === 404) return null;
       throw e;
     }
+  }
+
+  /**
+   * Who can write to the repositories whose pull requests may reach the tenant's states, the ones with the latest pull
+   * requests first, as far as REACH_REQUESTS go. Each account of a passkey is looked up also where the collaborators
+   * list is too long to read. What GitHub did not say is named in unread, and never taken for no access.
+   */
+  async reach(): Promise<Reach> {
+    const central = this.central();
+    const out: Reach = { repos: [], unread: [], long: [] };
+    let left = REACH_REQUESTS;
+    const queue: { name: string; gh: GitHub }[] = [];
+    for (const i of await this.env.ROOT.getByName("root").listInstallations(this.tenant())) {
+      try {
+        // One more for the installation's token.
+        if (left < REPOSITORY_PAGES + 1) throw new Error("no requests are left for it");
+        left -= REPOSITORY_PAGES + 1;
+        const gh = await this.gh(i.id);
+        const all = await gh.list<{ full_name: string; archived?: boolean }>("/installation/repositories", REPOSITORY_PAGES, "repositories");
+        const pages = pagesOf(all.length, REPOSITORY_PAGES);
+        left += REPOSITORY_PAGES - pages;
+        if (all.length >= REPOSITORY_PAGES * 100) out.unread.push(`the repositories of ${i.account} after the first ${all.length}`);
+        for (const r of all) if (!r.archived && repoReachesStates(central, r.full_name)) queue.push({ name: r.full_name, gh });
+      } catch (e) {
+        console.error(`reading the repositories of installation ${i.id}`, e);
+        out.unread.push(`the repositories of ${i.account}`);
+      }
+    }
+    const latest = new Map(this.sql.exec<{ repo: string; at: number }>("SELECT repo, MAX(updated_at) AS at FROM pulls GROUP BY repo").toArray().map((r) => [r.repo.toLowerCase(), r.at]));
+    const at = (name: string) => latest.get(name.toLowerCase()) ?? 0;
+    queue.sort((a, b) => at(b.name) - at(a.name) || (a.name < b.name ? -1 : 1));
+    while (queue.length) {
+      const batch = queue.splice(0, Math.min(REACH_AT_ONCE, Math.floor(left / COLLABORATOR_PAGES)));
+      if (!batch.length) {
+        out.unread.push(...queue.map((r) => r.name));
+        break;
+      }
+      left -= batch.length * COLLABORATOR_PAGES;
+      const read = await Promise.all(
+        batch.map(async ({ name, gh }) => {
+          try {
+            const { list, complete } = await this.collaborators(gh, name);
+            left += COLLABORATOR_PAGES - pagesOf(list.length, COLLABORATOR_PAGES);
+            return { name, gh, list, complete };
+          } catch (e) {
+            console.error(`reading who can write to ${name}`, e);
+            return { name, gh, list: null, complete: false };
+          }
+        }),
+      );
+      for (const { name, gh, list, complete } of read) {
+        if (!list) {
+          out.unread.push(name);
+          continue;
+        }
+        const accounts = this.passkeys.accounts();
+        if (!complete) {
+          out.long.push(name);
+          const listed = new Set(list.map((c) => c.id));
+          try {
+            for (const id of accounts) {
+              if (listed.has(id)) continue;
+              if (left < 2) throw new Error("no requests are left for it");
+              left -= 2;
+              const c = await this.account(gh, name, id);
+              if (c) list.push(c);
+            }
+          } catch (e) {
+            console.error(`reading whether the accounts of passkeys can write to ${name}`, e);
+            out.unread.push(name);
+          }
+        }
+        for (const c of list) if (accounts.has(c.id)) this.passkeys.renamed(c);
+        out.repos.push({ name, writers: list.filter((c) => c.writes).map(({ id, login }) => ({ id, login })) });
+      }
+    }
+    return out;
   }
 
   private async permission(gh: GitHub, repo: string, user: string): Promise<string> {
