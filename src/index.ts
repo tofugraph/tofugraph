@@ -7,7 +7,8 @@ import { DEFAULT_WORKSPACE, globMatch, validRef, validTenant, type StateRef } fr
 import { globError } from "./lib/glob";
 import { allows, type Permission, type Principal } from "./lib/roles";
 import { backendPermission, pathSegment, pathSegments, stateRoute, validTxId, type BackendOp } from "./lib/access";
-import type { SearchItem } from "./lib/search";
+import { MASKED, type SearchItem } from "./lib/search";
+import { handleMcp, MCP_PATH } from "./mcp";
 import { handleGitHub } from "./github";
 import { handleUi, passkeyLink } from "./ui";
 import { githubUrls, TokenError, verifyActionsToken } from "./lib/github";
@@ -157,6 +158,12 @@ function withinStates(scope: readonly string[], states: readonly string[] | null
   return states.every((g) => scope.includes(g) || (!/[*?]/.test(g) && scope.some((s) => globMatch(s, g))));
 }
 
+/** A run as the key may see it: what a tool printed can hold any secret, so a key that may only query is not shown it. */
+function runFor<R extends { output: string | null; error: string | null }>(p: Principal, r: R): R {
+  if (allows(p.role, "read")) return r;
+  return { ...r, output: r.output === null ? null : MASKED, error: r.error === null ? null : MASKED };
+}
+
 async function tenantExists(env: Env, p: Principal, tenant: string): Promise<void> {
   // Tenant keys prove the tenant exists; admin keys can name any tenant.
   if (p.tenant === "*" && !(await env.TENANT.getByName(tenant).exists())) throw new HttpError(404, `no such tenant ${tenant}`);
@@ -188,6 +195,7 @@ export default {
       if (!creds) return unauthorized("an API key is required");
       const p = await authenticate(env, creds.secret);
       if (!p) return unauthorized("invalid API key");
+      if (url.pathname === MCP_PATH) return await handleMcp(req, url, p, VERSION, (u, q) => api(new Request(u), u, env, q));
       if (url.pathname.startsWith("/api/v1/")) return await api(req, url, env, p);
       return await backend(req, url, env, p, creds.txId);
     } catch (e) {
@@ -491,16 +499,17 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
     if (what === "runs") {
       const id = parts[3];
       if (!id && m === "GET") {
-        need(p, "read", tenant);
+        need(p, "query", tenant);
         const pr = q.get("pr");
         const limit = Math.min(intParam(q.get("limit"), "limit", 50)!, 500);
-        return json({ runs: await t.listRuns({ repo: q.get("repo"), number: pr ? intParam(pr, "pr") : undefined, limit, states: p.states ?? null }) });
+        const runs = await t.listRuns({ repo: q.get("repo"), number: pr ? intParam(pr, "pr") : undefined, limit, states: p.states ?? null });
+        return json({ runs: runs.map((r) => runFor(p, r)) });
       }
       if (id && parts.length === 4 && m === "GET") {
-        need(p, "read", tenant);
+        need(p, "query", tenant);
         const r = await t.getRun(id);
         // A key limited to some states sees only the runs of those states.
-        return r && canReach(p, tenant, r.state) ? json(r) : error(404, "no such run");
+        return r && canReach(p, tenant, r.state) ? json(runFor(p, r)) : error(404, "no such run");
       }
       if (id && parts.length === 5 && m === "POST" && (parts[4] === "heartbeat" || parts[4] === "report")) {
         if (p.id !== `run:${id}` || p.tenant !== tenant) throw new HttpError(403, "only the run's own token can do this");
@@ -523,7 +532,7 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
       }
     }
     if (what === "states" && parts.length === 3 && m === "GET") {
-      need(p, "read", tenant);
+      need(p, "query", tenant);
       const states = (await t.listStates(q.get("deleted") === "true")).filter((s) => canReach(p, tenant, s.state));
       return json({ states });
     }
@@ -533,12 +542,12 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
       return json(await t.listAudit(Math.min(intParam(q.get("limit"), "limit", 100)!, 1000), intParam(q.get("before"), "before")));
     }
     if (what === "resources" && parts.length === 3 && m === "GET") {
-      need(p, "read", tenant);
+      need(p, "query", tenant);
       if (q.get("show_sensitive") === "true") need(p, "apply", tenant);
       return json(await tenantSearch(env, p, tenant, q));
     }
     if (what === "resources" && parts[3] === "summary" && parts.length === 4 && m === "GET") {
-      need(p, "read", tenant);
+      need(p, "query", tenant);
       return json(await tenantSummary(env, p, tenant, q));
     }
   }
@@ -551,7 +560,7 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
     const route = stateRoute(m, rest, q);
     if (!route) return error(404, "not found");
     need(p, route.perm, ref.tenant, ref.state, ref.workspace);
-    if (route.perm !== "read") await tenantExists(env, p, ref.tenant);
+    if (route.perm !== "query" && route.perm !== "read") await tenantExists(env, p, ref.tenant);
     if (m === "GET") return stateApi(env, ref, p, m, rest, q);
     // Plan files and unsaved states are raw bytes; every other body is JSON.
     if (route.op === "tx.plan.put" || route.op === "tx.unsaved.put") return stateApi(env, ref, p, m, rest, q, { raw: req.body });

@@ -238,7 +238,7 @@ export class TenantDO extends DurableObject<Env> {
     if (!t) return { error: "no such tenant" };
     if (!name || name.length > 128) return { error: "name must be 1 to 128 characters" };
     const agent = role === "agent";
-    if (!agent && !isRole(role)) return { error: "role must be viewer, planner, applier, admin or agent" };
+    if (!agent && !isRole(role)) return { error: "role must be querier, viewer, planner, applier, admin or agent" };
     const globs = (v: unknown) => Array.isArray(v) && v.length > 0 && v.length <= 100 && v.every((s) => typeof s === "string" && s !== "" && s.length <= 200 && globError(s) === null);
     if (states !== null && (agent || !globs(states))) return { error: agent ? "agent keys take repos, not states" : "states must be a list of state name globs" };
     if (repos !== null && (!agent || !globs(repos) || repos.length > MAX_AGENT_REPOS || new TextEncoder().encode(JSON.stringify(repos)).length > MAX_AGENT_REPOS_BYTES)) {

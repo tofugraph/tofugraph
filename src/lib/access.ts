@@ -99,22 +99,24 @@ export type StateOp =
 /** A route: method, path pattern ("*" matches one segment), operation and the permission it needs. */
 type Route = readonly [method: string, pattern: readonly string[], op: StateOp, perm: Permission];
 
+// What needs only the query permission must leave secrets out for a caller that has no more than that: see hidesSecrets
+// in the state object. A route that returns a state file, or part of one unmasked, needs at least read.
 const ROUTES: readonly Route[] = [
-  ["GET", ["meta"], "meta", "read"],
-  ["GET", ["revisions"], "revisions", "read"],
+  ["GET", ["meta"], "meta", "query"],
+  ["GET", ["revisions"], "revisions", "query"],
   ["GET", ["revisions", "*"], "revision", "read"],
-  ["GET", ["outputs"], "outputs", "read"],
-  ["GET", ["resources"], "resources", "read"],
-  ["GET", ["summary"], "summary", "read"],
-  ["GET", ["diff"], "diff", "read"],
-  ["GET", ["blast-radius"], "blast-radius", "read"],
-  ["GET", ["lock"], "lock", "read"],
+  ["GET", ["outputs"], "outputs", "query"],
+  ["GET", ["resources"], "resources", "query"],
+  ["GET", ["summary"], "summary", "query"],
+  ["GET", ["diff"], "diff", "query"],
+  ["GET", ["blast-radius"], "blast-radius", "query"],
+  ["GET", ["lock"], "lock", "query"],
   ["GET", ["retention"], "retention.get", "read"],
   ["PUT", ["retention"], "retention.set", "admin"],
   ["POST", ["prune"], "prune", "admin"],
-  ["GET", ["transactions"], "tx.list", "read"],
+  ["GET", ["transactions"], "tx.list", "query"],
   ["POST", ["transactions"], "tx.begin", "plan"],
-  ["GET", ["transactions", "*"], "tx.get", "read"],
+  ["GET", ["transactions", "*"], "tx.get", "query"],
   // A saved plan file and a transaction's pending state hold secrets, so reading them needs the plan permission too.
   ["GET", ["transactions", "*", "plan"], "tx.plan.get", "plan"],
   ["PUT", ["transactions", "*", "plan"], "tx.plan.put", "plan"],
@@ -150,6 +152,6 @@ export function stateRoute(method: string, path: readonly string[], query: URLSe
   if (!r) return null;
   let perm = r[3];
   // The first value counts, as URLSearchParams.get returns it.
-  if (REVEALS.has(r[2]) && query.get("show_sensitive") === "true" && perm === "read") perm = "apply";
+  if (REVEALS.has(r[2]) && query.get("show_sensitive") === "true") perm = "apply";
   return { op: r[2], perm };
 }

@@ -32,7 +32,7 @@ import { allows, isRole, type Role } from "../lib/roles";
 import { backendMethods, backendPermission, stateRoute, validTxId, type BackendOp, type StateOp } from "../lib/access";
 import { Glob, globError } from "../lib/glob";
 import { effectivePolicy, floorError, parsePolicy, revisionsToDelete, type RetentionPolicy, type RevisionInfo } from "../lib/retention";
-import { compileFilter, maskSensitive, type SearchItem } from "../lib/search";
+import { compileFilter, MASKED, maskSecrets, maskSensitive, recordsProviderSecrets, type SearchItem } from "../lib/search";
 
 const CHUNK = 1024 * 1024; // revision blobs are stored in 1 MiB chunks
 /** Durable Object SQLite refuses rows, strings and BLOBs over 8 MB; one instance's or output's row stays below this. */
@@ -2054,16 +2054,16 @@ export class StateDO extends DurableObject<Env> {
         return json(this.metaView(meta));
       }
       case "revisions":
-        return json(this.listRevisions(q));
+        return json(this.listRevisions(q, hidesSecrets(c)));
       case "revision": {
         const n = intParam(id, "revision")!;
         const data = await this.readRevision(n);
         return data ? new Response(data, { headers: { "content-type": "application/json" } }) : error(404, "no such revision");
       }
       case "outputs":
-        return json(await this.listOutputs(q.get("show_sensitive") === "true"));
+        return json(await this.listOutputs(q.get("show_sensitive") === "true", hidesSecrets(c)));
       case "resources":
-        return json(await this.search(ref, q));
+        return json(await this.search(ref, q, hidesSecrets(c)));
       case "summary":
         // A state last written before the catalog held summaries fills it in now, tracked like a write, so that a
         // failed send is tried again.
@@ -2090,7 +2090,7 @@ export class StateDO extends DurableObject<Env> {
         return json(await this.serialize(() => this.pruneNow(body, { ref, c })));
       }
       case "tx.list":
-        return json(this.listTransactions(q));
+        return json(this.listTransactions(q, hidesSecrets(c)));
       case "tx.begin": {
         const body = (await req.json().catch(() => ({}))) as { label?: unknown; owner?: unknown } | null;
         return json(txView(this.beginTx(c, body?.label ?? null, body?.owner ?? null)), 201);
@@ -2100,7 +2100,7 @@ export class StateDO extends DurableObject<Env> {
         // A run that stopped reporting may read only the apply it started, as it may use only that one: the same check.
         if (c.recoveryOnly) this.mayUse(t, c, false);
         // What an apply may have left in it, so that callers can tell whether it is safe to abort.
-        return json({ ...txView(t), applied: t.status === "open" ? this.appliedPart(t) : null });
+        return json({ ...(hidesSecrets(c) ? txQueryView(t) : txView(t)), applied: t.status === "open" ? this.appliedPart(t) : null });
       }
       case "tx.plan.get": {
         const file = this.readTxPlan(id, c);
@@ -2190,7 +2190,8 @@ export class StateDO extends DurableObject<Env> {
     };
   }
 
-  private listRevisions(q: URLSearchParams) {
+  /** Revisions, newest first. With hide, without the hash of each state file, which confirms a guess of a secret in it. */
+  private listRevisions(q: URLSearchParams, hide: boolean) {
     const limit = Math.min(intParam(q.get("limit"), "limit", 100)!, 1000);
     const before = intParam(q.get("before"), "before");
     const rows = this.sql
@@ -2199,21 +2200,28 @@ export class StateDO extends DurableObject<Env> {
         ...(before ? [before, limit] : [limit]),
       )
       .toArray();
-    return { revisions: rows.map((r) => ({ ...r, created_at: iso(r.created_at) })) };
+    return {
+      revisions: rows.map(({ sha256, ...r }) => ({ ...r, ...(hide ? {} : { sha256 }), created_at: iso(r.created_at) })),
+    };
   }
 
-  private async listOutputs(reveal: boolean) {
+  /** The root outputs. With hide, all are masked when an old version wrote the state, as its attributes are. */
+  private async listOutputs(reveal: boolean, hide: boolean) {
+    const all = hide && !recordsProviderSecrets(this.meta()?.terraform_version ?? "");
     const rows = this.sql.exec<{ name: string; value: ArrayBuffer; sensitive: number }>("SELECT name, value, sensitive FROM outputs ORDER BY name").toArray();
     const outputs = [];
     for (const r of rows) {
       const o = JSON.parse(await this.sealer.openText(new Uint8Array(r.value))) as { value: unknown; type?: unknown };
-      outputs.push({ name: r.name, sensitive: !!r.sensitive, type: o.type ?? null, value: r.sensitive && !reveal ? "(sensitive)" : o.value });
+      outputs.push({ name: r.name, sensitive: !!r.sensitive, type: o.type ?? null, value: all || (r.sensitive && !reveal) ? MASKED : o.value });
     }
     return { outputs };
   }
 
-  /** Lists instances, narrowed by SQL and then filtered by a CEL expression. */
-  async search(ref: StateRef, q: URLSearchParams): Promise<{ resources: SearchItem[]; next?: string }> {
+  /**
+   * Lists instances, narrowed by SQL and then filtered by a CEL expression, which sees what the caller is shown. With
+   * hide, every value that may be a secret is masked, whatever the state records.
+   */
+  async search(ref: StateRef, q: URLSearchParams, hide: boolean): Promise<{ resources: SearchItem[]; next?: string }> {
     const where: string[] = ["deleted = 0"];
     const args: (string | number)[] = [];
     for (const f of ["type", "module", "provider", "mode"] as const) {
@@ -2240,12 +2248,13 @@ export class StateDO extends DurableObject<Env> {
     const limit = Math.min(intParam(q.get("limit"), "limit", 100)!, 1000);
     const filter = compileFilter(q.get("where") ?? "");
     const reveal = q.get("show_sensitive") === "true";
+    const version = this.meta()?.terraform_version ?? "";
     const out: SearchItem[] = [];
     const cursor = this.sql.exec<InstanceSqlRow>(`SELECT * FROM instances WHERE ${where.join(" AND ")} ORDER BY key`, ...args);
     let last: string | undefined;
     for (const r of cursor) {
       if (addrGlob && !addrGlob.test(r.address)) continue;
-      const item = await this.item(ref, r, reveal);
+      const item = await this.item(ref, r, hide ? { version } : reveal);
       last = r.key;
       if (filter && !filter(item)) continue;
       out.push(item);
@@ -2255,10 +2264,12 @@ export class StateDO extends DurableObject<Env> {
     return more ? { resources: out, next: last } : { resources: out };
   }
 
-  private async item(ref: StateRef, r: InstanceSqlRow, reveal: boolean): Promise<SearchItem> {
+  private async item(ref: StateRef, r: InstanceSqlRow, show: boolean | { version: string }): Promise<SearchItem> {
     let attrs = r.attrs ? (JSON.parse(await this.sealer.openText(new Uint8Array(r.attrs))) as unknown) : {};
     attrs = plain(attrs as Json);
-    if (!reveal) attrs = maskSensitive(attrs, JSON.parse(r.sensitive ?? "[]") as unknown);
+    const sensitive = JSON.parse(r.sensitive ?? "[]") as unknown;
+    if (typeof show === "object") attrs = await maskSecrets(attrs, sensitive, r, show.version);
+    else if (!show) attrs = maskSensitive(attrs, sensitive);
     return {
       tenant: ref.tenant,
       state: ref.state,
@@ -2322,13 +2333,13 @@ export class StateDO extends DurableObject<Env> {
     return { address: res, dependents: rows };
   }
 
-  private listTransactions(q: URLSearchParams) {
+  private listTransactions(q: URLSearchParams, hide: boolean) {
     const limit = Math.min(intParam(q.get("limit"), "limit", 50)!, 500);
     const status = q.get("status");
     const rows = this.sql
       .exec<TxRow>(`SELECT * FROM transactions ${status ? "WHERE status = ?" : ""} ORDER BY created_at DESC LIMIT ?`, ...(status ? [status, limit] : [limit]))
       .toArray();
-    return { transactions: rows.map(txView) };
+    return { transactions: rows.map(hide ? txQueryView : txView) };
   }
 
   /**
@@ -2668,6 +2679,23 @@ function iso(ms: number | null): string | null {
 /** The headers of a stored file's download: its type, and the sha256 of the whole file when it is known. */
 function fileHeaders(type: string, sha256: string | null): Record<string, string> {
   return sha256 ? { "content-type": type, "x-tofugraph-sha256": sha256 } : { "content-type": type };
+}
+
+/**
+ * Whether the caller must never be shown a secret, or anything that gives one away: its key may only query. Every
+ * operation that needs only the query permission asks this before it returns values or hashes.
+ */
+function hidesSecrets(c: Caller): boolean {
+  return !allows(c.role, "read");
+}
+
+/**
+ * A transaction for a caller that may only query: without the hashes of its plan file and of a state it kept, which hold
+ * secrets, so that a hash would confirm a guess of one. The log is left out because it names the same hashes.
+ */
+function txQueryView(t: TxRow) {
+  const { log: _log, plan_sha256: _plan, unsaved_sha256: _unsaved, ...view } = txView(t);
+  return view;
 }
 
 function txView(t: TxRow) {

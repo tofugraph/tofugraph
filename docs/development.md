@@ -59,6 +59,7 @@ job.
 | Path | What |
 | --- | --- |
 | `src/index.ts` | the Worker: authentication and routing |
+| `src/mcp.ts` | the Model Context Protocol endpoint for AI agents |
 | `src/do/` | the Durable Objects |
 | `src/lib/` | state parsing and merging, search, retention, crypto |
 | `src/cli/` | the `tofugraph` command, including `deploy` |
