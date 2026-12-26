@@ -173,6 +173,17 @@ describe("maskSecrets", () => {
     const encoded = Buffer.from("s3cret").toString("base64");
     const sums = { md5: h("md5", "hex"), sum: h("sha512", "base64"), own: h("sha1", "hex", encoded) };
     expect(await show({ content_base64: encoded, ...sums }, [[step("content_base64")]])).toEqual({ content_base64: MASKED, md5: MASKED, sum: MASKED, own: MASKED });
+    // Also when the base64 has line breaks, as many programs write it.
+    const long = "s3cret ".repeat(20);
+    const lines = (end: string) => Buffer.from(long).toString("base64").replace(/.{76}/g, `$&${end}`) + end;
+    for (const end of ["\n", "\r\n"]) {
+      const attrs = { content_base64: lines(end), id: h("sha1", "hex", long), sum: h("sha256", "base64", long), own: h("md5", "hex", lines(end)) };
+      expect(await show(attrs, [[step("content_base64")]])).toEqual({ content_base64: MASKED, id: MASKED, sum: MASKED, own: MASKED });
+    }
+    // A value that is only like base64 is not decoded, and does no harm.
+    for (const v of ["s3cretsab", "pa$$", "ab=c", "\n\r\n", "===="]) {
+      expect(await show({ v, id: h("sha1", "hex", v), other: h("sha1", "hex", "else") }, [[step("v")]]), JSON.stringify(v)).toEqual({ v: MASKED, id: MASKED, other: h("sha1", "hex", "else") });
+    }
     // Of a short one too.
     expect(await show({ pin: "12", id: h("sha1", "hex", "12") }, [[step("pin")]])).toEqual({ pin: MASKED, id: MASKED });
   });

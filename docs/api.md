@@ -68,8 +68,8 @@ What it can query leaves out or shows as `(sensitive)`:
 - outputs and attributes that the state records as sensitive;
 - elsewhere in the same resource instance, copies of such an attribute's
   value, and its MD5, SHA-1, SHA-256 and SHA-512 hashes in lowercase
-  hexadecimal or in standard base64. For a value that is base64 itself, the
-  hashes of what it decodes to are hidden too;
+  hexadecimal or in standard base64. For a value that is base64 itself, with
+  or without line breaks, the hashes of what it decodes to are hidden too;
 - every attribute of a data source. OpenTofu does not record which of them the
   provider marks as sensitive, and neither tool marks the sensitive outputs
   that `terraform_remote_state` reads from another state;
