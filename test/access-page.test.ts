@@ -142,6 +142,13 @@ describe("the list", () => {
     const { html } = (await use(alice, OPEN)).body;
     expect(html).toContain("<code>prod-*</code>: 1 person from acme/platform or @alice, without whoever opened the pull request or pushed to its branch");
     expect(rows(html, "People")).toEqual([expect.stringContaining("Confirm plans, where the rules count them Apply, if in acme/ops"), expect.stringContaining("Confirm plans that no rule covers"), expect.stringContaining("Apply what others confirm, if in acme/ops"), expect.anything()]);
+    // Several repositories without repo_states reach no state, which says nothing about who left.
+    expect((await h.api("PUT", CONFIG, ROOT_KEY, { repos: ["acme/*"], require: ["confirmed"], apply_teams: ["acme/o\u202eps"] })).status).toBe(200);
+    expect(await use(alice, OPEN)).toMatchObject({ status: 403, body: { error: expect.stringContaining("no repository with the GitHub App may reach") } });
+    const none = (await use(spare, OPEN)).body.html;
+    expect(none).toContain("No repository with the GitHub App may reach the states of acme");
+    expect(none).not.toContain("If they left");
+    expect(none).toContain("is in acme/ops");
     expect((await h.api("PUT", CONFIG, ROOT_KEY, { repos: ["acme/infra"], require: ["confirmed"] })).status).toBe(200);
   });
 });

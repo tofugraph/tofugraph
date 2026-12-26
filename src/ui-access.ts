@@ -141,6 +141,8 @@ const small = (html: string) => `<div class="small">${html}</div>`;
 const either = (xs: string[]) => (xs.length < 2 ? (xs[0] ?? "") : `${xs.slice(0, -1).join(", ")} or ${xs.at(-1)}`);
 /** A name that someone chose, which must not read as the page's own words. */
 const named = (s: string) => `<bdi>${esc(plain(s))}</bdi>`;
+/** What an admin key set, of which not every character is checked. */
+const set = (s: string) => esc(plain(s));
 const act = (v: object) => esc(JSON.stringify(v));
 
 /** A table whose cells say what they are where the screen is too narrow for columns. The first cell is the row's heading. */
@@ -174,7 +176,7 @@ function listHtml(v: AccessView, tenant: string, github: string): string {
     p.account ? beside(`${github}/${encodeURIComponent(p.account.login)}`, `@${esc(p.account.login)}`) : "No account",
     p.passkeys.length ? `<ul>${p.passkeys.map((k) => `<li>${passkeyHtml(k, p, v, tenant)}</li>`).join("")}</ul>` : "None",
     reposHtml(p, v, github),
-    `<ul>${can(p, v).map((c) => `<li>${esc(c)}</li>`).join("")}</ul>`,
+    `<ul>${can(p, v).map((c) => `<li>${set(c)}</li>`).join("")}</ul>`,
   ]);
   const invitations = v.invitations.map((i) => [
     `@${esc(i.github)}`,
@@ -202,22 +204,23 @@ function settingsHtml(v: AccessView): string {
   const s = v.settings;
   if (!s) return `<p class="notice">The tenant's settings cannot be read, so nothing applies. An admin can set them again with <code>tofugraph config set</code>.</p>`;
   const rules = s.rules.length ? `\n<p>Rules say who must confirm the plans of these states:</p>\n<ul>${s.rules.map((r) => `<li>${ruleHtml(r)}</li>`).join("")}</ul>` : "";
-  return `<p>${s.confirmed ? "An apply needs a passkey confirmation." : "This tenant asks for no passkey confirmation, but a repository's own configuration can."} Whoever can write to a repository${s.teams.length ? ` and is in ${esc(either(s.teams))}` : ""} can apply its pull requests, once they meet what else is asked of them.</p>${rules}`;
+  return `<p>${s.confirmed ? "An apply needs a passkey confirmation." : "This tenant asks for no passkey confirmation, but a repository's own configuration can."} Whoever can write to a repository${s.teams.length ? ` and is in ${set(either(s.teams))}` : ""} can apply its pull requests, once they meet what else is asked of them.</p>${rules}`;
 }
 
 function ruleHtml(r: ConfirmationRule): string {
-  const from = r.from.length ? ` from ${esc(either(r.from.map((f) => (f.includes("/") ? f : `@${f}`))))}` : "";
-  return `${r.states.map((g) => `<code>${esc(g)}</code>`).join(", ")}: ${r.people} ${r.people === 1 ? "person" : "people"}${from}${r.author ? "" : ", without whoever opened the pull request or pushed to its branch"}`;
+  const from = r.from.length ? ` from ${set(either(r.from.map((f) => (f.includes("/") ? f : `@${f}`))))}` : "";
+  return `${r.states.map((g) => `<code>${set(g)}</code>`).join(", ")}: ${r.people} ${r.people === 1 ? "person" : "people"}${from}${r.author ? "" : ", without whoever opened the pull request or pushed to its branch"}`;
 }
 
 function noticesHtml(v: AccessView, tenant: string): string {
   const out: string[] = [];
   if (v.failed !== null) out.push(`Who can write to the repositories is not known: ${esc(v.failed)}.`);
   else if (v.unread.length) out.push(`Not read, or not all of it, so people may be missing or have more access than is shown: ${esc(v.unread.join(", "))}.`);
+  if (v.unreached) out.push(`No repository with the GitHub App may reach the states of ${esc(tenant)}, so no GitHub account gives access here. The settings <code>repos</code> and <code>repo_states</code> say which may.`);
   for (const p of v.people) {
     const names = p.passkeys.map((k) => named(k.name)).join(", ");
     if (!p.account) out.push(`Passkey ${names} belongs to no GitHub account, so whether its owner still has access is never checked. To tie it to its owner's account, run <code>tofugraph passkeys link ${esc(p.passkeys[0]!.id)}</code>.`);
-    else if (p.passkeys.length && !p.repos.length && known(v)) {
+    else if (p.passkeys.length && !p.repos.length && known(v) && !v.unreached) {
       out.push(`@${esc(p.account.login)} can write to no repository of ${esc(tenant)}, but still has ${p.passkeys.length === 1 ? "passkey" : "passkeys"} ${names}. If they left, remove ${p.passkeys.length === 1 ? "it" : "them"}.`);
     }
   }
@@ -319,5 +322,5 @@ const ROLES: Record<KeyInfo["role"], string> = {
 function reaches(k: KeyInfo): string {
   const globs = k.role === "agent" ? (k.repos ?? ["*"]) : (k.states ?? ["*"]);
   if (globs.includes("*")) return k.role === "agent" ? "Every repository" : "Every state";
-  return `${k.role === "agent" ? "Repositories" : "States"} ${globs.map((g) => `<code>${esc(g)}</code>`).join(", ")}`;
+  return `${k.role === "agent" ? "Repositories" : "States"} ${globs.map((g) => `<code>${set(g)}</code>`).join(", ")}`;
 }

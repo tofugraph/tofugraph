@@ -419,8 +419,8 @@ administrator invited its owner.
 The repositories are those of the tenant's GitHub installations whose pull
 requests may use one of its states, by its [settings](#tenant-settings). The
 page makes at most 40 requests to GitHub, for the repositories with the
-latest pull requests first, and names those it did not read. While GitHub
-does not answer, only a passkey without an account opens the page; the
+latest pull requests first, and at most the first 300 repositories of an
+installation. It names what it did not read. While GitHub does not answer, only a passkey without an account opens the page; the
 commands above still work.
 
 #### Who must confirm

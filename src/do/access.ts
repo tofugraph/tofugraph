@@ -54,6 +54,8 @@ export interface AccessView {
   unread: string[];
   long: string[];
   failed: string | null;
+  /** Whether GitHub was asked, and there is no repository whose pull requests may reach the tenant's states. */
+  unreached: boolean;
   /** What the tenant's settings ask of an apply, or null when they cannot be read. */
   settings: { confirmed: boolean; teams: string[]; rules: ConfirmationRule[] } | null;
   /** made is the passkey that waits for an approval, which only an administrator is shown. */
@@ -217,6 +219,7 @@ export class Access {
     if (failed !== null || reach.unread.length) {
       throw new HttpError(502, `GitHub did not say whether @${k.github_login} can write to a repository of ${t}${failed === null ? "" : ` (${failed})`}; until it does, use the tofugraph passkeys commands`);
     }
+    if (!reach.repos.length) throw new HttpError(403, `this passkey belongs to @${k.github_login}, and no repository with the GitHub App may reach the states of ${t}; the settings repos and repo_states say which may`);
     throw new HttpError(403, `this passkey belongs to @${k.github_login}, who can write to none of the repositories of ${t}`);
   }
 
@@ -284,6 +287,7 @@ export class Access {
       unread: reach.unread,
       long: reach.long,
       failed,
+      unreached: failed === null && !reach.repos.length && !reach.unread.length,
       settings: "error" in central ? null : { confirmed: central.config.require.includes("confirmed"), teams: central.config.apply_teams, rules: central.config.confirmations ?? [] },
       invitations: this.passkeys.invitations().map((i) => ({ ...i, made: admin ? (waiting.get(i.id) ?? null) : null })),
       keys: this.keys(),

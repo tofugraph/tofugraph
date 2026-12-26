@@ -193,8 +193,13 @@ describe("what a passkey may do on the page", () => {
     const spare = await enrol(s, "spare");
     s.github.reach = async () => ({ repos: [{ name: "acme/infra", writers: [{ id: 999, login: "alice" }] }], unread: [], long: [] });
     for (const a of [OPEN, { type: "invite", github: "bob" }]) await expect(use(s, k, a)).rejects.toMatchObject({ status: 403, message: "this passkey belongs to @alice, who can write to none of the repositories of acme" });
+    // Where the settings let no repository in, that is the reason, and not that the account lost its access.
+    s.github.reach = async () => ({ repos: [], unread: [], long: [] });
+    await expect(use(s, k, OPEN)).rejects.toMatchObject({ status: 403, message: expect.stringContaining("no repository with the GitHub App may reach the states of acme") });
+    expect((await use(s, spare.k, OPEN)).view).toMatchObject({ unreached: true });
     s.github.reach = async () => ({ repos: [], unread: ["acme/infra"], long: [] });
     await expect(use(s, k, OPEN)).rejects.toMatchObject({ status: 502 });
+    expect((await use(s, spare.k, OPEN)).view).toMatchObject({ unreached: false });
     s.github.reach = async () => Promise.reject(new Error("secret detail"));
     await expect(use(s, k, OPEN)).rejects.toMatchObject({ status: 502, message: expect.not.stringContaining("secret detail") });
     // One that belongs to no account still opens it, and is told.
@@ -229,7 +234,7 @@ describe("what a passkey may do on the page", () => {
 
 describe("reading who can write to the repositories", () => {
   /** Plays GitHub for these repositories, whose collaborators can all write. */
-  function reading(settings: object, repos: Record<string, { id: number; login: string }[] | Error>) {
+  function reading(settings: object, repos: Record<string, { id: number; login: string }[] | Error>, installations = 1) {
     const t = orchDb(() => new Response());
     const asked: string[] = [];
     const list = async (path: string, max: number, key?: string) => {
@@ -237,19 +242,23 @@ describe("reading who can write to the repositories", () => {
       const found = key ? Object.keys(repos).map((full_name) => ({ full_name, archived: full_name.endsWith("-old") })) : repos[path.split("/").slice(2, 4).join("/")]!;
       if (found instanceof Error) throw found;
       for (let page = 1; page < max && found.length >= page * 100; page++) asked.push(path);
-      return key ? found : (found as { id: number; login: string }[]).slice(0, max * 100).map((c) => ({ ...c, permissions: { push: c.login !== "reader" } }));
+      return key ? found.slice(0, max * 100) : (found as { id: number; login: string }[]).slice(0, max * 100).map((c) => ({ ...c, permissions: { push: c.login !== "reader" } }));
     };
     const json = async (_: string, path: string) => {
       asked.push(path);
       if (path === "/user/501") return { login: "alice2" };
+      if (path === "/user/503") throw new GitHubError(503, "unavailable");
       if (path.startsWith("/user/")) throw new GitHubError(404, "gone");
       return { permission: "write" };
     };
-    t.o.gh = async () => ({ list, json });
-    t.o.env = { ROOT: { getByName: () => ({ listInstallations: async () => [{ id: 7, account: "acme" }] }) } };
+    t.o.gh = async (id: number) => (asked.push(`token ${id}`), { list, json });
+    const all = Array.from({ length: installations }, (_, i) => ({ id: 7 + i, account: i ? `acme-${i}` : "acme" }));
+    t.o.env = { ROOT: { getByName: () => ({ listInstallations: async () => all }) } };
     t.db.prepare("INSERT INTO orch_config (id, data) VALUES (1, ?)").run(JSON.stringify(settings));
     return { t, asked };
   }
+  const enrolled = (t: ReturnType<typeof orchDb>, id: number, login: string) =>
+    t.db.prepare("INSERT INTO passkeys (id, credential_id, public_key, alg, counter, name, rp_id, created_at, created_by, github_id, github_login) VALUES (?, ?, '', -7, 0, ?, 'x', 0, '', ?, ?)").run(login, login, login, id, login);
   const many = (n: number) => Array.from({ length: n }, (_, i) => ({ id: 1000 + i, login: "reader" }));
 
   it("reads those that may reach the tenant's states", async () => {
@@ -270,17 +279,48 @@ describe("reading who can write to the repositories", () => {
     const r = await t.orch.reach();
     expect(r.repos[0]!.name).toBe("acme/r59");
     expect(r.repos.length).toBeGreaterThan(30);
-    expect(asked.length + 1).toBeLessThanOrEqual(40);
+    expect(asked.length).toBeLessThanOrEqual(40);
     expect(r.repos.length + r.unread.length).toBe(60);
     expect(new Set([...r.repos.map((x) => x.name), ...r.unread]).size).toBe(60);
   });
 
   it("looks the accounts of passkeys up where the list is too long, and names what failed", async () => {
     const { t } = reading({ repo_states: { "acme/*": ["*"] } }, { "acme/big": many(700), "acme/bad": new Error("no") });
-    const add = t.db.prepare("INSERT INTO passkeys (id, credential_id, public_key, alg, counter, name, rp_id, created_at, created_by, github_id, github_login) VALUES (?, ?, '', -7, 0, ?, 'x', 0, '', ?, ?)");
-    add.run("a", "a", "a", 501, "alice");
-    add.run("b", "b", "b", 502, "bob");
+    enrolled(t, 501, "alice");
+    enrolled(t, 502, "bob");
     expect(await t.orch.reach()).toEqual({ repos: [{ name: "acme/big", writers: [{ id: 501, login: "alice2" }] }], unread: ["acme/bad"], long: ["acme/big"] });
     expect(t.passkeys.loginOf(501)).toBe("alice2");
+  });
+
+  it("names a repository whose list is too long when an account could not be looked up", async () => {
+    const { t } = reading({ repos: ["acme/big"] }, { "acme/big": many(700) });
+    enrolled(t, 503, "carol");
+    expect(await t.orch.reach()).toEqual({ repos: [{ name: "acme/big", writers: [] }], unread: ["acme/big"], long: ["acme/big"] });
+  });
+
+  it("says that an installation has more repositories than it reads", async () => {
+    const all = (n: number) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`acme/r${i}`, [ALICE]]));
+    const unread = async (n: number) => (await reading({ repos: ["acme/r0"] }, all(n)).t.orch.reach()).unread;
+    expect(await unread(299)).toEqual([]);
+    expect(await unread(320)).toEqual(["the repositories of acme after the first 300"]);
+  });
+
+  it("keeps to its limit when it looks many accounts up", async () => {
+    const { t, asked } = reading({ repo_states: { "acme/*": ["*"] } }, Object.fromEntries(["a", "b", "c", "d"].map((r) => [`acme/${r}`, many(700)])));
+    for (let i = 0; i < 6; i++) enrolled(t, 510 + i, `user-${i}`);
+    enrolled(t, 501, "alice");
+    const r = await t.orch.reach();
+    expect(asked.length).toBeLessThanOrEqual(40);
+    expect(r.repos).toHaveLength(4);
+    expect(r.unread).toContain("acme/d");
+  });
+
+  it("keeps to its limit when the App has many installations", async () => {
+    const { t, asked } = reading({}, {}, 60);
+    const { unread } = await t.orch.reach();
+    expect(asked.length).toBeLessThanOrEqual(40);
+    expect(asked.length).toBeGreaterThan(30);
+    expect(unread).toHaveLength(60 - asked.length / 2);
+    expect(unread.at(-1)).toBe("the repositories of acme-59");
   });
 });

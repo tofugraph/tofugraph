@@ -289,11 +289,12 @@ export class RootDO extends DurableObject<Env> {
     this.sql.exec("DELETE FROM installations WHERE id = ?", id);
   }
 
+  /** The installations of a tenant, or without one, of every tenant. */
   async listInstallations(tenant?: string): Promise<Installation[]> {
     return this.sql
       .exec<{ id: number; tenant: string; account: string; created_at: number }>(
-        `SELECT * FROM installations ${tenant ? "WHERE tenant = ?" : ""} ORDER BY account`,
-        ...(tenant ? [tenant] : []),
+        `SELECT * FROM installations ${tenant === undefined ? "" : "WHERE tenant = ?"} ORDER BY account`,
+        ...(tenant === undefined ? [] : [tenant]),
       )
       .toArray()
       .map((i) => ({ ...i, created_at: new Date(i.created_at).toISOString() }));
