@@ -6,6 +6,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Passkey, UP, UV, type Lies } from "./authenticator";
 import { Harness, run, CLI, until } from "./harness";
+import { confirmWith, follow, open, post } from "./pages";
 import { Planned, YML } from "./planned";
 import { ROOT_KEY } from "./server";
 
@@ -31,39 +32,8 @@ async function close(n: number) {
   await released();
 }
 
-const post = async (url: string, body: unknown, headers: Record<string, string> = {}) => {
-  const origin = new URL(url).origin;
-  const res = await fetch(url, { method: "POST", headers: { origin, "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
-  return { status: res.status, body: (await res.json()) as { error?: string; done?: string; kind?: string; options: { challenge: string }; next: { challenge: string } } };
-};
-
-async function open(url: string) {
-  const res = await fetch(url);
-  const html = await res.text();
-  const body = /data-body="([^"]*)"/.exec(html)?.[1];
-  return { res, html, body: body === undefined ? null : (JSON.parse(body.replace(/&#(\d+);/g, (_, c: string) => String.fromCharCode(Number(c)))) as Record<string, string>) };
-}
-
 /** Opens the confirmation page of a link and confirms what it shows. */
-async function confirm(url: string, k = laptop, lies: Lies = {}) {
-  const page = await open(url);
-  expect(page.body, page.html).toBeTruthy();
-  const asked = await post(`${url}/options`, page.body);
-  expect(asked.status, JSON.stringify(asked.body)).toBe(200);
-  return post(`${url}/answer`, { answer: k.get(asked.body.options, lies) });
-}
-
-/** Opens a passkeys link and answers it: with a registered passkey, a new one, or first the one and then the other. */
-async function follow(url: string, use: Passkey | null, make: Passkey | null) {
-  const u = new URL(url);
-  const base = u.origin + u.pathname;
-  const ticket = u.searchParams.get("ticket")!;
-  const asked = await post(`${base}/options`, { ticket });
-  if (asked.status !== 200) return asked;
-  const first = await post(`${base}/answer`, { ticket, answer: asked.body.kind === "create" ? make!.create(asked.body.options) : use!.get(asked.body.options) });
-  if (first.status !== 200 || !first.body.next) return first;
-  return post(`${base}/answer`, { ticket, answer: make!.create(first.body.next) });
-}
+const confirm = (url: string, k = laptop, lies: Lies = {}) => confirmWith(url, k, lies);
 
 const audit = async () => (await h.api<{ events: { action: string; actor: string; target: string; detail: string }[] }>("GET", "/api/v1/tenants/acme/audit", h.adminKey)).body.events;
 const passkeys = async () => (await h.api<{ passkeys: { id: string; name: string }[] }>("GET", KEYS, h.adminKey)).body.passkeys;

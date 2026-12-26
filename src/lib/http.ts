@@ -21,6 +21,21 @@ export class HttpError extends Error {
   }
 }
 
+/** The value of a cookie that the browser sent, or "". */
+export function cookie(req: Request, name: string): string {
+  for (const part of (req.headers.get("cookie") ?? "").split(";")) {
+    const i = part.indexOf("=");
+    if (i > 0 && part.slice(0, i).trim() === name) return part.slice(i + 1).trim();
+  }
+  return "";
+}
+
+/** A cookie that only the server reads, and that other sites' requests do not carry; publicUrl says whether it needs HTTPS. */
+export function setCookie(publicUrl: string, name: string, value: string, path: string, maxAge: number): string {
+  const secure = publicUrl.startsWith("https:") ? "; Secure" : "";
+  return `${name}=${value}; Path=${path}; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure}`;
+}
+
 export function intParam(v: string | null, name: string, def?: number): number | undefined {
   if (v === null || v === "") return def;
   const n = Number(v);

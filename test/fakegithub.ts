@@ -96,6 +96,12 @@ export class FakeGitHub {
   /** The commits that hold another one, as "<other>...<commit>"; for any other two, GitHub says they diverged. */
   contained = new Set<string>();
   permissions = new Map<string, string>();
+  /** The id of each user, given to a login when it is first seen. */
+  readonly ids = new Map<string, number>();
+  /** How many more collaborators, who can only read, the list starts with. */
+  readers = 0;
+  /** Who is signed in to GitHub in the browser that opens the sign-in page; null refuses the sign-in. */
+  browserUser: string | null = null;
   /** Members of each team, by "org/slug". */
   teams = new Map<string, Set<string>>();
   /** Commit statuses, oldest first; creator is who set each, the App's bot user for those the App set. */
@@ -233,8 +239,22 @@ export class FakeGitHub {
       this.oauthCodes.delete(b.code!);
       return this.send(res, 200, { access_token: `ghu_${user}`, token_type: "bearer", scope: "" });
     }
+    // The sign-in page, for a browser: it asks nothing, and sends the browser back.
+    if (path === "/login/oauth/authorize" && m === "GET") {
+      const to = new URL(u.searchParams.get("redirect_uri")!);
+      to.searchParams.set("state", u.searchParams.get("state")!);
+      if (this.browserUser === null) to.searchParams.set("error", "access_denied");
+      else to.searchParams.set("code", this.signInCode(this.browserUser, u.searchParams.get("code_challenge")!));
+      res.writeHead(302, { location: to.toString() });
+      return res.end();
+    }
     const asUser = /^Bearer ghu_(.+)$/.exec(req.headers.authorization ?? "")?.[1];
-    if (path === "/user" && asUser) return this.send(res, 200, { login: asUser });
+    if (path === "/user" && asUser) return this.send(res, 200, { id: this.idOf(asUser), login: asUser });
+    if ((r = /^\/user\/(\d+)$/.exec(path))) {
+      if (!this.tokenAuth(req)) return this.send(res, 401, { message: "Bad credentials" });
+      const login = [...this.ids].find(([, id]) => id === Number(r![1]))?.[0];
+      return login ? this.send(res, 200, { id: Number(r[1]), login }) : this.send(res, 404, { message: "Not Found" });
+    }
     if ((r = /^\/user\/memberships\/orgs\/([^/]+)$/.exec(path)) && asUser) {
       const role = this.orgRoles.get(`${r[1]}/${asUser}`);
       return role ? this.send(res, 200, { state: "active", role }) : this.send(res, 404, { message: "Not Found" });
@@ -291,7 +311,8 @@ export class FakeGitHub {
     if ((r = /^\/compare\/([^/]+\.\.\.[^/]+)$/.exec(rest))) return this.send(res, 200, { status: this.contained.has(r[1]!) ? "ahead" : "diverged" });
     if (rest === "/collaborators") {
       const perm = (p: string) => ({ admin: p === "admin", maintain: p === "maintain", push: ["admin", "maintain", "write"].includes(p), pull: true });
-      return this.send(res, 200, page > 1 ? [] : [...this.permissions].map(([login, p]) => ({ login, permissions: perm(p) })));
+      const readers = Array.from({ length: this.readers }, (_, i) => ({ id: 900_000 + i, login: `reader-${i}`, permissions: perm("read") }));
+      return this.send(res, 200, this.page([...readers, ...[...this.permissions].map(([login, p]) => ({ id: this.idOf(login), login, permissions: perm(p) }))], page));
     }
     if ((r = /^\/collaborators\/([^/]+)\/permission$/.exec(rest))) return this.send(res, 200, { permission: this.permissions.get(r[1]!) ?? "read" });
     if ((r = /^\/commits\/([^/]+)\/status$/.exec(rest))) return this.send(res, 200, { statuses: this.latestStatuses(r[1]!) });
@@ -389,6 +410,30 @@ export class FakeGitHub {
 
   pullEvent(action: string, n: number) {
     return { action, number: n, pull_request: this.pullJson(this.pulls.get(n)!) };
+  }
+
+  /** A user's id. */
+  idOf(login: string): number {
+    if (!this.ids.has(login)) this.ids.set(login, 5000 + this.ids.size);
+    return this.ids.get(login)!;
+  }
+
+  /** Gives a user another login; what they may do stays. */
+  rename(from: string, to: string): void {
+    const id = this.idOf(from);
+    this.ids.delete(from);
+    this.ids.set(to, id);
+    const p = this.permissions.get(from);
+    this.permissions.delete(from);
+    if (p !== undefined) this.permissions.set(to, p);
+  }
+
+  /** The code of a sign-in as a user, for the PKCE code challenge it was asked with. */
+  signInCode(user: string, challenge: string): string {
+    const code = `code-${randomBytes(8).toString("hex")}`;
+    this.oauthCodes.set(code, user);
+    this.oauthChallenges.set(code, challenge);
+    return code;
   }
 
   commentEvent(n: number, user: string, text: string) {

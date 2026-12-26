@@ -1,5 +1,6 @@
-// A tenant's passkeys, kept in its TenantDO: the registered ones, the single-use links that add or remove them or
-// change the settings they protect, the challenges sent to browsers, and the plans that passkeys confirmed.
+// A tenant's passkeys, kept in its TenantDO: the registered ones with their GitHub accounts, the single-use links that
+// add, link or remove them or change the settings they protect, the invitations of teammates, the challenges sent to
+// browsers, and the plans that passkeys confirmed.
 
 import { base64url, randomId, randomSecret, sha256Hex } from "../lib/crypto";
 import { HttpError } from "../lib/http";
@@ -8,28 +9,51 @@ import { answeredChallenge, creationOptions, PasskeyError, requestOptions, verif
 
 export const PASSKEY_SCHEMA = `
 CREATE TABLE IF NOT EXISTS passkeys (id TEXT PRIMARY KEY, credential_id TEXT NOT NULL UNIQUE, public_key TEXT NOT NULL, alg INTEGER NOT NULL,
-  counter INTEGER NOT NULL, name TEXT NOT NULL, rp_id TEXT NOT NULL, created_at INTEGER NOT NULL, created_by TEXT NOT NULL, last_used_at INTEGER);
+  counter INTEGER NOT NULL, name TEXT NOT NULL, rp_id TEXT NOT NULL, created_at INTEGER NOT NULL, created_by TEXT NOT NULL, last_used_at INTEGER,
+  github_id INTEGER, github_login TEXT);
 CREATE TABLE IF NOT EXISTS passkey_links (hash TEXT PRIMARY KEY, action TEXT NOT NULL, actor TEXT NOT NULL, root INTEGER NOT NULL, expires_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS passkey_challenges (challenge TEXT PRIMARY KEY, kind TEXT NOT NULL, data TEXT NOT NULL, expires_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS passkey_signins (hash TEXT PRIMARY KEY, link TEXT NOT NULL, github_id INTEGER NOT NULL, github_login TEXT NOT NULL, expires_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS passkey_invites (id TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, approve_hash TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+  github TEXT NOT NULL, actor TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, made TEXT);
 CREATE TABLE IF NOT EXISTS confirmations (repo TEXT NOT NULL, number INTEGER NOT NULL, project TEXT NOT NULL, tx_id TEXT NOT NULL, sha TEXT NOT NULL,
   plan_sha256 TEXT NOT NULL, policy TEXT NOT NULL, passkey_id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (repo, number, project, tx_id));
 CREATE INDEX IF NOT EXISTS confirmations_by_passkey ON confirmations (passkey_id);
 `;
 
+/** Columns added after the table was first created. */
+export const PASSKEY_COLUMNS: [table: string, column: string, type: string][] = [
+  ["passkeys", "github_id", "INTEGER"],
+  ["passkeys", "github_login", "TEXT"],
+];
+
 const LINK_MS = 10 * 60_000;
 const CHALLENGE_MS = 5 * 60_000;
+/** How long an invitation can be used, and after that, how long the passkey made with it can be approved. */
+const INVITE_MS = 24 * 3600_000;
 /** The most links, and the most challenges, kept at once; the oldest go first. */
 const MAX_PENDING = 1000;
+/** The most invitations open at once. */
+const MAX_INVITES = 100;
+
+/** A GitHub account, as its owner showed by signing in. The id stays when the login changes. */
+export interface Account {
+  id: number;
+  login: string;
+}
 
 /** What a link does once it is authorized. */
 export type LinkAction =
-  | { type: "add"; name: string }
+  /** With github, for a person who signs in to GitHub with that login, whose passkey it then is. */
+  | { type: "add"; name: string; github?: string }
+  /** Ties a registered passkey to the GitHub account its owner signs in with. */
+  | { type: "link"; id: string }
   | { type: "remove"; id: string }
   /** Replaces the settings stored as replaces, which require confirmations, by ones that do not. */
   | { type: "config"; config: CentralConfig; replaces: string | null };
 
-/** What a challenge was sent for: a pull request's plans, a link's action, or a new passkey. */
-export type ChallengeKind = "confirm" | "link" | "create";
+/** What a challenge was sent for: a pull request's plans, a link's action, a new passkey, or approving an invited one. */
+export type ChallengeKind = "confirm" | "link" | "create" | "approve";
 
 interface PasskeyRow extends PasskeyCredential {
   id: string;
@@ -38,6 +62,9 @@ interface PasskeyRow extends PasskeyCredential {
   created_at: number;
   created_by: string;
   last_used_at: number | null;
+  /** The GitHub account of its owner; null for a passkey that was not linked to one. */
+  github_id: number | null;
+  github_login: string | null;
   [k: string]: SqlStorageValue;
 }
 
@@ -50,6 +77,21 @@ export interface PasskeyInfo {
   created_at: string;
   created_by: string;
   last_used_at: string | null;
+  /** The login of the GitHub account it belongs to. */
+  github: string | null;
+}
+
+/** An invitation as the API lists it. */
+export interface InvitationInfo {
+  id: string;
+  name: string;
+  /** The login of the GitHub account it is for. */
+  github: string;
+  created_at: string;
+  created_by: string;
+  expires_at: string;
+  /** Whether its passkey was made, and waits for an approval. */
+  used: boolean;
 }
 
 /** A plan that a passkey confirms: exactly this saved plan, at this commit, under these settings. */
@@ -71,11 +113,61 @@ interface Link {
   root: boolean;
 }
 
-/** What a create challenge registers, and what allows it: a link not used yet, or a passkey that was just used. */
+/** The passkey made with an invitation, which counts for nothing until it is approved. */
+interface MadePasskey extends PasskeyCredential {
+  alg: number;
+  rp_id: string;
+  account: Account;
+  /** Shown once to the person who made it, and to whoever approves it. */
+  code: string;
+  at: number;
+}
+
+interface Invite {
+  id: string;
+  name: string;
+  /** The login it is for. */
+  github: string;
+  actor: string;
+  created_at: number;
+  expires_at: number;
+  /** The passkey made with it, or null until then. */
+  made: MadePasskey | null;
+}
+
+type InviteRow = { [K in Exclude<keyof Invite, "made">]: Invite[K] } & { made: string | null };
+
+/**
+ * What a create challenge registers, and what allows it: a link or invitation not used yet, or a passkey that was just
+ * used. account is the GitHub account that signed in for it.
+ */
 interface CreateData {
   link: string;
   allowed?: { name: string; actor: string; passkey: string };
+  account?: Account;
 }
+
+/** The sign-in a link asks for: with this login, or with any account when it is null. as is who signed in for it. */
+export interface SignIn {
+  wants: string | null;
+  as: string | null;
+}
+
+/** What the page of a link, an invitation or its approval shows. */
+export type LinkView =
+  | {
+      type: "link";
+      action: LinkAction;
+      actor: string;
+      root: boolean;
+      name: string | null;
+      passkeys: number;
+      last: string | null;
+      signIn: SignIn | null;
+    }
+  /** signIn is null once the invitation was used. */
+  | { type: "invite"; actor: string; name: string; signIn: SignIn | null }
+  | { type: "approve"; id: string; actor: string; name: string; github: string; passkeys: number; made: { login: string; code: string; at: number } | null };
 
 /** What the passkeys need of the tenant's object. */
 export interface PasskeyHooks {
@@ -88,6 +180,33 @@ export interface PasskeyHooks {
 }
 
 const GONE = "this request expired or was already used";
+const SIGN_IN = "sign in to GitHub on this page first; a sign-in lasts 10 minutes";
+
+/** Letters and digits that are not taken for one another when read out. */
+const CODE_LETTERS = "ABCDEFGHJKMNPQRSTVWXYZ23456789";
+
+/** A random code of six characters, to be read out. */
+function randomCode(): string {
+  let code = "";
+  while (code.length < 6) {
+    const [b] = crypto.getRandomValues(new Uint8Array(1));
+    // Bytes past the last whole multiple would make some characters likelier.
+    if (b! < 240) code += CODE_LETTERS[b! % CODE_LETTERS.length];
+  }
+  return `${code.slice(0, 3)}-${code.slice(3)}`;
+}
+
+/** The id of a passkey or an invitation, which a command line does not take for an option. */
+function newId(): string {
+  for (;;) {
+    const id = randomId(9);
+    if (!id.startsWith("-")) return id;
+  }
+}
+
+/** A passkey in the audit log. */
+export const passkeyActor = (k: { id: string; name: string; github_login: string | null }): string =>
+  `passkey ${k.name} (${k.id})${k.github_login === null ? "" : ` of github:${k.github_login}`}`;
 
 export class Passkeys {
   constructor(
@@ -116,6 +235,7 @@ export class Passkeys {
         created_at: new Date(k.created_at).toISOString(),
         created_by: k.created_by,
         last_used_at: k.last_used_at === null ? null : new Date(k.last_used_at).toISOString(),
+        github: k.github_login,
       }));
   }
 
@@ -129,6 +249,18 @@ export class Passkeys {
       throw new HttpError(400, "name must be 1 to 64 letters, digits, spaces, '.', '-', '_' and apostrophes, and start with a letter or digit");
     }
     return name;
+  }
+
+  /** The login of a GitHub user, without the @ that people write before it. */
+  checkGitHub(login: unknown): string {
+    const name = typeof login === "string" ? login.replace(/^@/, "") : "";
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(name)) throw new HttpError(400, "github must be the login of a GitHub user");
+    return name;
+  }
+
+  /** Records the login that a GitHub account has now. */
+  renamed(a: Account): void {
+    this.sql.exec("UPDATE passkeys SET github_login = ? WHERE github_id = ?", a.login, a.id);
   }
 
   /** Removes a passkey. What it confirmed and was not applied yet must be confirmed again. */
@@ -215,38 +347,193 @@ export class Passkeys {
   }
 
   /**
-   * What a link's page shows, or null when the link is no longer good. Looking does not use the link up. last is the
-   * host name that is left without a passkey when the link removes one.
+   * What the page of a link, an invitation or its approval shows, or null when the link is no longer good. Looking
+   * does not use it up. last is the host name that is left without a passkey when the link removes one. signed is the
+   * proof of a sign-in that the browser holds, if any.
    */
-  async linkView(secret: string, origin: string): Promise<{ action: LinkAction; actor: string; root: boolean; name: string | null; passkeys: number; last: string | null } | null> {
-    const l = this.link(await sha256Hex(secret));
-    if (!l) return null;
-    const removes = l.action.type === "remove" ? this.get(l.action.id) : null;
-    const name = l.action.type === "add" ? l.action.name : (removes?.name ?? null);
-    const last = removes && this.count(removes.rp_id) === 1 ? removes.rp_id : null;
-    return { action: l.action, actor: l.actor, root: l.root, name, passkeys: this.count(new URL(origin).hostname), last };
+  async linkView(secret: string, origin: string, signed = ""): Promise<LinkView | null> {
+    const hash = await sha256Hex(secret);
+    const proof = await sha256Hex(signed);
+    const wanted = this.signInOf(hash);
+    const signIn = wanted && { ...wanted, as: this.account(proof, hash)?.login ?? null };
+    const passkeys = this.count(new URL(origin).hostname);
+    const l = this.link(hash);
+    if (l) {
+      const k = l.action.type === "remove" || l.action.type === "link" ? this.get(l.action.id) : null;
+      const name = l.action.type === "add" ? l.action.name : (k?.name ?? null);
+      const last = l.action.type === "remove" && k && this.count(k.rp_id) === 1 ? k.rp_id : null;
+      return { type: "link", action: l.action, actor: l.actor, root: l.root, name, passkeys, last, signIn };
+    }
+    const i = this.invite("hash", hash);
+    if (i) return { type: "invite", actor: i.actor, name: i.name, signIn };
+    const a = this.invite("approve_hash", hash);
+    return a && { type: "approve", id: a.id, actor: a.actor, name: a.name, github: a.github, passkeys, made: a.made && { login: a.made.account.login, code: a.made.code, at: a.made.at } };
   }
 
-  private createOptions(name: string, rpId: string, data: CreateData) {
+  // ---- signing in to GitHub ------------------------------------------------
+
+  /** The login that a link or invitation, by its hash, asks to sign in with, null for any; or null when it asks for none. */
+  private signInOf(hash: string): { wants: string | null } | null {
+    const l = this.link(hash);
+    if (l?.action.type === "add" && l.action.github) return { wants: l.action.github };
+    if (l?.action.type === "link") return { wants: null };
+    const i = this.invite("hash", hash);
+    return i && !i.made ? { wants: i.github } : null;
+  }
+
+  /** The sign-in that the page of a link asks for, or null. */
+  async signInFor(secret: string): Promise<{ wants: string | null } | null> {
+    return this.signInOf(await sha256Hex(secret));
+  }
+
+  /**
+   * Records that a person signed in to GitHub for a link, and returns the proof their browser keeps, which counts for
+   * that link only; or the login that the link wants instead. null when the link asks for no sign-in any more.
+   */
+  async signedIn(secret: string, account: Account): Promise<{ signed: string } | { wants: string } | null> {
+    const hash = await sha256Hex(secret);
+    const signed = randomSecret();
+    const proof = await sha256Hex(signed);
+    const s = this.signInOf(hash);
+    if (!s) return null;
+    if (s.wants !== null && s.wants.toLowerCase() !== account.login.toLowerCase()) return { wants: s.wants };
+    const now = Date.now();
+    this.sql.exec("DELETE FROM passkey_signins WHERE expires_at <= ?", now);
+    this.sql.exec("INSERT INTO passkey_signins (hash, link, github_id, github_login, expires_at) VALUES (?, ?, ?, ?, ?)", proof, hash, account.id, account.login, now + LINK_MS);
+    this.sql.exec("DELETE FROM passkey_signins WHERE rowid <= (SELECT MAX(rowid) FROM passkey_signins) - ?", MAX_PENDING);
+    return { signed };
+  }
+
+  /** The account that signed in for a link, by the hashes of the browser's proof and of the link. */
+  private account(proof: string, link: string): Account | null {
+    return (
+      this.sql
+        .exec<{ id: number; login: string }>("SELECT github_id AS id, github_login AS login FROM passkey_signins WHERE hash = ? AND link = ? AND expires_at > ?", proof, link, Date.now())
+        .toArray()[0] ?? null
+    );
+  }
+
+  // ---- invitations -----------------------------------------------------------
+
+  /**
+   * Invites the owner of a GitHub account to make a passkey, from anywhere. It is made with one link and approved with
+   * the other, by someone with a registered passkey; until then it counts for nothing, so it is not in passkeys.
+   */
+  async createInvite(name: string, github: string, actor: string): Promise<{ id: string; ticket: string; approve: string; expires_at: string }> {
+    const [ticket, approve, id] = [randomSecret(), randomSecret(), newId()];
+    const [hash, approveHash] = [await sha256Hex(ticket), await sha256Hex(approve)];
+    const now = Date.now();
+    if (this.invitations().length >= MAX_INVITES) throw new HttpError(409, `${MAX_INVITES} invitations are open, the most there can be; remove some first`);
+    this.sql.exec(
+      "INSERT INTO passkey_invites (id, hash, approve_hash, name, github, actor, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      id, hash, approveHash, name, github, actor, now, now + INVITE_MS,
+    );
+    this.hooks.audit(actor, "passkey.invite", id, `${name}, for github:${github}`);
+    return { id, ticket, approve, expires_at: new Date(now + INVITE_MS).toISOString() };
+  }
+
+  invitations(): InvitationInfo[] {
+    this.sql.exec("DELETE FROM passkey_invites WHERE expires_at <= ?", Date.now());
+    return this.sql
+      .exec<InviteRow>("SELECT * FROM passkey_invites ORDER BY created_at, rowid")
+      .toArray()
+      .map((i) => ({
+        id: i.id,
+        name: i.name,
+        github: i.github,
+        created_at: new Date(i.created_at).toISOString(),
+        created_by: i.actor,
+        expires_at: new Date(i.expires_at).toISOString(),
+        used: i.made !== null,
+      }));
+  }
+
+  /** Withdraws an invitation, with the passkey made with it that was not approved. */
+  cancelInvite(id: string, actor: string): boolean {
+    const i = this.invite("id", id);
+    if (!i) return false;
+    this.sql.exec("DELETE FROM passkey_invites WHERE id = ?", id);
+    this.hooks.audit(actor, "passkey.invite.cancel", id, `${i.name}, for github:${i.github}`);
+    return true;
+  }
+
+  private invite(by: "id" | "hash" | "approve_hash", value: string): Invite | null {
+    const r = this.sql.exec<InviteRow>(`SELECT * FROM passkey_invites WHERE ${by} = ? AND expires_at > ?`, value, Date.now()).toArray()[0];
+    return r ? { ...r, made: r.made === null ? null : (JSON.parse(r.made) as MadePasskey) } : null;
+  }
+
+  private known(credential: string): boolean {
+    return this.sql.exec("SELECT 1 FROM passkeys WHERE credential_id = ?", credential).toArray().length > 0;
+  }
+
+  /** Keeps the passkey made with an invitation until it is approved. Nothing is awaited here, so an invitation makes only one. */
+  private made(c: PasskeyCredential & { alg: number }, rpId: string, hash: string, account: Account): { title: string; done: string; code: string } {
+    const i = this.invite("hash", hash);
+    if (!i || i.made) throw new PasskeyError(GONE);
+    if (this.known(c.credential_id)) throw new PasskeyError("this passkey is already registered");
+    const made: MadePasskey = { ...c, rp_id: rpId, account, code: randomCode(), at: Date.now() };
+    this.sql.exec("UPDATE passkey_invites SET made = ?, expires_at = ? WHERE id = ?", JSON.stringify(made), made.at + INVITE_MS, i.id);
+    this.hooks.audit(`github:${account.login} (${account.id})`, "passkey.invite.use", i.id, i.name);
+    return {
+      title: "Passkey created",
+      done: "One step is left. Tell the person who invited you this code, in a call or in person, so that they can approve your passkey. It is shown only now.",
+      code: made.code,
+    };
+  }
+
+  /** Registers the passkey made with an invitation, once a registered passkey approved it. */
+  private approve(hash: string, k: PasskeyRow): { title: string; done: string } {
+    const i = this.invite("approve_hash", hash);
+    if (!i?.made) throw new PasskeyError(GONE);
+    if (this.known(i.made.credential_id)) throw new PasskeyError("this passkey is already registered");
+    this.sql.exec("DELETE FROM passkey_invites WHERE id = ?", i.id);
+    this.insert(i.made, i.made.rp_id, i.name, `${i.actor}, with ${passkeyActor(k)}`, i.made.account);
+    return { title: "Passkey approved", done: `Passkey ${i.name} of @${i.made.account.login} was approved. It can now confirm plans.` };
+  }
+
+  // ---- what a link's page asks and is answered -----------------------------------
+
+  /** exclude names the passkeys that the browser must not make again: of the rpId, or only the account's when mine is set. */
+  private createOptions(name: string, rpId: string, data: CreateData, mine = false) {
     return creationOptions({
       challenge: this.challenge("create", data),
       rpId,
       // A new id each time: a passkey for the same id would replace the one an authenticator already has.
       userId: randomSecret(),
       userName: `${this.tenant()}: ${name}`,
-      exclude: this.sql.exec<{ credential_id: string }>("SELECT credential_id FROM passkeys WHERE rp_id = ?", rpId).toArray().map((k) => k.credential_id),
+      exclude: this.sql
+        .exec<{ credential_id: string }>("SELECT credential_id FROM passkeys WHERE rp_id = ? AND (? = 0 OR github_id = ?)", rpId, mine ? 1 : 0, data.account?.id ?? null)
+        .toArray()
+        .map((k) => k.credential_id),
     });
   }
 
-  /** What the browser is asked first: a new passkey for a link of the root key that adds one, else a registered passkey. */
-  async linkOptions(secret: string, origin: string): Promise<{ kind: "create" | "get"; options: { challenge: string } }> {
+  /** The account that a link's page has to show a sign-in of, or undefined when the link asks for none. */
+  private signedAccount(proof: string, hash: string): Account | undefined {
+    if (!this.signInOf(hash)) return undefined;
+    const a = this.account(proof, hash);
+    if (!a) throw new PasskeyError(SIGN_IN);
+    return a;
+  }
+
+  /**
+   * What the browser is asked first: a new passkey for an invitation or a link of the root key that adds one, else a
+   * registered passkey. Where the link asks for a sign-in to GitHub, signed is its proof.
+   */
+  async linkOptions(secret: string, origin: string, signed = ""): Promise<{ kind: "create" | "get"; options: { challenge: string } }> {
     const rpId = new URL(origin).hostname;
     const hash = await sha256Hex(secret);
+    const proof = await sha256Hex(signed);
+    const invited = this.invite("hash", hash);
+    // An invited person is not told of the passkeys of others.
+    if (invited && !invited.made) return { kind: "create", options: this.createOptions(invited.name, rpId, { link: hash, account: this.signedAccount(proof, hash) }, true) };
     const l = this.link(hash);
-    if (!l) throw new PasskeyError(GONE);
-    if (l.root && l.action.type === "add") return { kind: "create", options: this.createOptions(l.action.name, rpId, { link: hash }) };
+    const approves = !!this.invite("approve_hash", hash)?.made;
+    if (!l && !approves) throw new PasskeyError(GONE);
+    const account = this.signedAccount(proof, hash);
+    if (l?.root && l.action.type === "add") return { kind: "create", options: this.createOptions(l.action.name, rpId, { link: hash, account }) };
     if (!this.count(rpId)) throw new PasskeyError(`no passkey is registered for ${rpId}`);
-    return { kind: "get", options: requestOptions({ challenge: this.challenge("link", { link: hash }), rpId }) };
+    return { kind: "get", options: requestOptions({ challenge: this.challenge(approves ? "approve" : "link", { link: hash }), rpId }) };
   }
 
   /**
@@ -254,20 +541,36 @@ export class Passkeys {
    * passkey's answer uses the link up and does what it is for; to add a passkey, that is a second question, which only
    * this answer's browser gets.
    */
-  async linkAnswer(secret: string, answer: unknown, origin: string): Promise<{ title: string; done: string } | { next: { challenge: string } }> {
+  async linkAnswer(secret: string, answer: unknown, origin: string, signed = ""): Promise<{ title: string; done: string; code?: string } | { next: { challenge: string } }> {
     const rpId = new URL(origin).hostname;
     const hash = await sha256Hex(secret);
-    const t = this.take<CreateData>(answer, "link", "create");
+    const proof = await sha256Hex(signed);
+    const t = this.take<CreateData>(answer, "link", "create", "approve");
     if (t.data.link !== hash) throw new PasskeyError(GONE);
     if (t.kind === "create") {
       const c = await verifyRegistration(answer, { challenge: t.challenge, origin, rpId });
+      const { account } = t.data;
+      // The browser that signed in is the one that makes the passkey.
+      if (account && this.account(proof, hash)?.id !== account.id) throw new PasskeyError(SIGN_IN);
+      if (account && this.invite("hash", hash)) return this.made(c, rpId, hash, account);
       return { title: "Passkey registered", done: this.register(c, rpId, t.data) };
     }
     const k = await this.assert(answer, t.challenge, origin);
+    if (t.kind === "approve") return this.approve(hash, k);
+    const account = this.signedAccount(proof, hash);
+    const asked = this.link(hash)?.action;
+    // The link stays good for the passkey it is for.
+    if (asked?.type === "link" && asked.id !== k.id) throw new PasskeyError(`this is passkey ${k.name}, and the link is for another one`);
     const l = this.takeLink(hash);
-    const actor = `${l.actor}, with passkey ${k.name} (${k.id})`;
+    const actor = `${l.actor}, with ${passkeyActor(k)}`;
     const a = l.action;
-    if (a.type === "add") return { next: this.createOptions(a.name, rpId, { link: hash, allowed: { name: a.name, actor, passkey: k.id } }) };
+    if (a.type === "add") return { next: this.createOptions(a.name, rpId, { link: hash, account, allowed: { name: a.name, actor, passkey: k.id } }) };
+    if (a.type === "link") {
+      if (!account || this.get(k.id)?.github_id !== null) throw new PasskeyError("this passkey is linked to a GitHub account already");
+      this.sql.exec("UPDATE passkeys SET github_id = ?, github_login = ? WHERE id = ?", account.id, account.login, k.id);
+      this.hooks.audit(actor, "passkey.link", k.id, `${k.name}, to github:${account.login} (${account.id})`);
+      return { title: "Passkey linked", done: `Passkey ${k.name} now belongs to @${account.login}.` };
+    }
     if (a.type === "remove") {
       const name = this.get(a.id)?.name;
       if (!this.remove(a.id, actor)) throw new PasskeyError("that passkey was already removed");
@@ -282,19 +585,24 @@ export class Passkeys {
   private register(c: PasskeyCredential & { alg: number }, rpId: string, d: CreateData): string {
     let by = d.allowed;
     if (by && !this.get(by.passkey)) throw new PasskeyError("the passkey that allowed this was removed");
-    if (this.sql.exec("SELECT 1 FROM passkeys WHERE credential_id = ?", c.credential_id).toArray().length) throw new PasskeyError("this passkey is already registered");
+    if (this.known(c.credential_id)) throw new PasskeyError("this passkey is already registered");
     if (!by) {
       const l = this.takeLink(d.link);
       if (!l.root || l.action.type !== "add") throw new PasskeyError(GONE);
       by = { name: l.action.name, actor: l.actor, passkey: "" };
     }
-    const id = randomId(9);
+    this.insert(c, rpId, by.name, by.actor, d.account);
+    return `Passkey ${by.name} was registered${d.account ? ` for @${d.account.login}` : ""}.`;
+  }
+
+  private insert(c: PasskeyCredential & { alg: number }, rpId: string, name: string, actor: string, account?: Account): void {
+    const id = newId();
     this.sql.exec(
-      "INSERT INTO passkeys (id, credential_id, public_key, alg, counter, name, rp_id, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      id, c.credential_id, c.public_key, c.alg, c.counter, by.name, rpId, Date.now(), by.actor,
+      `INSERT INTO passkeys (id, credential_id, public_key, alg, counter, name, rp_id, created_at, created_by, github_id, github_login)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, c.credential_id, c.public_key, c.alg, c.counter, name, rpId, Date.now(), actor, account?.id ?? null, account?.login ?? null,
     );
-    this.hooks.audit(by.actor, "passkey.add", id, by.name);
-    return `Passkey ${by.name} was registered.`;
+    this.hooks.audit(actor, "passkey.add", id, `${name}${account ? `, of github:${account.login} (${account.id})` : ""}`);
   }
 
   // ---- confirmations -------------------------------------------------------
@@ -311,12 +619,31 @@ export class Passkeys {
     }
   }
 
-  /** Who confirmed exactly this plan, and when, or null. A passkey that was removed since confirms nothing. */
-  confirmation(p: ConfirmedPlan): { by: string; at: number } | null {
+  /** Ends the confirmation that a passkey gave of a plan. why is for the audit log. */
+  unconfirm(p: ConfirmedPlan, passkey: string, why: string): void {
+    this.sql.exec("DELETE FROM confirmations WHERE repo = ? AND number = ? AND project = ? AND tx_id = ? AND passkey_id = ?", p.repo, p.number, p.project, p.tx_id, passkey);
+    this.hooks.audit("tofugraph", "pull.unconfirm", `${p.repo}#${p.number}`, `${p.project} (transaction ${p.tx_id}): ${why}`);
+    this.hooks.voided(p.repo, p.number);
+  }
+
+  /** The passkey that confirmed exactly this plan and the GitHub account it belongs to, or null when there is none. */
+  confirmedFor(p: ConfirmedPlan): { passkey: string; name: string; account: Account } | null {
+    if (!this.confirmation(p)) return null;
+    const k = this.sql
+      .exec<PasskeyRow>("SELECT k.* FROM confirmations c JOIN passkeys k ON k.id = c.passkey_id WHERE c.repo = ? AND c.number = ? AND c.project = ? AND c.tx_id = ?", p.repo, p.number, p.project, p.tx_id)
+      .one();
+    return k.github_id === null ? null : { passkey: k.id, name: k.name, account: { id: k.github_id, login: k.github_login! } };
+  }
+
+  /**
+   * Which passkey confirmed exactly this plan, and when, or null: its name, and the login of the GitHub account it
+   * belongs to, if any. A passkey that was removed since confirms nothing.
+   */
+  confirmation(p: ConfirmedPlan): { by: string; at: number; github: string | null } | null {
     return (
       this.sql
-        .exec<{ by: string; at: number }>(
-          `SELECT k.name AS "by", c.at AS at FROM confirmations c JOIN passkeys k ON k.id = c.passkey_id
+        .exec<{ by: string; at: number; github: string | null }>(
+          `SELECT k.name AS "by", c.at AS at, k.github_login AS github FROM confirmations c JOIN passkeys k ON k.id = c.passkey_id
              WHERE c.repo = ? AND c.number = ? AND c.project = ? AND c.tx_id = ? AND c.sha = ? AND c.plan_sha256 = ? AND c.policy = ?`,
           p.repo, p.number, p.project, p.tx_id, p.sha, p.plan_sha256, p.policy,
         )

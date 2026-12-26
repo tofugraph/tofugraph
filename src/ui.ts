@@ -1,18 +1,28 @@
-// The Worker's pages for passkeys: confirming a pull request's plans, and the links that register or remove a passkey
-// or change the settings that require one. A page needs no API key: its link is unguessable, and what it does is
+// The Worker's pages for passkeys: confirming a pull request's plans, and the links that register, link or remove a
+// passkey, invite someone to make one, or change the settings that require one. A page needs no API key: its link is unguessable, and what it does is
 // allowed by the passkey that signs, which the tenant's object checks.
 
 import type { Env } from "./env";
 import type { ConfirmedState, ConfirmPage } from "./do/orchestrator";
+import type { LinkAction, LinkView, SignIn } from "./do/passkeys";
 import { randomSecret } from "./lib/crypto";
 import { githubUrls } from "./lib/github";
-import { drainRefused, HttpError, json } from "./lib/http";
+import { cookie, drainRefused, HttpError, json } from "./lib/http";
 import { validTenant } from "./lib/names";
 import { cutBy, MAX_OVER_SHOWN, mayUndo, overName, safeLink, unknownOver, type PlanSummary } from "./lib/orch/render";
 import { planLines } from "./lib/orch/plan-text";
 
 /** The page of a passkey link's ticket. */
 export const passkeyLink = (origin: string, tenant: string, ticket: string) => `${origin}/ui/passkeys/${encodeURIComponent(tenant)}?ticket=${encodeURIComponent(ticket)}`;
+
+/** Where the page of a passkey link sends the person to sign in to GitHub. */
+export const signInLink = (origin: string, tenant: string, ticket: string) => `${origin}/github/passkey?tenant=${encodeURIComponent(tenant)}&ticket=${encodeURIComponent(ticket)}`;
+
+/**
+ * The cookie that proves a sign-in to GitHub for one passkey link, sent only to the pages of its tenant's passkeys. It
+ * is a cookie, and not part of the address, so that nobody can hand someone else a link that is signed in already.
+ */
+export const SIGNED_COOKIE = "tg_signed";
 
 /** The largest request a page sends: a browser's answer is a few kilobytes. */
 const MAX_BODY = 64 * 1024;
@@ -31,11 +41,12 @@ pre{padding:.75rem;border:1px solid var(--rule);border-radius:.4rem;background:v
 dl{display:grid;grid-template-columns:max-content 1fr;gap:.25rem 1rem}dt{color:var(--soft)}dd{margin:0;overflow-wrap:anywhere}
 summary{cursor:pointer}details code{overflow-wrap:anywhere}
 table{border-collapse:collapse;width:100%;table-layout:fixed}th,td{text-align:left;vertical-align:top;padding:.5rem .75rem .5rem 0;border-bottom:1px solid var(--rule);overflow-wrap:anywhere}th{font-weight:600}td code,th code{font-size:.9rem}main details{margin:.75rem 0}dd details{margin:0}
-button{font:inherit;font-weight:600;padding:.7rem 1.3rem;border:0;border-radius:.4rem;background:var(--link);color:var(--on-link);cursor:pointer}
-button:hover{background:var(--link-over)}button[aria-disabled=true]{opacity:.6;cursor:progress}
+button,.button{display:inline-block;text-decoration:none;font:inherit;font-weight:600;padding:.7rem 1.3rem;border:0;border-radius:.4rem;background:var(--link);color:var(--on-link);cursor:pointer}
+:is(button,.button):hover{background:var(--link-over)}button[aria-disabled=true]{opacity:.6;cursor:progress}
 :is(a,button,summary):focus-visible{outline:3px solid var(--focus);outline-offset:3px;border-radius:.2rem}
 .destroys,pre .destroy{color:var(--red)}pre .add{color:var(--add)}pre .change{color:var(--change)}.total{font-size:1.1rem;margin-top:2.25rem}
 .notice{border:1px solid var(--warn-rule);border-radius:.4rem;background:var(--warn);padding:.6rem .8rem}
+.code{font:600 2rem/1.2 ui-monospace,monospace;letter-spacing:.08em}
 .small{color:var(--soft);font-size:.9rem}
 #says:empty,#step:empty{display:none}#says[data-state]{font-weight:600}#says[data-state=waiting]{color:var(--soft)}#says[data-state=failed]{color:var(--red)}`;
 
@@ -56,13 +67,14 @@ function hold(on) {
   busy = on;
   button.setAttribute("aria-disabled", on);
 }
-function settle(title, s) {
+function settle(title, s, code) {
   $("h1").textContent = title;
   document.title = title + " · Tofugraph";
   $("#ask").hidden = true;
   button.remove();
   step?.remove();
   say("done", s);
+  if (code) says.after(Object.assign(document.createElement("p"), { className: "code", textContent: code }));
   $("h1").focus();
 }
 async function send(path, more) {
@@ -107,7 +119,7 @@ button.addEventListener("click", async () => {
       say("", "");
       hold(false);
     } else if (at.reload) location.replace(at.post + "?confirmed");
-    else settle(r.title, r.done);
+    else settle(r.title, r.done, r.code);
   } catch (e) {
     // The browser is told to forget a passkey that it made and the server refused.
     if (made && PublicKeyCredential.signalUnknownCredential) PublicKeyCredential.signalUnknownCredential(made).catch(() => {});
@@ -135,7 +147,7 @@ interface Act {
   reload?: boolean;
 }
 
-function page(title: string, body: string, o: { act?: Act; status?: number; cameBack?: boolean } = {}): Response {
+export function page(title: string, body: string, o: { act?: Act; status?: number; cameBack?: boolean } = {}): Response {
   const nonce = randomSecret();
   const { act } = o;
   const data = act ? ` data-post="${esc(act.post)}" data-body="${esc(JSON.stringify(act.body))}" data-recover="${esc(act.recover)}"${act.reload ? ' data-reload="1"' : ""}` : "";
@@ -197,14 +209,15 @@ export async function handleUi(req: Request, url: URL, env: Env): Promise<Respon
   if (step) {
     const body = await pageBody(req, url);
     const ticket = String(body.ticket ?? "");
+    const signed = cookie(req, SIGNED_COOKIE);
     const r =
       step === "options"
-        ? await (id ? t.confirmOptions(id, body.set, url.origin) : t.passkeyOptions(ticket, url.origin))
-        : await (id ? t.confirmAnswer(id, body.answer, url.origin) : t.passkeyAnswer(ticket, body.answer, url.origin));
+        ? await (id ? t.confirmOptions(id, body.set, url.origin) : t.passkeyOptions(ticket, url.origin, signed))
+        : await (id ? t.confirmAnswer(id, body.answer, url.origin) : t.passkeyAnswer(ticket, body.answer, url.origin, signed));
     if ("error" in r) throw new HttpError(r.status, r.error);
     return json(id && step === "options" ? { kind: "get", ...r } : r, 200, { "cache-control": "no-store" });
   }
-  if (!id) return passkeyPage(tenant, url.searchParams.get("ticket") ?? "", url, env);
+  if (!id) return passkeyPage(req, tenant, url.searchParams.get("ticket") ?? "", url, env);
   const p = (await t.confirmPage(id, url.origin)) as ConfirmPage | null | { status: number; error: string };
   if (!p) return notFound();
   if ("error" in p) return page("Not available", `<p>${esc(sentence(p.error))} Reload the page to try again.</p>`, { status: p.status });
@@ -280,7 +293,7 @@ function confirmedPlans(p: ConfirmPage): string[] {
     failed: "Its apply failed; the pull request's Tofugraph comment says why.",
     outdated: "It can no longer be applied. Comment <code>tofugraph plan</code> on the pull request.",
   };
-  const parts = p.confirmed.map((c) => `<p><strong>${esc(c.project)}</strong> was confirmed with passkey ${esc(c.by)} on ${when(c.at)}. ${p.open || c.state !== "outdated" ? states[c.state] : ""}</p>`);
+  const parts = p.confirmed.map((c) => `<p><strong>${esc(c.project)}</strong> was confirmed ${c.github === null ? "" : `by @${esc(c.github)} `}with passkey ${esc(c.by)} on ${when(c.at)}. ${p.open || c.state !== "outdated" ? states[c.state] : ""}</p>`);
   const waiting = p.confirmed.filter((c) => c.state === "waiting").length;
   if (p.open && waiting && !p.projects.length) {
     const all = waiting === p.confirmed.length;
@@ -397,35 +410,121 @@ ${changes.map((c) => `<tr><th scope="row"><code>${esc(c.name)}</code></th>${cell
 <details><summary>All settings, now and new</summary><h2>Now</h2><pre>${esc(whole)}</pre><h2>New</h2><pre>${esc(JSON.stringify(next, null, 2))}</pre></details>`;
 }
 
-async function passkeyPage(tenant: string, ticket: string, url: URL, env: Env): Promise<Response> {
-  const l = ticket ? await env.TENANT.getByName(tenant).passkeyPage(ticket, url.origin) : null;
-  if (!l) {
-    return page("Link used or expired", "<p>This link was already used, or it expired. If you just finished, you are done. Otherwise run the command that printed it again.</p>", { status: 410 });
+/** The page of a passkey link that is not good any more. */
+export const linkGone = () =>
+  page("Link used or expired", "<p>This link was already used, or it expired. If you just finished, you are done. Otherwise run the command that printed it again.</p>", { status: 410 });
+
+/** What a page of passkeys says first. */
+const facts = (rows: [name: string, value: string | null][]) => `<dl>${rows.map(([name, value]) => (value === null ? "" : `<dt>${name}</dt><dd>${esc(value)}</dd>`)).join("")}</dl>`;
+
+/** Asks for a sign-in to GitHub, which the page needs before its button can do anything. */
+function signInPage(title: string, before: string, tenant: string, ticket: string, s: SignIn, url: URL): Response {
+  const who = s.wants === null ? "with the account the passkey belongs to" : `as <strong>@${esc(s.wants)}</strong>`;
+  return page(
+    title,
+    `${before}
+<p>First sign in to GitHub ${who}. This only shows who you are: Tofugraph reads your user name, and does not keep the access that GitHub gives it.</p>
+<p><a class="button" href="${esc(signInLink(url.origin, tenant, ticket))}">Sign in to GitHub</a></p>
+<p class="small">If GitHub says that the page was not found, the GitHub App of this server is private and your account may not use it. Tell the person who sent you this link.</p>`,
+  );
+}
+
+const RECOVER = "Try again, or run the command again for a new link.";
+
+async function passkeyPage(req: Request, tenant: string, ticket: string, url: URL, env: Env): Promise<Response> {
+  const l = ticket ? ((await env.TENANT.getByName(tenant).passkeyPage(ticket, url.origin, cookie(req, SIGNED_COOKIE))) as LinkView | null) : null;
+  if (!l) return linkGone();
+  if (l.type === "invite") return invitePage(l, tenant, ticket, url);
+  if (l.type === "approve") return approvePage(l, tenant, ticket, url);
+  const { title, label, ask } = linkText(l, tenant);
+  const first = facts([["Tenant", tenant], ["Asked by", l.actor], ["Passkey", l.name], ["Signed in as", l.signIn?.as ? `@${l.signIn.as}` : null]]);
+  if (!l.passkeys && !(l.root && l.action.type === "add")) {
+    return page(title, `${first}\n${ask}\n<p class="notice">No passkey is registered for ${esc(url.hostname)}, so this needs the root key.</p>`);
   }
-  const a = l.action;
-  const parts = [`<dl><dt>Tenant</dt><dd>${esc(tenant)}</dd><dt>Asked by</dt><dd>${esc(l.actor)}</dd>${l.name === null ? "" : `<dt>Passkey</dt><dd>${esc(l.name)}</dd>`}</dl>`];
-  let title: string;
-  let label: string;
-  let ask: string;
+  if (l.signIn && l.signIn.as === null) return signInPage(title, first, tenant, ticket, l.signIn, url);
+  return page(title, first, { act: { label, ask, post: url.pathname, body: { ticket }, recover: RECOVER } });
+}
+
+/** What the page of a link says of its action. */
+function linkText(l: Extract<LinkView, { type: "link" }>, tenant: string): { title: string; label: string; ask: string } {
+  const a: LinkAction = l.action;
+  const name = `<strong>@${esc(l.signIn?.as ?? "")}</strong>`;
   if (a.type === "add") {
-    title = "Register a passkey";
-    label = l.root ? "Create the passkey" : "Continue with a passkey";
-    ask = `<p>Once it is registered, this passkey will confirm applies for the pull requests of ${esc(tenant)}, and allow changes to its passkeys and settings.</p>${
-      l.root ? "" : `\n<p id="step" role="status">Step 1 of 2: use a passkey that is already registered.</p>`
-    }`;
-  } else if (a.type === "remove") {
-    title = "Remove a passkey";
-    label = "Remove it with a passkey";
-    ask = `${l.last === null ? "" : `<p class="notice">This is the last passkey for ${esc(l.last)}. Without it nothing can be confirmed there, and registering another one needs the root key.</p>\n`}<p>Plans that only this passkey confirmed must be confirmed again. Use a registered passkey to go on.</p>`;
-  } else {
-    title = "Stop requiring confirmations";
-    label = "Stop requiring confirmations";
-    ask = `<p class="notice">With these settings, pull requests of ${esc(tenant)} apply without a passkey confirmation, unless their repository asks for one.</p>
-${settingsHtml(a.replaces, a.config)}`;
+    return {
+      title: "Register a passkey",
+      label: l.root ? "Create the passkey" : "Continue with a passkey",
+      ask: `<p>Once it is registered, this passkey will confirm applies for the pull requests of ${esc(tenant)}, and allow changes to its passkeys and settings.</p>${
+        l.signIn?.as ? `\n<p>It will belong to ${name}, and confirm plans only in repositories that ${name} can write to.</p>` : ""
+      }${l.root ? "" : `\n<p id="step" role="status">Step 1 of 2: use a passkey that is already registered.</p>`}`,
+    };
   }
-  if (!l.passkeys && !(l.root && a.type === "add")) {
-    parts.push(ask, `<p class="notice">No passkey is registered for ${esc(url.hostname)}, so this needs the root key.</p>`);
-    return page(title, parts.join("\n"));
+  if (a.type === "link") {
+    return {
+      title: "Link a passkey to GitHub",
+      label: `Link it to @${l.signIn?.as ?? ""}`,
+      ask: `<p>Passkey ${esc(l.name ?? "")} will belong to ${name}: confirmations will show that name, and it will confirm plans only in repositories that ${name} can write to. Use that passkey to go on.</p>`,
+    };
   }
-  return page(title, parts.join("\n"), { act: { label, ask, post: url.pathname, body: { ticket }, recover: "Try again, or run the command again for a new link." } });
+  if (a.type === "remove") {
+    return {
+      title: "Remove a passkey",
+      label: "Remove it with a passkey",
+      ask: `${l.last === null ? "" : `<p class="notice">This is the last passkey for ${esc(l.last)}. Without it nothing can be confirmed there, and registering another one needs the root key.</p>\n`}<p>Plans that only this passkey confirmed must be confirmed again. Use a registered passkey to go on.</p>`,
+    };
+  }
+  return {
+    title: "Stop requiring confirmations",
+    label: "Stop requiring confirmations",
+    ask: `<p class="notice">With these settings, pull requests of ${esc(tenant)} apply without a passkey confirmation, unless their repository asks for one.</p>
+${settingsHtml(a.replaces, a.config)}`,
+  };
+}
+
+/** The page of an invitation, for the person who is invited. */
+function invitePage(i: Extract<LinkView, { type: "invite" }>, tenant: string, ticket: string, url: URL): Response {
+  // The code is not shown again: someone else may have used the invitation first, and the person it was for must not
+  // read out the code of that passkey.
+  if (!i.signIn) {
+    return page(
+      "Invitation used",
+      `<p>A passkey was made with this invitation, and it waits for an approval. Its code was shown only once.</p>
+<p>If you made it and did not note the code, ask the person who invited you for a new invitation. <strong>If you did not make it, tell them now, so that they do not approve it.</strong></p>`,
+      { status: 410 },
+    );
+  }
+  const title = "Create your passkey";
+  const first = facts([["Tenant", tenant], ["Invited by", i.actor], ["Passkey", i.name], ["Signed in as", i.signIn.as ? `@${i.signIn.as}` : null]]);
+  if (i.signIn.as === null) return signInPage(title, first, tenant, ticket, i.signIn, url);
+  return page(title, first, {
+    act: {
+      label: "Create the passkey",
+      ask: `<p>With this passkey you will confirm applies for the pull requests of ${esc(tenant)}, once the person who invited you approved it. You then see a code to tell them.</p>`,
+      post: url.pathname,
+      body: { ticket },
+      recover: "Try again, or ask for a new invitation.",
+    },
+  });
+}
+
+/** The page that approves the passkey made with an invitation. */
+function approvePage(a: Extract<LinkView, { type: "approve" }>, tenant: string, ticket: string, url: URL): Response {
+  const title = "Approve a passkey";
+  const cancel = `<code>tofugraph passkeys remove ${esc(a.id)}</code>`;
+  const first = facts([["Tenant", tenant], ["Invited by", a.actor], ["Passkey", a.name], ["GitHub account", `@${a.made?.login ?? a.github}`], ["Created", a.made && when(a.made.at)]]);
+  if (!a.made) {
+    return page(title, `${first}\n<p>@${esc(a.github)} has not used the invitation yet. Open this page again once they tell you their code.</p>\n<p class="small">To withdraw the invitation, run ${cancel}.</p>`);
+  }
+  if (!a.passkeys) return page(title, `${first}\n<p class="notice">No passkey is registered for ${esc(url.hostname)}, so nobody can approve this one.</p>`);
+  return page(title, first, {
+    act: {
+      label: "Approve with your passkey",
+      ask: `<p>Ask @${esc(a.made.login)} for the code that their page showed, in a call or in person. Approve only if it is this one:</p>
+<p class="code">${esc(a.made.code)}</p>
+<p>Once approved, this passkey can confirm applies for the pull requests of ${esc(tenant)}, and allow changes to its passkeys and settings.</p>
+<p class="small">If the code differs, someone else made this passkey: do not approve it, and run ${cancel}.</p>`,
+      post: url.pathname,
+      body: { ticket },
+      recover: "Try again, or invite them again.",
+    },
+  });
 }

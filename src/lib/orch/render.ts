@@ -135,7 +135,8 @@ export interface Confirmations {
   url: string | null;
   /** The projects whose plan can be confirmed and is not. */
   waiting: string[];
-  confirmed: { project: string; by: string; at: number }[];
+  /** by is the passkey's name, and github the login of the account it belongs to, if any. */
+  confirmed: { project: string; by: string; github: string | null; at: number }[];
   /** Whether the tenant has a passkey. */
   passkeys: boolean;
 }
@@ -348,13 +349,13 @@ function confirmLines(c: Confirmations | null | undefined, mode: ApplyMode): str
   if (!c) return [];
   const lines: string[] = [];
   // Projects confirmed together are named together.
-  const groups = new Map<string, { projects: string[]; by: string; at: number }>();
+  const groups = new Map<string, { projects: string[]; by: string; github: string | null; at: number }>();
   for (const x of c.confirmed) {
-    const key = `${x.at} ${x.by}`;
+    const key = `${x.at} ${x.by} ${x.github}`;
     groups.set(key, { ...x, projects: [...(groups.get(key)?.projects ?? []), x.project] });
   }
   for (const g of groups.values()) {
-    lines.push("", `${g.projects.join(", ")}: confirmed with passkey ${inlineCode(g.by, 64)} on ${new Date(g.at).toISOString().slice(0, 16).replace("T", " ")} UTC.`);
+    lines.push("", `${g.projects.join(", ")}: confirmed ${g.github === null ? "" : `by @${g.github} `}with passkey ${inlineCode(g.by, 64)} on ${new Date(g.at).toISOString().slice(0, 16).replace("T", " ")} UTC.`);
   }
   if (!c.waiting.length) return lines;
   if (!c.passkeys) {

@@ -13,7 +13,7 @@ import type { ActionsClaims } from "../lib/github";
 import { HttpError } from "../lib/http";
 import type { CentralConfig } from "../lib/orch/config";
 import { PasskeyError } from "../lib/webauthn";
-import { PASSKEY_SCHEMA, Passkeys, type LinkAction, type PasskeyInfo } from "./passkeys";
+import { PASSKEY_COLUMNS, PASSKEY_SCHEMA, Passkeys, type Account, type InvitationInfo, type PasskeyInfo } from "./passkeys";
 import { claimTimeoutOf, migrateOrchestration, ORCH_SCHEMA, Orchestrator, type AgentInfo, type ClaimedRun, type ConfirmPage, type Event, type RunReport } from "./orchestrator";
 
 /** The managed instances of a state, counted by type, module and provider. */
@@ -111,6 +111,7 @@ const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["catalog", "seq", "INTEGER"],
   // The id a state object gave an event it sends from its outbox, so that a retry does not record it twice.
   ["audit", "ref", "TEXT"],
+  ...PASSKEY_COLUMNS,
 ];
 
 const NO_PAGE = { status: 404, error: "no such page" };
@@ -456,20 +457,56 @@ export class TenantDO extends DurableObject<Env> {
     return this.passkeys.list();
   }
 
-  /** Makes the ticket of a link that registers a passkey. The first one needs the root key; after that, a passkey does too. */
-  async addPasskey(name: unknown, actor: string, root: boolean): Promise<{ ticket: string } | { status: number; error: string }> {
+  /**
+   * Makes the ticket of a link that registers a passkey. The first one needs the root key; after that, a passkey does
+   * too. With github, the link asks for a sign-in to GitHub as that user, whose passkey it then is.
+   */
+  async addPasskey(name: unknown, github: unknown, actor: string, root: boolean): Promise<{ ticket: string } | { status: number; error: string }> {
     this.ready();
     return this.wrap(async () => {
-      const action: LinkAction = { type: "add", name: this.passkeys.checkName(name) };
+      const login = github === undefined ? undefined : this.passkeys.checkGitHub(github);
+      const checked = this.passkeys.checkName(name === undefined ? login : name);
       if (!root && !this.passkeys.count()) throw new HttpError(403, "registering a tenant's first passkey needs the root key");
-      return { ticket: await this.passkeys.createLink(action, actor, root) };
+      return { ticket: await this.passkeys.createLink({ type: "add", name: checked, ...(login === undefined ? {} : { github: login }) }, actor, root) };
     });
   }
 
-  /** Removes a passkey for the root key. Anyone else gets the ticket of a link that removes it once a passkey is used. */
+  /** Makes the ticket of a link that ties a registered passkey to the GitHub account that its owner signs in with. */
+  async linkPasskey(id: string, actor: string): Promise<{ ticket: string } | { status: number; error: string }> {
+    this.ready();
+    return this.wrap(async () => {
+      const k = this.passkeys.get(id);
+      if (!k) throw new HttpError(404, "no such passkey");
+      if (k.github_id !== null) throw new HttpError(409, `passkey ${k.name} belongs to the GitHub account ${k.github_login} already; to change that, remove it and register a new one`);
+      return { ticket: await this.passkeys.createLink({ type: "link", id }, actor, false) };
+    });
+  }
+
+  /** Invites a GitHub user to make a passkey, which a registered passkey of the same host name must then approve. */
+  async invitePasskey(name: unknown, github: unknown, actor: string, origin: string): Promise<{ id: string; ticket: string; approve: string; expires_at: string } | { status: number; error: string }> {
+    this.ready();
+    return this.wrap(async () => {
+      const login = this.passkeys.checkGitHub(github);
+      const checked = this.passkeys.checkName(name === undefined ? login : name);
+      const { hostname } = new URL(origin);
+      if (!this.passkeys.count(hostname)) throw new HttpError(403, `an invited passkey is approved with a registered one, and none is registered for ${hostname}; register the first with tofugraph passkeys add, using the root key`);
+      return this.passkeys.createInvite(checked, login, actor);
+    });
+  }
+
+  async listInvitations(): Promise<InvitationInfo[]> {
+    this.ready();
+    return this.passkeys.invitations();
+  }
+
+  /**
+   * Removes a passkey for the root key. Anyone else gets the ticket of a link that removes it once a passkey is used.
+   * An invitation, whose passkey counts for nothing yet, is withdrawn with any key.
+   */
   async removePasskey(id: string, actor: string, root: boolean): Promise<{ removed: true } | { ticket: string } | { status: number; error: string }> {
     this.ready();
     return this.wrap(async () => {
+      if (this.passkeys.cancelInvite(id, actor)) return { removed: true as const };
       if (root ? !this.passkeys.remove(id, actor) : !this.passkeys.get(id)) throw new HttpError(404, "no such passkey");
       return root ? { removed: true as const } : { ticket: await this.passkeys.createLink({ type: "remove", id }, actor, false) };
     });
@@ -477,17 +514,27 @@ export class TenantDO extends DurableObject<Env> {
 
   // The pages below are open to anyone, for any tenant name, so they never create the object's storage.
 
-  /** What the page of a passkey link shows, or null when the link is not good. */
-  async passkeyPage(ticket: string, origin: string) {
-    return this.fresh ? null : this.passkeys.linkView(ticket, origin);
+  /** What the page of a passkey link shows, or null when the link is not good. signed is the browser's proof of a sign-in to GitHub, if any. */
+  async passkeyPage(ticket: string, origin: string, signed: string) {
+    return this.fresh ? null : this.passkeys.linkView(ticket, origin, signed);
   }
 
-  async passkeyOptions(ticket: string, origin: string) {
-    return this.fresh ? NO_PAGE : this.wrap(() => this.passkeys.linkOptions(ticket, origin));
+  async passkeyOptions(ticket: string, origin: string, signed: string) {
+    return this.fresh ? NO_PAGE : this.wrap(() => this.passkeys.linkOptions(ticket, origin, signed));
   }
 
-  async passkeyAnswer(ticket: string, answer: unknown, origin: string) {
-    return this.fresh ? NO_PAGE : this.wrap(() => this.passkeys.linkAnswer(ticket, answer, origin));
+  async passkeyAnswer(ticket: string, answer: unknown, origin: string, signed: string) {
+    return this.fresh ? NO_PAGE : this.wrap(() => this.passkeys.linkAnswer(ticket, answer, origin, signed));
+  }
+
+  /** The sign-in to GitHub that a passkey link asks for, or null when it asks for none. */
+  async passkeySignIn(ticket: string) {
+    return this.fresh ? null : this.passkeys.signInFor(ticket);
+  }
+
+  /** Records who signed in to GitHub for a passkey link. */
+  async passkeySignedIn(ticket: string, account: Account) {
+    return this.fresh ? null : this.passkeys.signedIn(ticket, account);
   }
 
   async confirmPage(id: string, origin: string): Promise<ConfirmPage | null | { status: number; error: string }> {

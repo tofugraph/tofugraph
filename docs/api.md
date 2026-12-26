@@ -172,8 +172,11 @@ answer was cut off.
 | `POST /states/{t}/{s}/{w}/transactions/{id}/fence` `{principal, legacy}` | admin | say whether run `principal` (`run:ID`) started the apply, and if no apply started, stop that run from starting one; with `legacy: true` (a run from a runner that does not call `applying` first), record the apply as started by that run instead; the orchestrator calls this when an apply run stops reporting |
 | `GET, PUT /tenants/{t}/orchestration` | viewer, admin | the tenant's pull request settings. If the saved settings can no longer be read, GET answers 409 with `error` and the `stored` text, and pull request runs stop until an admin sets them again. A PUT that drops `confirmed` from `require` changes nothing unless the root key sends it: it answers 403, with `confirm_url`, a single-use link that makes the change once a registered passkey is used, if there is one |
 | `GET /tenants/{t}/passkeys` | admin | the [passkeys](pull-requests.md#passkey-confirmations) that confirm the tenant's applies |
-| `POST /tenants/{t}/passkeys` `{name}` | admin | returns 201 with `{url}`, a single-use link that registers a passkey; 403 for any key but the root key while there is none |
-| `DELETE /tenants/{t}/passkeys/{id}` | admin | removes a passkey and answers 204 for the root key; for any other key, 202 with `{url}`, a single-use link that removes it once a registered passkey is used |
+| `POST /tenants/{t}/passkeys` `{name, github}` | admin | returns 201 with `{url}`, a single-use link that registers a passkey; 403 for any key but the root key while there is none. With `github`, a GitHub user's login, that person must sign in to GitHub first, the passkey belongs to them, and `name` defaults to the login |
+| `POST /tenants/{t}/passkeys/{id}/link` | admin | returns 201 with `{url}`, a single-use link that ties a passkey to the GitHub account its owner signs in with; 409 if it belongs to one already |
+| `GET /tenants/{t}/passkeys/invitations` | admin | the invitations that wait to be used or approved, as `{invitations}`; `used` says whether the passkey was made |
+| `POST /tenants/{t}/passkeys/invitations` `{github, name}` | admin | [invites a GitHub user](pull-requests.md#invite-a-teammate) to make a passkey: returns 201 with `{id, url, approve_url, expires_at}`, where `url` is for them and `approve_url` for whoever approves it with a registered passkey; 403 while none is registered |
+| `DELETE /tenants/{t}/passkeys/{id}` | admin | withdraws an invitation and answers 204; removes a passkey and answers 204 for the root key; for any other key, 202 with `{url}`, a single-use link that removes it once a registered passkey is used |
 | `GET /tenants/{t}/github` | admin | the GitHub App and the tenant's installations |
 | `POST /tenants/{t}/github/install` `{account}` | admin | a link that installs the App on a GitHub account for the tenant |
 | `GET /tenants/{t}/github/workflow` | admin | the workflow file for repositories |
@@ -242,9 +245,11 @@ state's delete also stays while the revision it ended is kept.
 ### Audit log
 
 The tenant's audit log records changes to the tenant (keys, retention, pull
-request settings, GitHub installations, passkeys as `passkey.add` and
-`passkey.remove`, `tofugraph unlock` and `tofugraph apply` comments, and
-plans confirmed with a passkey as `pull.confirm`) and these actions on its states, with the state and
+request settings, GitHub installations, passkeys as `passkey.add`, `passkey.link` and
+`passkey.remove`, invitations as `passkey.invite`, `passkey.invite.use` and
+`passkey.invite.cancel`, `tofugraph unlock` and `tofugraph apply` comments,
+plans confirmed with a passkey as `pull.confirm`, and confirmations that
+ended because the account lost its access as `pull.unconfirm`) and these actions on its states, with the state and
 workspace as the target: `state.delete`, `state.prune`, `state.retention`,
 `state.force_unlock` (a lock released by a key that did not take it) and `tx.abort` (a transaction aborted by a key other
 than its owner, or with what an apply left discarded). A revision deleted by

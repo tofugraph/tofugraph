@@ -116,6 +116,51 @@ describe.skipIf(!CHROME && !process.env.CI)("the passkey pages in a browser", ()
     expect((await names()).sort()).toEqual(["laptop", "phone"]);
   });
 
+  it("invites a teammate, whose passkey the inviter approves", async () => {
+    const mine = await chrome.credentials();
+    const i = (await h.api<{ url: string; approve_url: string }>("POST", `${KEYS}/invitations`, h.adminKey, { github: "bob" })).body;
+    await chrome.otherDevice();
+    h.gh.browserUser = null;
+    await chrome.open(i.url);
+    await chrome.shows("First sign in to GitHub as @bob.");
+    await chrome.follow("Sign in to GitHub");
+    await chrome.shows("GitHub did not confirm who you are.");
+    h.gh.browserUser = "mallory";
+    await chrome.follow("Try again");
+    await chrome.shows("This link is for @bob, and you are signed in to GitHub as @mallory.");
+    h.gh.browserUser = "bob";
+    await chrome.follow("Try again");
+    await chrome.shows("Create your passkey");
+    await chrome.shows("Signed in as");
+    // The page's script cannot read what proves the sign-in.
+    expect(await chrome.evaluate("document.cookie")).toBe("");
+    await chrome.press("Create the passkey");
+    await chrome.shows("Tell the person who invited you this code");
+    const code = await chrome.evaluate<string>("document.querySelector('.code').textContent");
+    expect(code).toMatch(/^\w{3}-\w{3}$/);
+    expect(await focused()).toBe("Passkey created");
+    expect(await names()).not.toContain("bob");
+    await chrome.open(i.url);
+    await chrome.shows("Invitation used");
+    expect(await chrome.text()).not.toContain(code);
+
+    await chrome.otherDevice(mine);
+    await chrome.open(i.approve_url);
+    await chrome.shows(code);
+    await chrome.press("Approve with your passkey");
+    await chrome.shows("Passkey bob of @bob was approved.");
+    expect(await names()).toContain("bob");
+  });
+
+  it("links a passkey to its owner's GitHub account", async () => {
+    const id = (await h.api<{ passkeys: { id: string; name: string }[] }>("GET", KEYS, h.adminKey)).body.passkeys.find((k) => k.name === "phone")!.id;
+    await chrome.open((await h.api<{ url: string }>("POST", `${KEYS}/${id}/link`, h.adminKey, {})).body.url);
+    h.gh.browserUser = "alice";
+    await chrome.follow("Sign in to GitHub");
+    await chrome.press("Link it to @alice");
+    await chrome.shows("Passkey phone now belongs to @alice.");
+  });
+
   it("shows a long plan whole, on a narrow screen too", async () => {
     await chrome.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
     pr.prints = `${"line\n".repeat(200)}${"wide ".repeat(60)}`;

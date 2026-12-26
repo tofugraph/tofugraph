@@ -169,9 +169,7 @@ export class Harness {
     expect(to.searchParams.get("client_id")).toBe(this.gh.clientId);
     expect(to.searchParams.get("redirect_uri")).toBe(`${this.url}/github/authorized`);
     expect(to.searchParams.get("code_challenge_method")).toBe("S256");
-    const code = `code-${Math.random().toString(36).slice(2)}`;
-    this.gh.oauthCodes.set(code, user);
-    this.gh.oauthChallenges.set(code, to.searchParams.get("code_challenge")!);
+    const code = this.gh.signInCode(user, to.searchParams.get("code_challenge")!);
     const authorized = await fetch(`${this.url}/github/authorized?code=${code}&state=${encodeURIComponent(to.searchParams.get("state")!)}`, { headers: { cookie } });
     return { cookie, authorized };
   }

@@ -169,6 +169,14 @@ async function tenantExists(env: Env, p: Principal, tenant: string): Promise<voi
   if (p.tenant === "*" && !(await env.TENANT.getByName(tenant).exists())) throw new HttpError(404, `no such tenant ${tenant}`);
 }
 
+/** The origin of the links that ask for a sign-in to GitHub: the GitHub App's, where GitHub sends people back to. */
+async function signInOrigin(env: Env): Promise<string> {
+  const app = await env.ROOT.getByName("root").gitHubApp();
+  if (!app) throw new HttpError(409, "people sign in to GitHub with the server's GitHub App, and none is set up; run tofugraph github setup with the root key");
+  if (!app.client_id || !app.client_secret) throw new HttpError(409, `the GitHub App ${app.slug} was created without a sign-in; replace it with tofugraph github setup --replace, using the root key`);
+  return new URL(app.public_url).origin;
+}
+
 function actorOf(p: Principal): string {
   return p.id === "root" ? "root" : `${p.name} (${p.id})`;
 }
@@ -457,9 +465,23 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
       const byRoot = p.id === "root";
       if (parts.length === 3 && m === "GET") return json({ passkeys: await t.listPasskeys() });
       if (parts.length === 3 && m === "POST") {
-        const body = await readJson<{ name?: unknown } | null>(req);
-        const r = await t.addPasskey(body?.name, actor, byRoot);
-        return "error" in r ? error(r.status, r.error) : json({ url: passkeyLink(url.origin, tenant, r.ticket) }, 201);
+        const body = await readJson<{ name?: unknown; github?: unknown } | null>(req);
+        const origin = body?.github === undefined ? url.origin : await signInOrigin(env);
+        const r = await t.addPasskey(body?.name, body?.github, actor, byRoot);
+        return "error" in r ? error(r.status, r.error) : json({ url: passkeyLink(origin, tenant, r.ticket) }, 201);
+      }
+      if (parts.length === 5 && parts[4] === "link" && m === "POST") {
+        const origin = await signInOrigin(env);
+        const r = await t.linkPasskey(parts[3]!, actor);
+        return "error" in r ? error(r.status, r.error) : json({ url: passkeyLink(origin, tenant, r.ticket) }, 201);
+      }
+      if (parts.length === 4 && parts[3] === "invitations" && m === "GET") return json({ invitations: await t.listInvitations() });
+      if (parts.length === 4 && parts[3] === "invitations" && m === "POST") {
+        const body = await readJson<{ name?: unknown; github?: unknown } | null>(req);
+        const origin = await signInOrigin(env);
+        const r = await t.invitePasskey(body?.name, body?.github, actor, origin);
+        if ("error" in r) return error(r.status, r.error);
+        return json({ id: r.id, url: passkeyLink(origin, tenant, r.ticket), approve_url: passkeyLink(origin, tenant, r.approve), expires_at: r.expires_at }, 201);
       }
       if (parts.length === 4 && m === "DELETE") {
         const r = await t.removePasskey(parts[3]!, actor, byRoot);

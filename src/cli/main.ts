@@ -769,28 +769,67 @@ passkeys
     const c = connect(undefined, false);
     const r = await c.client.json<{ passkeys: Record<string, unknown>[] }>("GET", passkeysPath(o, c));
     if (o.json) return printJson(r.passkeys);
-    table(r.passkeys, ["id", "name", "rp_id", "created_at", "last_used_at", "created_by"]);
+    table(r.passkeys, ["id", "name", "github", "rp_id", "created_at", "last_used_at", "created_by"]);
   });
 passkeys
   .command("add")
   .description("print a link that registers a passkey (the first one needs the root key)")
   .addOption(tenantOption())
-  .requiredOption("--name <name>", "whose passkey it is, or on which device, for example alice-laptop")
-  .action(async (o: { tenant?: string; name: string }) => {
+  .option("--name <name>", "whose passkey it is, or on which device, for example alice-laptop (default: the GitHub user)")
+  .option("--github <login>", "the GitHub user it belongs to, who signs in to GitHub to register it")
+  .action(async (o: { tenant?: string; name?: string; github?: string }) => {
+    if (o.name === undefined && o.github === undefined) throw new UsageError("give --name, --github or both");
     const c = connect(undefined, false);
-    const r = await c.client.json<{ url: string }>("POST", passkeysPath(o, c), { name: o.name });
+    const r = await c.client.json<{ url: string }>("POST", passkeysPath(o, c), { name: o.name, github: o.github });
     err("Open this link within 10 minutes, in the browser that will use the passkey. It works once:");
     out(r.url);
   });
 passkeys
+  .command("link")
+  .description("print a link that ties a registered passkey to its owner's GitHub account")
+  .argument("<id>")
+  .addOption(tenantOption())
+  .action(async (id: string, o: { tenant?: string }) => {
+    const c = connect(undefined, false);
+    const r = await c.client.json<{ url: string }>("POST", `${passkeysPath(o, c)}/${encodeURIComponent(id)}/link`);
+    err("The passkey's owner opens this link within 10 minutes, signs in to GitHub and uses that passkey:");
+    out(r.url);
+  });
+passkeys
+  .command("invite")
+  .description("invite someone to make a passkey on their own device, which you then approve with yours")
+  .addOption(tenantOption())
+  .requiredOption("--github <login>", "the GitHub user to invite")
+  .option("--name <name>", "a name for the passkey (default: the GitHub user)")
+  .addOption(jsonOption())
+  .action(async (o: { tenant?: string; github: string; name?: string; json?: boolean }) => {
+    const c = connect(undefined, false);
+    const r = await c.client.json<{ id: string; url: string; approve_url: string; expires_at: string }>("POST", `${passkeysPath(o, c)}/invitations`, { github: o.github, name: o.name });
+    if (o.json) return printJson(r);
+    const who = `@${o.github.replace(/^@/, "")}`;
+    out(`Send this link to ${who}. It works once, for 24 hours, and only for that GitHub account:\n${r.url}\n`);
+    out(`Then open this link yourself, to approve the passkey with yours. ${who} tells you a code, and the page must show the same one:\n${r.approve_url}`);
+  });
+passkeys
+  .command("invitations")
+  .description("list the invitations that wait to be used or approved")
+  .addOption(tenantOption())
+  .addOption(jsonOption())
+  .action(async (o: { tenant?: string; json?: boolean }) => {
+    const c = connect(undefined, false);
+    const r = await c.client.json<{ invitations: Record<string, unknown>[] }>("GET", `${passkeysPath(o, c)}/invitations`);
+    if (o.json) return printJson(r.invitations);
+    table(r.invitations, ["id", "name", "github", "used", "expires_at", "created_by"]);
+  });
+passkeys
   .command("remove")
-  .description("remove a passkey; without the root key, print a link that removes it once a passkey is used")
+  .description("remove a passkey or an invitation; for a passkey, without the root key, print a link that removes it once a passkey is used")
   .argument("<id>")
   .addOption(tenantOption())
   .action(async (id: string, o: { tenant?: string }) => {
     const c = connect(undefined, false);
     const r = await c.client.json<{ url: string } | undefined>("DELETE", `${passkeysPath(o, c)}/${encodeURIComponent(id)}`);
-    if (!r) return err(`Removed passkey ${id}.`);
+    if (!r) return err(`Removed ${id}.`);
     err("Open this link within 10 minutes and use a registered passkey to remove it:");
     out(r.url);
   });
