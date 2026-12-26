@@ -20,6 +20,12 @@ export const CHROME = process.env.CHROME_BIN ?? CANDIDATES.find((f) => existsSyn
 
 type Params = Record<string, unknown>;
 
+/** A passkey on a virtual authenticator, which can be put on another one. */
+interface Credential {
+  signCount: number;
+  isResidentCredential: boolean;
+}
+
 export class Chrome {
   private process!: ChildProcess;
   private profile = "";
@@ -71,10 +77,11 @@ export class Chrome {
     return (await this.send<{ authenticatorId: string }>("WebAuthn.addVirtualAuthenticator", { options })).authenticatorId;
   }
 
-  /** Swaps the device's authenticator for an empty one, as if this were another device. */
-  async otherDevice(): Promise<void> {
+  /** Swaps the device's authenticator for one with these passkeys, or none, as if this were another device. */
+  async otherDevice(credentials: Credential[] = []): Promise<void> {
     await this.send("WebAuthn.removeVirtualAuthenticator", { authenticatorId: this.authenticator });
     this.authenticator = await this.addAuthenticator();
+    for (const credential of credentials) await this.send("WebAuthn.addCredential", { authenticatorId: this.authenticator, credential });
   }
 
   /** Whether the person passes the authenticator's check, such as a fingerprint. */
@@ -82,8 +89,9 @@ export class Chrome {
     await this.send("WebAuthn.setUserVerified", { authenticatorId: this.authenticator, isUserVerified });
   }
 
-  async credentials(): Promise<{ signCount: number; isResidentCredential: boolean }[]> {
-    return (await this.send<{ credentials: { signCount: number; isResidentCredential: boolean }[] }>("WebAuthn.getCredentials", { authenticatorId: this.authenticator })).credentials;
+  /** The passkeys on the device. */
+  async credentials(): Promise<Credential[]> {
+    return (await this.send<{ credentials: Credential[] }>("WebAuthn.getCredentials", { authenticatorId: this.authenticator })).credentials;
   }
 
   async evaluate<T>(expression: string): Promise<T> {
@@ -113,6 +121,11 @@ export class Chrome {
   async press(label: string): Promise<void> {
     await until(`the button "${label}"`, () => this.evaluate<boolean>(`(() => { const b = document.querySelector("button"); return !!b && b.ariaDisabled !== "true" && b.textContent === ${JSON.stringify(label)}; })()`), 15_000);
     await this.evaluate(`(() => { const b = document.querySelector("button"); b.focus(); b.click(); })()`);
+  }
+
+  /** Follows the page's link with this text, as a person would. */
+  async follow(text: string): Promise<void> {
+    await this.evaluate(`[...document.querySelectorAll("a")].find((a) => a.textContent === ${JSON.stringify(text)}).click()`);
   }
 
   async stop(): Promise<void> {

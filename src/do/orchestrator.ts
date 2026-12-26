@@ -32,7 +32,7 @@ import { planHasChanges, renderComment, safeLink, statuses, tail, type CommentIn
 import { slimPayload } from "../lib/orch/events";
 import { heartbeatEvery, MIN_RUNNER_PROTOCOL } from "../lib/orch/protocol";
 import { PasskeyError, requestOptions } from "../lib/webauthn";
-import type { ConfirmedPlan, Passkeys } from "./passkeys";
+import { passkeyActor, type Account, type ConfirmedPlan, type Passkeys } from "./passkeys";
 import type { GitHubApp } from "./root";
 import type { Blocker, LastChange } from "./state";
 
@@ -1872,18 +1872,52 @@ export class Orchestrator {
    * costs one request per 100 of them however many reviews there are.
    */
   private async writers(gh: GitHub, repo: string, users: string[]): Promise<Set<string>> {
-    const collaborators = await gh.list<{ login: string; permissions?: { admin?: boolean; maintain?: boolean; push?: boolean } }>(
-      `/repos/${repo}/collaborators`,
-      COLLABORATOR_PAGES,
-    );
-    const canWrite = new Map(collaborators.map((c) => [c.login.toLowerCase(), !!(c.permissions?.admin || c.permissions?.maintain || c.permissions?.push)]));
-    const complete = collaborators.length < COLLABORATOR_PAGES * 100;
+    const { list, complete } = await this.collaborators(gh, repo);
+    const canWrite = new Map(list.map((c) => [c.login.toLowerCase(), c.writes]));
     const out = new Set<string>();
     for (const user of users) {
       const known = canWrite.get(user.toLowerCase());
       if (known ?? (!complete && ["admin", "write"].includes(await this.permission(gh, repo, user)))) out.add(user);
     }
     return out;
+  }
+
+  /** The first collaborators of a repository, with whether each can write to it, and whether these are all of them. */
+  private async collaborators(gh: GitHub, repo: string): Promise<{ list: { id: number; login: string; writes: boolean }[]; complete: boolean }> {
+    const all = await gh.list<{ id: number; login: string; permissions?: { admin?: boolean; maintain?: boolean; push?: boolean } }>(`/repos/${repo}/collaborators`, COLLABORATOR_PAGES);
+    return {
+      list: all.map(({ id, login, permissions: p }) => ({ id, login, writes: !!(p?.admin || p?.maintain || p?.push) })),
+      complete: all.length < COLLABORATOR_PAGES * 100,
+    };
+  }
+
+  /**
+   * Which GitHub accounts, by id, can write to the repository. A login can change, and someone else can take the old
+   * one, so the id decides; a new login is recorded. Throws when GitHub cannot be asked.
+   */
+  private async writingAccounts(gh: GitHub, repo: string, ids: Set<number>): Promise<Set<number>> {
+    const out = new Set<number>();
+    if (!ids.size) return out;
+    const { list, complete } = await this.collaborators(gh, repo);
+    const known = new Map(list.map((c) => [c.id, c]));
+    for (const id of ids) {
+      const c = known.get(id) ?? (complete ? null : await this.account(gh, repo, id));
+      if (!c) continue;
+      this.passkeys.renamed(c);
+      if (c.writes) out.add(id);
+    }
+    return out;
+  }
+
+  /** A GitHub account as it is named now, with whether it can write to the repository; null when it is gone. */
+  private async account(gh: GitHub, repo: string, id: number): Promise<{ id: number; login: string; writes: boolean } | null> {
+    try {
+      const { login } = await gh.json<{ login: string }>("GET", `/user/${id}`);
+      return { id, login, writes: ["admin", "write"].includes(await this.permission(gh, repo, login)) };
+    } catch (e) {
+      if (e instanceof GitHubError && e.status === 404) return null;
+      throw e;
+    }
   }
 
   private async permission(gh: GitHub, repo: string, user: string): Promise<string> {
@@ -1953,7 +1987,7 @@ export class Orchestrator {
       const problem = checksProblem(statuses, runs, await this.env.ROOT.getByName("root").gitHubAppLogins());
       if (problem) out.push(problem);
     }
-    if (require.has("confirmed")) out.push(...(await this.confirmationProblems(pull, plans)));
+    if (require.has("confirmed")) out.push(...(await this.confirmationProblems(gh, pull, plans)));
     return out;
   }
 
@@ -1970,26 +2004,48 @@ export class Orchestrator {
     return { repo: r.repo, number: r.number, project: r.project, tx_id: r.tx_id, sha: r.sha, plan_sha256: r.plan_sha256, policy: r.policy };
   }
 
+  /** What a passkey confirms of these plans, as they are recorded now; null for one that is not at the head, or that none can confirm. */
+  private recorded(pull: PullRow, plans: PlanRef[]): { p: PlanRef; what: ConfirmedPlan | null }[] {
+    const runs = this.runs(pull);
+    return plans.map((p) => ({
+      p,
+      what: this.confirmedPlan(runs.find((r) => r.command === "plan" && r.project === p.project && r.tx_id === p.tx_id && r.sha === pull.head_sha)),
+    }));
+  }
+
   /** Why these plans, as they are recorded now, are not confirmed, or null. */
   private unconfirmed(pull: PullRow, plans: PlanRef[]): string | null {
     if (!this.passkeys.count()) return NO_PASSKEY;
-    const runs = this.runs(pull);
-    const missing = plans.filter((p) => {
-      const plan = this.confirmedPlan(runs.find((r) => r.command === "plan" && r.project === p.project && r.tx_id === p.tx_id && r.sha === pull.head_sha));
-      return !plan || !this.passkeys.confirmation(plan);
-    });
+    const missing = this.recorded(pull, plans).filter(({ what }) => !what || !this.passkeys.confirmation(what));
     // The page confirms only the plans of an open pull request (see confirmable).
     const how = pull.state === "merged" ? "Plans can be confirmed only before the merge." : "Confirm them on the page linked in this comment.";
-    return missing.length ? `${NOT_CONFIRMED}${missing.map((p) => p.project).join(", ")}. ${how}` : null;
+    return missing.length ? `${NOT_CONFIRMED}${missing.map(({ p }) => p.project).join(", ")}. ${how}` : null;
   }
 
   /** Why these plans may not be applied for lack of a confirmation, or an empty list. Throws when a transaction cannot be read. */
-  private async confirmationProblems(pull: PullRow, plans: PlanRef[]): Promise<string[]> {
+  private async confirmationProblems(gh: GitHub, pull: PullRow, plans: PlanRef[]): Promise<string[]> {
+    const lost = await this.dropLostAccounts(gh, pull, plans);
     const why = this.unconfirmed(pull, plans);
-    if (why) return [why];
+    // In this order: a confirmation takes what follows the first out of the comment too (see withoutConfirmationRefusal).
+    if (why) return [why, ...lost];
     // What was confirmed is the plan in its transaction: one that was discarded or that expired is not there to apply.
     const closed = await this.closedPlans(pull, plans);
     return closed.length ? [`These plans are no longer open; plan again: ${closed.join(", ")}.`] : [];
+  }
+
+  /**
+   * Ends the confirmations of these plans by passkeys whose GitHub account can no longer write to the repository, so
+   * that someone else can confirm them, and says so for each account.
+   */
+  private async dropLostAccounts(gh: GitHub, pull: PullRow, plans: PlanRef[]): Promise<string[]> {
+    const linked = this.recorded(pull, plans).flatMap(({ what }) => {
+      const by = what && this.passkeys.confirmedFor(what);
+      return by ? [{ what, by }] : [];
+    });
+    const writing = await this.writingAccounts(gh, pull.repo, new Set(linked.map(({ by }) => by.account.id)));
+    const lost = linked.filter(({ by }) => !writing.has(by.account.id));
+    for (const { what, by } of lost) this.passkeys.unconfirm(what, by.passkey, `github:${by.account.login} cannot write to the repository any more`);
+    return [...new Set(lost.map(({ by }) => `\`@${by.account.login}\`, whose passkey confirmed them, can no longer write to this repository.`))];
   }
 
   /** The projects among these whose plan's transaction is no longer open. */
@@ -2125,14 +2181,17 @@ export class Orchestrator {
       const k = await this.passkeys.assert(answer, t.challenge, origin);
       const seen = await this.waitingPlans(id);
       if (!seen) throw new HttpError(404, "no such page");
+      if (k.github_id !== null) await this.checkAccount(seen.pull, { id: k.github_id, login: k.github_login! });
       if ((await this.closedPlans(seen.pull, seen.plans.map((x) => ({ project: x.p.name, tx_id: x.what.tx_id })))).length) throw new HttpError(409, PLANS_CHANGED);
       // Read last, with nothing awaited between this and the record.
       const w = await this.waitingPlans(id);
       if (!w || !w.plans.length || w.set !== t.data.set) throw new HttpError(409, PLANS_CHANGED);
-      if (!this.passkeys.get(k.id)) throw new PasskeyError("this passkey was removed");
+      const by = this.passkeys.get(k.id);
+      // One linked to an account while this went on was not checked for it.
+      if (!by || by.github_id !== k.github_id) throw new PasskeyError("this passkey was removed or changed");
       this.passkeys.confirm(w.plans.map((x) => x.what), k);
       this.audit(
-        `passkey ${k.name} (${k.id})`,
+        passkeyActor(by),
         "pull.confirm",
         `${w.pull.repo}#${w.pull.number}`,
         `${w.pull.head_sha}: ${w.plans.map(({ what }) => `${what.project} (transaction ${what.tx_id}, plan ${what.plan_sha256})`).join(", ")}`,
@@ -2145,6 +2204,18 @@ export class Orchestrator {
       const next = this.config(w.pull)?.apply === "on_merge" ? "Merge the pull request to apply them." : "Comment tofugraph apply on the pull request to apply them.";
       return { done: `Confirmed ${w.plans.map((x) => x.p.name).join(", ")} at ${w.pull.head_sha.slice(0, 7)}. ${next}` };
     });
+  }
+
+  /** Refuses a passkey whose GitHub account cannot write to the pull request's repository. */
+  private async checkAccount(pull: PullRow, a: Account): Promise<void> {
+    let writes: boolean;
+    try {
+      writes = (await this.writingAccounts(await this.gh(pull.installation_id), pull.repo, new Set([a.id]))).has(a.id);
+    } catch (e) {
+      console.error("checking the account of a passkey", e);
+      throw new HttpError(502, `GitHub did not say whether @${a.login} can write to ${pull.repo}`);
+    }
+    if (!writes) throw new HttpError(403, `this passkey belongs to @${a.login}, who cannot write to ${pull.repo}, so it cannot confirm these plans`);
   }
 
   /** The confirmed plans of the pull request's projects at its head, applied or not. */

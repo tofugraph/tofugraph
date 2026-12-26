@@ -316,13 +316,20 @@ describe("passkey confirmations", () => {
   const input = (apply: "before_merge" | "on_merge", confirm: Confirmations): CommentInput => ({ pull: PR, sha: "abcdef0", apply, projects: [project("a"), project("b")], note: null, configError: null, confirm });
 
   it("says which plans wait, and links to the page", () => {
-    const some = input("before_merge", { url, waiting: ["a"], confirmed: [{ project: "b", by: "laptop", at: Date.UTC(2026, 0, 2, 3, 4) }], passkeys: true });
+    const some = input("before_merge", { url, waiting: ["a"], confirmed: [{ project: "b", by: "laptop", github: null, at: Date.UTC(2026, 0, 2, 3, 4) }], passkeys: true });
     const body = renderComment(some);
     expect(body).toContain(`**[Review and confirm with a passkey](${url})**, then comment \`tofugraph apply\`. Not confirmed: a.`);
     expect(body).toContain("b: confirmed with passkey ` laptop ` on 2026-01-02 03:04 UTC.");
     expect(body).toMatch(/\| a \|.*waiting for a passkey confirmation \|/);
     expect(body).toMatch(/\| b \|.*waiting for `tofugraph apply` \|/);
     expect(statuses(some)["tofugraph/apply"]).toEqual({ state: "pending", description: "1 waiting for a passkey confirmation" });
+  });
+
+  it("names the GitHub account that a passkey belongs to", () => {
+    const at = Date.UTC(2026, 0, 2, 3, 4);
+    const body = renderComment(input("before_merge", { url: null, waiting: [], confirmed: [{ project: "a", by: "laptop", github: "alice", at }, { project: "b", by: "laptop", github: "bob", at }], passkeys: true }));
+    expect(body).toContain("a: confirmed by @alice with passkey ` laptop ` on 2026-01-02 03:04 UTC.");
+    expect(body).toContain("b: confirmed by @bob with passkey ` laptop ` on 2026-01-02 03:04 UTC.");
   });
 
   it("does not ask for an apply comment before they are confirmed", () => {

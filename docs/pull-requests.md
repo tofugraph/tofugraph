@@ -270,13 +270,16 @@ ID, Windows Hello, a phone or a security key. It can be used beside
 **Set it up.** Register a passkey first, then require it:
 
 ```sh
-tofugraph passkeys add --tenant acme --name alice-laptop
+tofugraph passkeys add --tenant acme --github alice --name alice-laptop
 ```
 
 The command prints a link that works once, for 10 minutes. Open it in the
 browser that will use the passkey, and keep it to yourself: with the root
 key, it registers the passkey of whoever opens it first. A tenant's first
-passkey needs the root key. Then add `confirmed` to the tenant's `require`
+passkey needs the root key. With `--github`, the page first asks you to
+sign in to GitHub as that user, and the passkey then
+[belongs to that account](#passkeys-and-github-accounts); leave it out to
+register a passkey that belongs to none. Then add `confirmed` to the tenant's `require`
 [setting](#tenant-settings), or, for one repository, to `require` in the
 `.tofugraph.yml` on its default branch. While `confirmed` is required and
 the tenant has no passkey, every apply is refused. If the tenant has agent
@@ -290,8 +293,8 @@ output, with a link to the diff. It says in words what each plan changes,
 with what it destroys first, and repeats the total above the button, which
 comes after the plans. The server keeps the last 64 KiB of a plan's output,
 and the page says when the start was cut. The button asks for the passkey.
-After that, the comment says which passkey confirmed the plans and when, and
-the page says what is left to do, and later whether the plans were applied
+After that, the comment says who confirmed the plans, with which passkey and
+when, and the page says what is left to do, and later whether the plans were applied
 or must be planned again. Confirming applies nothing:
 comment `tofugraph apply`, or merge with `apply: on_merge`, as without it.
 With `apply: on_merge`, confirm before you merge: after the merge, there is
@@ -313,8 +316,11 @@ and asks again.
 | Command | Does |
 | --- | --- |
 | `tofugraph passkeys list` | lists the tenant's passkeys, by whom they were added and when they were last used |
-| `tofugraph passkeys add --name NAME` | prints a link that registers one |
-| `tofugraph passkeys remove ID` | removes one |
+| `tofugraph passkeys add --github LOGIN --name NAME` | prints a link that registers one; give one of the two options or both |
+| `tofugraph passkeys link ID` | prints a link that ties a registered one to its owner's GitHub account |
+| `tofugraph passkeys invite --github LOGIN` | [invites a teammate](#invite-a-teammate) to make one |
+| `tofugraph passkeys invitations` | lists the invitations that wait to be used or approved |
+| `tofugraph passkeys remove ID` | removes one, or an invitation |
 
 An admin key alone changes no passkey and does not drop the requirement.
 With the root key, `add` needs only
@@ -331,7 +337,55 @@ A passkey works only on the host name it was registered on. If the server
 moves to another one, register passkeys there with the root key. The links
 in comments use the address the GitHub App was set up with.
 
-What it does not protect against:
+#### Passkeys and GitHub accounts
+
+A passkey can belong to a GitHub account: the person signs in to GitHub on
+the page that registers it. The comment then says who confirmed, such as
+"confirmed by @alice with passkey alice-laptop", and so do the page and the
+audit log. Such a passkey confirms plans only while its account can write to
+the pull request's repository. This is checked when it confirms, when the
+apply is asked for and when a runner claims it. If the account lost its
+access after it confirmed, the apply is refused and someone else can confirm
+the plans. The account is known by its id on GitHub, so it can change its
+user name.
+
+A passkey that belongs to no account keeps working as before. Its owner ties
+it to theirs with the link of `tofugraph passkeys link ID`: they sign in to
+GitHub and use that passkey. To give a passkey another account, remove it
+and register a new one.
+
+People sign in with the server's GitHub App. Tofugraph reads the user name
+and id, and does not keep the access that GitHub gives it. GitHub lets
+people sign in with a private App only if they are members of the
+organization that owns it, or the user who owns it. If others confirm plans too,
+such as outside collaborators, make the App public in its settings on
+GitHub. Others can then install it, but an installation does nothing until
+it is linked to a tenant.
+
+#### Invite a teammate
+
+`passkeys add` needs the new passkey and a registered one in the same
+browser. To add someone who works elsewhere, invite them:
+
+```sh
+tofugraph passkeys invite --tenant acme --github bob
+```
+
+1. The command prints two links. Send the first to your teammate. It works
+   once, for 24 hours, and only for that GitHub account.
+2. They sign in to GitHub and create the passkey on their own device. Their
+   page then shows a code, once. The passkey cannot do anything yet.
+3. They tell you the code, in a call or in person.
+4. Open the second link, within 24 hours of step 2. It shows their account
+   and the code of the passkey that was made. If it is the same code,
+   approve it with your own passkey.
+
+If the codes differ, or your teammate says that the invitation was already
+used, someone else made that passkey: remove the invitation with
+`tofugraph passkeys remove ID`. An invitation needs a tenant admin key and
+a registered passkey, not the root key.
+
+#### What it does not protect against
 
 - Plans still run a branch's code without a confirmation, with the same
   cloud credentials as applies; see
@@ -346,6 +400,11 @@ What it does not protect against:
   rules. Where only a repository's `.tofugraph.yml` requires `confirmed`,
   so can whoever can push to its default branch, and a tenant admin key can
   still create agent keys.
+- Losing access to a repository ends what an account's passkey can confirm
+  there, but not what else a registered passkey can do: approve, add and
+  remove passkeys, and change the settings. When someone leaves, remove
+  their passkeys. The access of a passkey that belongs to no account is not
+  checked at all.
 - A passkey is as safe as where it is kept. One that a password manager
   syncs, such as iCloud Keychain, works on every device signed in to that
   account, and a device may take its password or PIN in place of a

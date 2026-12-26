@@ -78,14 +78,24 @@ Object duration.
 
 [Passkey confirmations](pull-requests.md#passkey-confirmations) are kept
 here too: `passkeys` (each passkey's public key, signature counter and host
-name), `passkey_links` (the hashes of single-use links, with what each may
-do), `passkey_challenges` (what browsers were asked, each answered at most
+name, with the id and login of the GitHub account it belongs to, if any),
+`passkey_links` (the hashes of single-use links, with what each may do),
+`passkey_signins` (who signed in to GitHub for a link, for ten minutes),
+`passkey_invites` (invitations, each with the passkey made with it until that
+is approved, so that `passkeys` holds only what counts), `passkey_challenges` (what browsers were asked, each answered at most
 once and within five minutes) and `confirmations` (each confirmed plan, by
 transaction, commit, SHA-256 and settings digest). The Worker serves the
 pages under `/ui` that ask for a passkey, with a policy that allows only
 their own script and no framing. A confirmation is recorded only if, after
 its signature was checked, the plans waiting are still the ones its
 challenge was made for.
+
+A page that needs to know someone's GitHub account sends them to GitHub's
+sign-in for the App, with a single-use state that the RootDO keeps and a
+cookie that ties it to their browser. The Worker exchanges the code, reads
+the account's id and login, and drops the token. What proves the sign-in to
+the page is a second cookie, for that link only: were it part of the page's
+address, someone could hand another person a page that is signed in already.
 
 A webhook delivery is stored, with the alarm that picks it up, before the
 server answers GitHub, then handled, at most 50 at a time; the alarm goes on

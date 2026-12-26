@@ -38,10 +38,10 @@ export interface GitHubApp {
 
 /**
  * The kinds of single-use ticket: creating the App, installing it for a
- * tenant, signing in to show who links an installation, and confirming the
- * link once they have.
+ * tenant, signing in to show who links an installation, confirming the
+ * link once they have, and signing in to show whose passkey one is.
  */
-export type TicketKind = "setup" | "install" | "authorize" | "confirm";
+export type TicketKind = "setup" | "install" | "authorize" | "confirm" | "passkey";
 
 export interface Installation {
   id: number;
@@ -169,7 +169,7 @@ export class RootDO extends DurableObject<Env> {
     );
     // Installations belong to the App; a new App starts without any, and links made for the old one stop working.
     this.sql.exec("DELETE FROM installations");
-    this.sql.exec("DELETE FROM tickets WHERE kind IN ('install', 'authorize', 'confirm')");
+    this.sql.exec("DELETE FROM tickets WHERE kind IN ('install', 'authorize', 'confirm', 'passkey')");
     return { ok: true };
   }
 

@@ -4,9 +4,11 @@
 import type { Env } from "./env";
 import { randomSecret, sha256Hex } from "./lib/crypto";
 import { appJwt, GitHub, GitHubError, githubUrls, importPrivateKey, verifyWebhook, type GitHubUrls } from "./lib/github";
-import { error, json } from "./lib/http";
+import { cookie, error, json, setCookie } from "./lib/http";
+import { validTenant } from "./lib/names";
 import { slimPayload } from "./lib/orch/events";
 import type { GitHubApp, TicketKind } from "./do/root";
+import { linkGone, page as passkeyPage, passkeyLink, SIGNED_COOKIE, signInLink } from "./ui";
 
 const EVENTS = ["pull_request", "issue_comment", "workflow_run"];
 const PERMISSIONS = {
@@ -51,18 +53,13 @@ const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
  */
 const LINK_COOKIE = "tg_link";
 
-function linkCookie(publicUrl: string, value: string, maxAge: number): string {
-  const secure = publicUrl.startsWith("https:") ? "; Secure" : "";
-  return `${LINK_COOKIE}=${value}; Path=/github; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure}`;
-}
+const linkCookie = (publicUrl: string, value: string, maxAge: number) => setCookie(publicUrl, LINK_COOKIE, value, "/github", maxAge);
 
-function cookie(req: Request, name: string): string {
-  for (const part of (req.headers.get("cookie") ?? "").split(";")) {
-    const i = part.indexOf("=");
-    if (i > 0 && part.slice(0, i).trim() === name) return part.slice(i + 1).trim();
-  }
-  return "";
-}
+/**
+ * The cookie that ties a sign-in for a passkey to the browser that started it: the ticket of the passkey's link and a
+ * random value, of which the server keeps only the SHA-256.
+ */
+const PASSKEY_COOKIE = "tg_passkey";
 
 /** The SHA-256 of a PKCE code verifier, as a code challenge (RFC 7636). */
 async function codeChallenge(verifier: string): Promise<string> {
@@ -216,23 +213,22 @@ export async function handleGitHub(req: Request, url: URL, env: Env): Promise<Re
       verifier,
       app_id: app.app_id,
     });
-    const to = new URL(`${urls.web}/login/oauth/authorize`);
-    to.searchParams.set("client_id", app.client_id);
-    to.searchParams.set("redirect_uri", `${app.public_url}/github/authorized`);
-    to.searchParams.set("state", auth);
-    to.searchParams.set("allow_signup", "false");
-    to.searchParams.set("code_challenge", await codeChallenge(verifier));
-    to.searchParams.set("code_challenge_method", "S256");
+    const to = await authorizeUrl(urls, app, auth, verifier);
     return new Response(null, {
       status: 302,
       headers: { location: to.toString(), "cache-control": "no-store", "set-cookie": linkCookie(app.public_url, bind, 600) },
     });
   }
 
+  if (path === "/github/passkey" && req.method === "GET") return startPasskeySignIn(url, env, urls);
+
   // GitHub sends the person back here after they signed in. Until they are shown to administer the installation's
   // account, every failure looks the same and says nothing about the installation.
   if (path === "/github/authorized" && req.method === "GET") {
-    const auth = await ticketData(env, url.searchParams.get("state") ?? "", "authorize", true);
+    const state = url.searchParams.get("state") ?? "";
+    const auth = await ticketData(env, state, "authorize", true);
+    const passkey = auth ? null : await ticketData(env, state, "passkey", true);
+    if (passkey) return finishPasskeySignIn(req, url, env, urls, passkey);
     if (!auth) return page("Link expired", "<p>Open the link from <code>tofugraph github install</code> again.</p>", 400);
     const bind = cookie(req, LINK_COOKIE);
     if (!bind || (await sha256Hex(bind)) !== auth.bind) return NOT_LINKED();
@@ -292,6 +288,84 @@ export async function handleGitHub(req: Request, url: URL, env: Env): Promise<Re
   }
 
   return error(404, "not found");
+}
+
+/**
+ * Sends the person who opened a passkey's link to sign in to GitHub, for the account the passkey will belong to. The
+ * sign-in only shows who they are: its token reads their login and id, and is not kept.
+ */
+async function startPasskeySignIn(url: URL, env: Env, urls: GitHubUrls): Promise<Response> {
+  const tenant = url.searchParams.get("tenant") ?? "";
+  const ticket = url.searchParams.get("ticket") ?? "";
+  const wanted = ticket && validTenant(tenant) ? await env.TENANT.getByName(tenant).passkeySignIn(ticket) : null;
+  if (!wanted) return linkGone();
+  const app = await gitHubApp(env, true);
+  if (!app?.client_id || !app.client_secret) return passkeyPage("Sign-in not available", "<p>This server has no GitHub App that people can sign in with. Someone with the root key creates one with <code>tofugraph github setup</code>.</p>", { status: 409 });
+  // GitHub sends the browser back to the App's address, where the cookie must be.
+  if (url.origin !== new URL(app.public_url).origin) return redirect(signInLink(app.public_url, tenant, ticket));
+  const value = `${ticket}.${randomSecret()}`;
+  const verifier = randomSecret() + randomSecret();
+  const state = await env.ROOT.getByName("root").createTicket("passkey", { tenant, bind: await sha256Hex(value), verifier, app_id: app.app_id });
+  const to = await authorizeUrl(urls, app, state, verifier);
+  if (wanted.wants === null) to.searchParams.set("prompt", "select_account");
+  else to.searchParams.set("login", wanted.wants);
+  return redirect(to.toString(), setCookie(app.public_url, PASSKEY_COOKIE, value, "/github", 600));
+}
+
+/** Takes the person back to the passkey's link once GitHub said who they are. t is the ticket startPasskeySignIn made. */
+async function finishPasskeySignIn(req: Request, url: URL, env: Env, urls: GitHubUrls, t: Ticket): Promise<Response> {
+  const value = cookie(req, PASSKEY_COOKIE);
+  if (!value || (await sha256Hex(value)) !== t.bind) {
+    return passkeyPage("Not signed in", "<p>This sign-in was started in another browser. Open the passkey's link again, in the browser that will use the passkey.</p>", { status: 403 });
+  }
+  const ticket = value.slice(0, value.indexOf("."));
+  const tenant = String(t.tenant);
+  const app = await gitHubApp(env, true);
+  const code = url.searchParams.get("code") ?? "";
+  const again = (origin: string) => `<p><a class="button" href="${esc(signInLink(origin, tenant, ticket))}">Try again</a></p>`;
+  const failed = () => passkeyPage("Not signed in", `<p>GitHub did not confirm who you are.</p>\n${again(url.origin)}`, { status: 403 });
+  if (!code || !app?.client_id || !app.client_secret || app.app_id !== t.app_id) return failed();
+  let user: { id: number; login: string };
+  try {
+    const { id, login } = await new GitHub(urls.api, `Bearer ${await userToken(urls, app, code, String(t.verifier))}`).json<{ id: number; login: string }>("GET", "/user");
+    if (!Number.isSafeInteger(id) || !login) throw new Error("GitHub did not say who signed in");
+    user = { id, login };
+  } catch (e) {
+    console.error("signing in for a passkey", e);
+    return failed();
+  }
+  const r = await env.TENANT.getByName(tenant).passkeySignedIn(ticket, user);
+  if (!r) return linkGone();
+  if ("wants" in r) {
+    return passkeyPage(
+      "Another GitHub account",
+      `<p>This link is for <strong>@${esc(r.wants)}</strong>, and you are signed in to GitHub as <strong>@${esc(user.login)}</strong>. Switch to @${esc(r.wants)} on GitHub, then try again.</p>\n${again(url.origin)}`,
+      { status: 403 },
+    );
+  }
+  return redirect(
+    passkeyLink(url.origin, tenant, ticket),
+    setCookie(app.public_url, SIGNED_COOKIE, r.signed, `/ui/passkeys/${encodeURIComponent(tenant)}`, 600),
+    setCookie(app.public_url, PASSKEY_COOKIE, "", "/github", 0),
+  );
+}
+
+function redirect(to: string, ...cookies: string[]): Response {
+  const res = new Response(null, { status: 302, headers: { location: to, "cache-control": "no-store", "referrer-policy": "no-referrer" } });
+  for (const c of cookies) res.headers.append("set-cookie", c);
+  return res;
+}
+
+/** Where a person signs in to GitHub with the App. state is the ticket that /github/authorized takes. */
+async function authorizeUrl(urls: GitHubUrls, app: GitHubApp, state: string, verifier: string): Promise<URL> {
+  const to = new URL(`${urls.web}/login/oauth/authorize`);
+  to.searchParams.set("client_id", app.client_id!);
+  to.searchParams.set("redirect_uri", `${app.public_url}/github/authorized`);
+  to.searchParams.set("state", state);
+  to.searchParams.set("allow_signup", "false");
+  to.searchParams.set("code_challenge", await codeChallenge(verifier));
+  to.searchParams.set("code_challenge_method", "S256");
+  return to;
 }
 
 /** Exchanges the code GitHub sent back after sign-in for a user access token. */
