@@ -458,6 +458,9 @@ settings, the rules and the confirmations given before hold again.
   rule for `*` holds whatever the name is. An admin key alone, without a
   passkey, can change `states`, `repo_states` and `repos`, and so which names
   repositories may use.
+- A user name in `from` goes by the name, not the account: if someone gives
+  up their name and another account with a passkey takes it, that one counts.
+  Prefer teams.
 - `"author": false` looks at who pushed the branch, not at who wrote the
   commits. What someone pushed to another branch, and someone else then
   brought into this one, counts as the second one's. What a workflow or a bot
