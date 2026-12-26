@@ -65,9 +65,11 @@ know what exists but not its secrets. It cannot read a state file, a
 revision, a plan or a run's output, so OpenTofu and Terraform cannot use it.
 What it can query leaves out or shows as `(sensitive)`:
 
-- outputs and attributes that the state records as sensitive, and copies and
-  plain hashes of such an attribute's value elsewhere in the same resource
-  instance;
+- outputs and attributes that the state records as sensitive;
+- elsewhere in the same resource instance, copies of such an attribute's
+  value, and its MD5, SHA-1, SHA-256 and SHA-512 hashes in lowercase
+  hexadecimal or in standard base64. For a value that is base64 itself, the
+  hashes of what it decodes to are hidden too;
 - every attribute of a data source. OpenTofu does not record which of them the
   provider marks as sensitive, and neither tool marks the sensitive outputs
   that `terraform_remote_state` reads from another state;
@@ -92,8 +94,10 @@ who changed what and when, and every other value, so:
   `terraform_remote_state`. Wrap such a value in `sensitive()` where the
   resource or output uses it.
 - A secret that a provider returns in an attribute it does not mark cannot be
-  marked in the configuration. Keep a state that has one away from the key
-  with `--states`.
+  marked in the configuration. The same goes for what a provider derives from
+  a secret in any way not named above, such as a CRC32C checksum or another
+  encoding: it can confirm a guess. Keep a state that has one of these away
+  from the key with `--states`.
 - After you upgrade OpenTofu or Terraform from a version before 1.8, run one
   full apply in each state, not only with `-target`. Until then resources that
   were not part of a run can stay without their marks, and only the names

@@ -2,7 +2,7 @@
 
 import { celEnv, isCelError, parse, plan } from "@bufbuild/cel";
 import { strings } from "@bufbuild/cel/ext";
-import { base64, toHex } from "./encoding";
+import { base64, fromBase64, toHex } from "./encoding";
 import { HttpError } from "./http";
 
 export const MAX_EXPRESSION_LENGTH = 4096;
@@ -112,6 +112,7 @@ const MIN_EMBEDDED = 4;
 
 /** Text that may have a hash in it: 128 bits or more in hexadecimal, or in base64 with its padding. */
 const HASH_LIKE = /[0-9a-f]{32}|[A-Za-z0-9+/]{22}=/;
+const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 const HASHES = ["MD5", "SHA-1", "SHA-256", "SHA-512"] as const;
 
 /**
@@ -121,7 +122,7 @@ const HASHES = ["MD5", "SHA-1", "SHA-256", "SHA-512"] as const;
 const MAX_COPY_WORK = 2e8;
 /** What starting a comparison, and hashing one secret, cost in the same unit. */
 const COMPARISON_WORK = 64;
-const HASHING_WORK = 40_000;
+const HASHING_WORK = 80_000;
 
 export type Digest = (algorithm: string, data: Uint8Array<ArrayBuffer>) => Promise<ArrayBuffer>;
 const subtleDigest: Digest = (algorithm, data) => crypto.subtle.digest(algorithm, data);
@@ -135,7 +136,8 @@ function collect(v: unknown, into: Set<string>): void {
 
 /**
  * Masks every value in attrs that is one of the secrets, and all text that has one in it, as it is, as JSON escapes it
- * or as a plain hash of it, which would confirm a guess. Changes attrs in place and returns it.
+ * or as a plain hash of it or of the bytes it is the base64 of, which would confirm a guess. Changes attrs in place and
+ * returns it.
  */
 async function maskCopies(attrs: unknown, secrets: ReadonlySet<string>, digest: Digest): Promise<unknown> {
   let work = MAX_COPY_WORK;
@@ -146,7 +148,9 @@ async function maskCopies(attrs: unknown, secrets: ReadonlySet<string>, digest: 
     if (work < 0) return MASKED;
     const enc = new TextEncoder();
     for (const s of secrets) {
-      for (const h of await Promise.all(HASHES.map((a) => digest(a, enc.encode(s))))) {
+      const forms = [enc.encode(s)];
+      if (s.length % 4 === 0 && BASE64.test(s)) forms.push(fromBase64(s));
+      for (const h of await Promise.all(forms.flatMap((f) => HASHES.map((a) => digest(a, f))))) {
         const bytes = new Uint8Array(h);
         needles.add(toHex(bytes)).add(base64(bytes));
       }

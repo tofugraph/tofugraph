@@ -167,6 +167,12 @@ describe("maskSecrets", () => {
       }
     }
     expect(await show(attrs, [[step("content")]])).toEqual(expected);
+    // One in base64 is enough to look for them all.
+    expect(await show({ content: "s3cret", sum: h("sha256", "base64") }, [[step("content")]])).toEqual({ content: MASKED, sum: MASKED });
+    // Of what a value in base64 decodes to.
+    const encoded = Buffer.from("s3cret").toString("base64");
+    const sums = { md5: h("md5", "hex"), sum: h("sha512", "base64"), own: h("sha1", "hex", encoded) };
+    expect(await show({ content_base64: encoded, ...sums }, [[step("content_base64")]])).toEqual({ content_base64: MASKED, md5: MASKED, sum: MASKED, own: MASKED });
     // Of a short one too.
     expect(await show({ pin: "12", id: h("sha1", "hex", "12") }, [[step("pin")]])).toEqual({ pin: MASKED, id: MASKED });
   });
