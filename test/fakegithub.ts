@@ -16,7 +16,8 @@ export interface FakePull {
   mergeable: boolean | null;
   title?: string;
   /** Who opened it; alice unless set. */
-  author?: string;
+  /** alice without one; null when GitHub does not say. */
+  author?: string | null;
   /** commit defaults to the pull request's head, association to COLLABORATOR. */
   reviews: { user: string; state: string; commit?: string; association?: string }[];
   fork?: boolean;
@@ -102,6 +103,10 @@ export class FakeGitHub {
   readers = 0;
   /** Who is signed in to GitHub in the browser that opens the sign-in page; null refuses the sign-in. */
   browserUser: string | null = null;
+  /** What changed each branch, the oldest first, by name; without an entry, the author of its pull request made it at its head. */
+  activity = new Map<string, { type: string; before?: string; after: string; actor: string | null }[]>();
+  /** How many changes of a branch a page of the list has. */
+  activityPage = 100;
   /** Members of each team, by "org/slug". */
   teams = new Map<string, Set<string>>();
   /** Commit statuses, oldest first; creator is who set each, the App's bot user for those the App set. */
@@ -173,7 +178,7 @@ export class FakeGitHub {
     return {
       number: p.number,
       title: p.title ?? `Change ${p.number}`,
-      user: { login: p.author ?? "alice" },
+      user: p.author === null ? null : { id: this.idOf(p.author ?? "alice"), login: p.author ?? "alice" },
       state: p.state ?? "open",
       merged: !!p.merged,
       merged_by: p.merged && p.mergedBy ? { login: p.mergedBy } : null,
@@ -307,6 +312,17 @@ export class FakeGitHub {
       if (r[2] === "/files") return this.send(res, 200, page > 1 ? [] : p.files.map((f) => ({ filename: f })));
       if (r[2] === "/reviews") return this.send(res, 200, this.page(p.reviews.map((x) => ({ user: { login: x.user }, state: x.state, commit_id: x.commit ?? p.sha, author_association: x.association ?? "COLLABORATOR" })), page));
       return this.send(res, 200, this.pullJson(p));
+    }
+    if (rest === "/activity") {
+      const ref = u.searchParams.get("ref")!.replace("refs/heads/", "");
+      const p = [...this.pulls.values()].find((x) => x.ref === ref);
+      const all = this.activity.get(ref) ?? (p ? [{ type: "branch_creation", after: p.sha, actor: p.author ?? "alice" }] : []);
+      const from = Number(u.searchParams.get("after") ?? "0");
+      const to = from + this.activityPage;
+      u.searchParams.set("after", String(to));
+      if (to < all.length) res.setHeader("link", `<${u}>; rel="next"`);
+      const zero = "0".repeat(40);
+      return this.send(res, 200, [...all].reverse().slice(from, to).map((a) => ({ activity_type: a.type, before: a.before ?? zero, after: a.after, ref: `refs/heads/${ref}`, actor: a.actor === null ? null : { id: this.idOf(a.actor), login: a.actor } })));
     }
     if ((r = /^\/compare\/([^/]+\.\.\.[^/]+)$/.exec(rest))) return this.send(res, 200, { status: this.contained.has(r[1]!) ? "ahead" : "diverged" });
     if (rest === "/collaborators") {

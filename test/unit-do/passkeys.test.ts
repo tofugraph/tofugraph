@@ -2,7 +2,7 @@
 
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PASSKEY_SCHEMA, Passkeys } from "../../src/do/passkeys";
+import { moveConfirmations, PASSKEY_SCHEMA, Passkeys } from "../../src/do/passkeys";
 import { Passkey } from "../authenticator";
 import { sqlStorage } from "./orchdb";
 
@@ -12,14 +12,15 @@ function store() {
   const sql = sqlStorage(new DatabaseSync(":memory:"));
   for (const s of PASSKEY_SCHEMA.split(";").map((x) => x.trim()).filter(Boolean)) sql.exec(s);
   const log: string[] = [];
-  const settings = { stored: '{"require":["confirmed"]}' as string | null, removed: [] as string[] };
+  const settings = { stored: '{"require":["confirmed"]}' as string | null, removed: [] as string[], needed: 0 };
   const p = new Passkeys(sql, () => "acme", {
     audit: (actor, action, target, detail) => void log.push(`${actor} ${action} ${target} ${detail}`),
     storedConfig: () => settings.stored,
     setConfig: (v) => void (settings.stored = JSON.stringify(v)),
+    peopleNeeded: () => settings.needed,
     voided: (repo, number) => void settings.removed.push(`${repo}#${number}`),
   });
-  return { p, log, settings };
+  return { p, sql, log, settings };
 }
 
 type Store = ReturnType<typeof store>;
@@ -35,6 +36,8 @@ async function enrol(s: Store, name = "laptop", k = new Passkey(origin)) {
 
 const ALICE = { id: 501, login: "alice" };
 const BOB = { id: 502, login: "bob" };
+/** What the rules know of a passkey without an account. */
+const NOBODY = { from: [], author: true };
 
 /** Signs an account in for a link, and returns the browser's proof. */
 async function signIn(s: Store, secret: string, a = ALICE): Promise<string> {
@@ -228,20 +231,34 @@ describe("a passkey", () => {
 });
 
 describe("a confirmation", () => {
-  const plan = { repo: "acme/infra", number: 7, project: "app", tx_id: "tx1", sha: "s1", plan_sha256: "p1", policy: "d1" };
+  const plan = { repo: "acme/infra", number: 7, project: "app", state: "app", tx_id: "tx1", sha: "s1", plan_sha256: "p1", policy: "d1" };
 
   it("holds for exactly the plan it was given for, while its passkey is registered", async () => {
     const s = store();
     const { id } = await enrol(s);
-    s.p.confirm([plan], s.p.get(id)!);
-    expect(s.p.confirmation(plan)).toEqual({ by: "laptop", at: Date.now(), github: null });
+    s.p.confirm([plan], s.p.get(id)!, NOBODY);
+    expect(s.p.confirmers(plan)).toEqual([{ passkey: id, name: "laptop", at: Date.now(), account: null, ...NOBODY }]);
     for (const other of [{ repo: "acme/web" }, { number: 8 }, { project: "db" }, { tx_id: "tx2" }, { sha: "s2" }, { plan_sha256: "p2" }, { policy: "d2" }]) {
-      expect(s.p.confirmation({ ...plan, ...other })).toBeNull();
+      expect(s.p.confirmers({ ...plan, ...other })).toEqual([]);
     }
     expect(s.p.remove(id, "root")).toBe(true);
-    expect(s.p.confirmation(plan)).toBeNull();
+    expect(s.p.confirmers(plan)).toEqual([]);
     expect(s.settings.removed).toEqual(["acme/infra#7"]);
     expect(s.p.remove(id, "root")).toBe(false);
+  });
+
+  it("of an earlier version is moved to where a plan can have several, once", async () => {
+    const s = store();
+    const { id } = await enrol(s);
+    const old = (tx: string) =>
+      s.sql.exec("INSERT INTO confirmations (repo, number, project, tx_id, sha, plan_sha256, policy, passkey_id, at) VALUES ('acme/infra', 7, 'app', ?, 's1', 'p1', 'd1', ?, 5)", tx, id);
+    old("tx1");
+    moveConfirmations(s.sql);
+    expect(s.p.confirmers(plan)).toEqual([{ passkey: id, name: "laptop", at: 5, account: null, from: [], author: true }]);
+    // One that was ended does not come back.
+    s.p.unconfirm(plan, id, "test");
+    moveConfirmations(s.sql);
+    expect(s.p.confirmers(plan)).toEqual([]);
   });
 });
 
@@ -470,6 +487,28 @@ describe("an invitation", () => {
   });
 });
 
+describe("removing a passkey that a rule needs", () => {
+  it("says so on the link's page, where enough people had one", async () => {
+    const s = store();
+    const ids: string[] = [];
+    for (const a of [ALICE, ALICE, BOB]) {
+      const secret = await s.p.createLink({ type: "add", name: a.login, github: a.login }, "root", true);
+      const signed = await signIn(s, secret, a);
+      await s.p.linkAnswer(secret, new Passkey(origin).create((await s.p.linkOptions(secret, origin, signed)).options), origin, signed);
+      ids.push(s.p.list().at(-1)!.id);
+    }
+    expect([s.p.people(), s.p.people(ids[0]), s.p.people(ids[2])]).toEqual([2, 2, 1]);
+    const short = async (id: string) => ((await s.p.linkView(await s.p.createLink({ type: "remove", id }, "ops", false), origin)) as { short: number | null }).short;
+    expect(await short(ids[2]!)).toBeNull();
+    s.settings.needed = 2;
+    expect(await short(ids[2]!)).toBe(2);
+    // Alice has another one.
+    expect(await short(ids[0]!)).toBeNull();
+    s.settings.needed = 3;
+    expect(await short(ids[2]!)).toBeNull();
+  });
+});
+
 describe("the login of a GitHub user", () => {
   it("is taken with or without an @", () => {
     const { p } = store();
@@ -480,28 +519,29 @@ describe("the login of a GitHub user", () => {
 });
 
 describe("a confirmation of a linked passkey", () => {
-  const plan = { repo: "acme/infra", number: 7, project: "app", tx_id: "tx1", sha: "s1", plan_sha256: "p1", policy: "d1" };
+  const plan = { repo: "acme/infra", number: 7, project: "app", state: "app", tx_id: "tx1", sha: "s1", plan_sha256: "p1", policy: "d1" };
 
   it("names its account, by the login it has now, and can be ended", async () => {
     const s = store();
     const { id } = await enrol(s);
-    s.p.confirm([plan], s.p.get(id)!);
-    expect(s.p.confirmedFor(plan)).toBeNull();
+    s.p.confirm([plan], { id }, NOBODY);
     const secret = await s.p.createLink({ type: "add", name: "phone", github: "alice" }, "root", true);
     const signed = await signIn(s, secret);
     await s.p.linkAnswer(secret, new Passkey(origin).create((await s.p.linkOptions(secret, origin, signed)).options), origin, signed);
     const phone = s.p.list().at(-1)!.id;
-    s.p.confirm([plan], { id: phone });
+    s.p.confirm([plan], { id: phone }, { from: ["acme/platform"], author: false });
     s.p.renamed({ id: 501, login: "alicia" });
     s.p.renamed({ id: 999, login: "nobody" });
-    expect(s.p.confirmation(plan)).toMatchObject({ by: "phone", github: "alicia" });
-    expect(s.p.confirmedFor(plan)).toEqual({ passkey: phone, name: "phone", account: { id: 501, login: "alicia" } });
-    expect(s.p.confirmedFor({ ...plan, sha: "s2" })).toBeNull();
+    expect(s.p.loginOf(501)).toBe("alicia");
+    expect(s.p.confirmers(plan)).toMatchObject([
+      { name: "laptop", account: null },
+      { passkey: phone, name: "phone", account: { id: 501, login: "alicia" }, from: ["acme/platform"], author: false },
+    ]);
     // Another passkey's confirmation stays.
     s.p.unconfirm(plan, id, "test");
-    expect(s.p.confirmation(plan)).not.toBeNull();
+    expect(s.p.confirmers(plan)).toMatchObject([{ name: "phone" }]);
     s.p.unconfirm(plan, phone, "test");
-    expect(s.p.confirmation(plan)).toBeNull();
+    expect(s.p.confirmers(plan)).toEqual([]);
     expect(s.settings.removed.at(-1)).toBe("acme/infra#7");
     expect(s.log.at(-1)).toBe("tofugraph pull.unconfirm acme/infra#7 app (transaction tx1): test");
   });

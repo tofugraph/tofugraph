@@ -62,6 +62,7 @@ export function orchDb(handle: StateHandler): OrchDb {
     audit: () => undefined,
     storedConfig: () => t.orch.storedSettings(),
     setConfig: (c, actor) => void t.orch.setCentral(c, actor),
+    peopleNeeded: () => 0,
     voided: (repo, number) => t.orch.confirmationVoided(repo, number),
   });
   t.passkeys = passkeys;

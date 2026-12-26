@@ -83,8 +83,10 @@ name, with the id and login of the GitHub account it belongs to, if any),
 `passkey_signins` (who signed in to GitHub for a link, for ten minutes),
 `passkey_invites` (invitations, each with the passkey made with it until that
 is approved, so that `passkeys` holds only what counts), `passkey_challenges` (what browsers were asked, each answered at most
-once and within five minutes) and `confirmations` (each confirmed plan, by
-transaction, commit, SHA-256 and settings digest). The Worker serves the
+once and within five minutes) and `plan_confirmations` (each plan that a
+passkey confirmed, by transaction, commit, SHA-256 and settings digest, with
+what the tenant's rules ask of the passkey's account). A version before the
+rules kept one for each plan in `confirmations`; they are moved. The Worker serves the
 pages under `/ui` that ask for a passkey, with a policy that allows only
 their own script and no framing. A confirmation is recorded only if, after
 its signature was checked, the plans waiting are still the ones its

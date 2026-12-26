@@ -133,10 +133,10 @@ export interface CommentInput {
 export interface Confirmations {
   /** The page to confirm on; null when no plan waits, or while no passkey is registered. */
   url: string | null;
-  /** The projects whose plan can be confirmed and is not. */
-  waiting: string[];
-  /** by is the passkey's name, and github the login of the account it belongs to, if any. */
-  confirmed: { project: string; by: string; github: string | null; at: number }[];
+  /** The projects whose plan can be confirmed and is not, with what the tenant's rules still ask for, in words. */
+  waiting: { project: string; needs: string[] }[];
+  /** Each with everyone who confirmed it: the passkey's name, and the login of the account it belongs to, if any. */
+  confirmed: { project: string; by: { passkey: string; github: string | null; at: number }[] }[];
   /** Whether the tenant has a passkey. */
   passkeys: boolean;
 }
@@ -349,21 +349,23 @@ function confirmLines(c: Confirmations | null | undefined, mode: ApplyMode): str
   if (!c) return [];
   const lines: string[] = [];
   // Projects confirmed together are named together.
-  const groups = new Map<string, { projects: string[]; by: string; github: string | null; at: number }>();
-  for (const x of c.confirmed) {
-    const key = `${x.at} ${x.by} ${x.github}`;
-    groups.set(key, { ...x, projects: [...(groups.get(key)?.projects ?? []), x.project] });
+  const groups = new Map<string, { projects: string[]; by: Confirmations["confirmed"][number]["by"] }>();
+  for (const { project, by } of c.confirmed) {
+    const key = JSON.stringify(by);
+    groups.set(key, { by, projects: [...(groups.get(key)?.projects ?? []), project] });
   }
   for (const g of groups.values()) {
-    lines.push("", `${g.projects.join(", ")}: confirmed ${g.github === null ? "" : `by @${g.github} `}with passkey ${inlineCode(g.by, 64)} on ${new Date(g.at).toISOString().slice(0, 16).replace("T", " ")} UTC.`);
+    const by = g.by.map((x) => `${x.github === null ? "" : `by @${x.github} `}with passkey ${inlineCode(x.passkey, 64)} on ${new Date(x.at).toISOString().slice(0, 16).replace("T", " ")} UTC`);
+    lines.push("", `${g.projects.join(", ")}: confirmed ${by.join(", and ")}.`);
   }
   if (!c.waiting.length) return lines;
   if (!c.passkeys) {
     lines.push("", "These plans apply only after a passkey confirmed them, and no passkey is registered for this tenant. Someone with the root key registers one with `tofugraph passkeys add`.");
   } else if (c.url) {
     const then = mode === "on_merge" ? "before merging" : "then comment `tofugraph apply`";
-    lines.push("", `**[Review and confirm with a passkey](${c.url})**${mode === "on_merge" ? " " : ", "}${then}. Not confirmed: ${c.waiting.join(", ")}.`);
+    lines.push("", `**[Review and confirm with a passkey](${c.url})**${mode === "on_merge" ? " " : ", "}${then}. Not confirmed: ${c.waiting.map((w) => w.project).join(", ")}.`);
   }
+  for (const w of c.waiting) for (const n of w.needs) lines.push("", `${w.project}: ${n}`);
   return lines;
 }
 
@@ -433,7 +435,7 @@ export function renderComment(c: CommentInput): string {
   const applying = c.projects.some((p) => p.apply && ["waiting", "dispatched", "running"].includes(p.apply.status));
   for (const p of c.projects) {
     const plan = link(planCell(p.plan, applying, waits(p) ? (p.waits!.length ? `waiting for ${waitedFor(p.waits!, c.pull)}` : "queued") : null), p.plan?.log_url ?? null);
-    const apply = link(applyCell(p, c.apply, !!c.replan?.includes(p.name), !!c.offBase, !!c.confirm?.waiting.includes(p.name)), p.apply?.log_url ?? null);
+    const apply = link(applyCell(p, c.apply, !!c.replan?.includes(p.name), !!c.offBase, !!c.confirm?.waiting.some((w) => w.project === p.name)), p.apply?.log_url ?? null);
     lines.push(`| ${p.name} | ${p.state}/${p.workspace} | ${plan} | ${apply} |`);
   }
   lines.push(...waitLines(c));
@@ -446,7 +448,7 @@ export function renderComment(c: CommentInput): string {
     }
   }
   const footer: string[] = [...overLines(c), ...confirmLines(c.confirm, c.apply)];
-  const pending = c.projects.filter((p) => hasChanges(p) && !p.apply && !c.confirm?.waiting.includes(p.name));
+  const pending = c.projects.filter((p) => hasChanges(p) && !p.apply && !c.confirm?.waiting.some((w) => w.project === p.name));
   if (pending.length && c.apply === "before_merge") {
     footer.push("", "Comment `tofugraph apply` to apply these plans, or `tofugraph help` for more.");
   }

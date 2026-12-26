@@ -14,7 +14,7 @@ export const YML = TOFUGRAPH_YML.replace("require: [approved]", "require: []");
 export interface Claimed {
   id: string;
   status: number;
-  body: { error: string; token: string; run: { tx_id: string } };
+  body: { error: string; token: string; run: { tx_id: string; state: { state: string } } };
 }
 
 export class Planned {
@@ -24,12 +24,15 @@ export class Planned {
   destroys = 0;
   /** The next pull request's title, if not the usual one. */
   title: string | undefined;
+  /** The pull requests' .tofugraph.yml, and the files they change. */
+  yml = YML;
+  files = ["infra/app/main.tf"];
 
   constructor(private readonly h: Harness) {}
 
-  /** The path of a transaction of the project's state. */
-  tx(id: string, rest = ""): string {
-    return `/api/v1/states/acme/app/default/transactions/${id}${rest}`;
+  /** The path of a transaction of a project's state. */
+  tx(id: string, rest = "", state = "app"): string {
+    return `/api/v1/states/acme/${state}/default/transactions/${id}${rest}`;
   }
 
   async claim(d: Dispatch): Promise<Claimed> {
@@ -57,9 +60,9 @@ export class Planned {
   /** Plays the job of a claimed plan. */
   async plan({ id, status, body }: Claimed, changes = 1): Promise<{ id: string; tx: string }> {
     expect(status).toBe(201);
-    const tx = body.run.tx_id;
-    const reserved = await this.h.api<{ intent: string[] }>("PUT", this.tx(tx, "/intent"), body.token, { addresses: changes ? ["terraform_data.a"] : [] });
-    const saved = await fetch(this.h.url + this.tx(tx, "/plan"), { method: "PUT", headers: { authorization: `Bearer ${body.token}` }, body: `PLAN ${id}` });
+    const { tx_id: tx, state: { state } } = body.run;
+    const reserved = await this.h.api<{ intent: string[] }>("PUT", this.tx(tx, "/intent", state), body.token, { addresses: changes ? ["terraform_data.a"] : [] });
+    const saved = await fetch(this.h.url + this.tx(tx, "/plan", state), { method: "PUT", headers: { authorization: `Bearer ${body.token}` }, body: `PLAN ${id}` });
     const reported = await this.h.api<{ status: string }>("POST", `/api/v1/tenants/acme/runs/${id}/report`, body.token, {
       ok: true,
       summary: { add: 0, change: changes, destroy: this.destroys, instances: changes },
@@ -80,8 +83,8 @@ export class Planned {
 
   async open(n: number, sha: string): Promise<void> {
     const { gh } = this.h;
-    this.h.commit(sha, "a2", "b1", YML);
-    gh.pulls.set(n, { number: n, title: this.title, sha, ref: `pr${n}`, files: ["infra/app/main.tf"], mergeable: true, reviews: [] });
+    this.h.commit(sha, "a2", "b1", this.yml);
+    gh.pulls.set(n, { number: n, title: this.title, sha, ref: `pr${n}`, files: this.files, mergeable: true, reviews: [] });
     await gh.webhook(this.h.url, "pull_request", gh.pullEvent("opened", n));
   }
 

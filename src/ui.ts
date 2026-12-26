@@ -118,7 +118,7 @@ button.addEventListener("click", async () => {
       button.textContent = "Create the new passkey";
       say("", "");
       hold(false);
-    } else if (at.reload) location.replace(at.post + "?confirmed");
+    } else if (at.reload && !r.title) location.replace(at.post + "?confirmed");
     else settle(r.title, r.done, r.code);
   } catch (e) {
     // The browser is told to forget a passkey that it made and the server refused.
@@ -143,7 +143,7 @@ interface Act {
   body: Record<string, string>;
   /** What to do when the server refuses, after the reason. */
   recover: string;
-  /** Opens the page again when what it shows changed, and when it is done. */
+  /** Opens the page again when what it shows changed, and when it is done, unless the server's answer has a title to show. */
   reload?: boolean;
 }
 
@@ -293,7 +293,9 @@ function confirmedPlans(p: ConfirmPage): string[] {
     failed: "Its apply failed; the pull request's Tofugraph comment says why.",
     outdated: "It can no longer be applied. Comment <code>tofugraph plan</code> on the pull request.",
   };
-  const parts = p.confirmed.map((c) => `<p><strong>${esc(c.project)}</strong> was confirmed ${c.github === null ? "" : `by @${esc(c.github)} `}with passkey ${esc(c.by)} on ${when(c.at)}. ${p.open || c.state !== "outdated" ? states[c.state] : ""}</p>`);
+  const who = (c: ConfirmPage["confirmed"][number]) =>
+    c.by.map((x) => `${x.github === null ? "" : `by @${esc(x.github)} `}with passkey ${esc(x.passkey)} on ${when(x.at)}`).join(", and ");
+  const parts = p.confirmed.map((c) => `<p><strong>${esc(c.project)}</strong> was confirmed ${who(c)}. ${p.open || c.state !== "outdated" ? states[c.state] : ""}</p>`);
   const waiting = p.confirmed.filter((c) => c.state === "waiting").length;
   if (p.open && waiting && !p.projects.length) {
     const all = waiting === p.confirmed.length;
@@ -340,7 +342,7 @@ ${p.author === null ? "" : `<dt>Opened by</dt><dd>${esc(plain(p.author))}</dd>\n
     parts.push(`<h2>${esc(x.name)}</h2>
 <p>${countsHtml([x.summary])}${log ? ` (${beside(log, "log")})` : ""}</p>
 <p class="small">State ${esc(`${x.state}/${x.workspace}`)} · folder <code>${esc(x.dir || ".")}</code></p>
-${x.closed ? `<p class="notice">This plan is no longer open. Comment <code>tofugraph plan</code> on the pull request.</p>` : ""}
+${x.needs.map((n) => `<p>${esc(n)}</p>\n`).join("")}${x.closed ? `<p class="notice">This plan is no longer open. Comment <code>tofugraph plan</code> on the pull request.</p>` : ""}
 ${overNotices(x, p.repo, github)}${missingOutput(x.output, log)}${x.output === null ? "" : `<pre>${outputHtml(x.output)}</pre>`}`);
   }
   parts.push(...confirmedPlans(p));
@@ -469,7 +471,15 @@ function linkText(l: Extract<LinkView, { type: "link" }>, tenant: string): { tit
     return {
       title: "Remove a passkey",
       label: "Remove it with a passkey",
-      ask: `${l.last === null ? "" : `<p class="notice">This is the last passkey for ${esc(l.last)}. Without it nothing can be confirmed there, and registering another one needs the root key.</p>\n`}<p>Plans that only this passkey confirmed must be confirmed again. Use a registered passkey to go on.</p>`,
+      ask: `${l.last === null ? "" : `<p class="notice">This is the last passkey for ${esc(l.last)}. Without it nothing can be confirmed there, and registering another one needs the root key.</p>\n`}${l.short === null ? "" : `<p class="notice">A rule of ${esc(tenant)} asks for confirmations by ${l.short} ${l.short === 1 ? "person" : "people"}. Without this passkey, fewer have one, so what that rule covers cannot be applied until someone else joins.</p>\n`}<p>Plans that only this passkey confirmed must be confirmed again. Use a registered passkey to go on.</p>`,
+    };
+  }
+  if (a.config.require.includes("confirmed")) {
+    return {
+      title: "Change who must confirm",
+      label: "Change it with a passkey",
+      ask: `<p class="notice">These settings change who must confirm the plans of ${esc(tenant)} before they apply. Plans that are open now must be made and confirmed again.</p>
+${settingsHtml(a.replaces, a.config)}`,
     };
   }
   return {
@@ -501,7 +511,7 @@ function invitePage(i: Extract<LinkView, { type: "invite" }>, tenant: string, ti
       ask: `<p>With this passkey you will confirm applies for the pull requests of ${esc(tenant)}, once the person who invited you approved it. You then see a code to tell them.</p>`,
       post: url.pathname,
       body: { ticket },
-      recover: "Try again, or ask for a new invitation.",
+      recover: "Try again, or open your invitation again.",
     },
   });
 }

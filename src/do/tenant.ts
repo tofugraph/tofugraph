@@ -13,7 +13,7 @@ import type { ActionsClaims } from "../lib/github";
 import { HttpError } from "../lib/http";
 import type { CentralConfig } from "../lib/orch/config";
 import { PasskeyError } from "../lib/webauthn";
-import { PASSKEY_COLUMNS, PASSKEY_SCHEMA, Passkeys, type Account, type InvitationInfo, type PasskeyInfo } from "./passkeys";
+import { moveConfirmations, PASSKEY_COLUMNS, PASSKEY_SCHEMA, Passkeys, type Account, type InvitationInfo, type PasskeyInfo } from "./passkeys";
 import { claimTimeoutOf, migrateOrchestration, ORCH_SCHEMA, Orchestrator, type AgentInfo, type ClaimedRun, type ConfirmPage, type Event, type RunReport } from "./orchestrator";
 
 /** The managed instances of a state, counted by type, module and provider. */
@@ -146,6 +146,7 @@ export class TenantDO extends DurableObject<Env> {
       audit: (a, b, c, d) => this.audit(a, b, c, d),
       storedConfig: () => this.orch.storedSettings(),
       setConfig: (c, actor) => void this.orch.setCentral(c, actor),
+      peopleNeeded: () => this.orch.peopleNeeded(),
       voided: (repo, number) => this.orch.confirmationVoided(repo, number),
     });
     this.orch = new Orchestrator(this.sql, ctx, env, name, (a, b, c, d) => this.audit(a, b, c, d), this.passkeys);
@@ -167,6 +168,7 @@ export class TenantDO extends DurableObject<Env> {
         this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
       }
     }
+    moveConfirmations(this.sql);
     // Applies that were running when the server learned to fence them are listed until they are confirmed.
     const migrated = migrateOrchestration(this.sql, claimTimeoutOf(this.env));
     if (migrated.has("runs.protocol")) this.orch.adoptLegacyRuns();
@@ -432,18 +434,21 @@ export class TenantDO extends DurableObject<Env> {
   }
 
   /**
-   * Replaces the settings. Settings that no longer require confirmations, where the ones they replace do, need the
-   * root key or a passkey: anyone else gets the ticket of a link that makes the change once a passkey is used.
+   * Replaces the settings. Where the ones they replace require confirmations, settings that no longer do or that change
+   * who must confirm need the root key or a passkey: anyone else gets the ticket of a link that makes the change once a
+   * passkey is used. drops says that they no longer require confirmations.
    */
-  async setOrchestrationConfig(v: unknown, actor: string, root: boolean): Promise<{ config: CentralConfig } | { ticket: string } | { status: number; error: string }> {
+  async setOrchestrationConfig(v: unknown, actor: string, root: boolean): Promise<{ config: CentralConfig } | { ticket: string; drops: boolean } | { status: number; error: string }> {
     this.ready();
     return this.wrap(async () => {
       const replaces = this.orch.storedSettings();
       if (!root && this.orch.requiresConfirmation()) {
         const config = this.orch.checkCentral(v);
-        if (!config.require.includes("confirmed")) {
-          if (!this.passkeys.count()) throw new HttpError(403, "removing the confirmed requirement needs the root key, because no passkey is registered for this tenant");
-          return { ticket: await this.passkeys.createLink({ type: "config", config, replaces }, actor, false) };
+        const drops = !config.require.includes("confirmed");
+        if (drops || this.orch.changesRules(config)) {
+          const what = drops ? "removing the confirmed requirement" : "changing who must confirm";
+          if (!this.passkeys.count()) throw new HttpError(403, `${what} needs the root key, because no passkey is registered for this tenant`);
+          return { ticket: await this.passkeys.createLink({ type: "config", config, replaces }, actor, false), drops };
         }
       }
       return { config: this.orch.setCentral(v, actor) };

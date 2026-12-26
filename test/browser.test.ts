@@ -4,7 +4,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Chrome, CHROME } from "./chrome";
 import { Harness, until } from "./harness";
-import { Planned } from "./planned";
+import { Planned, YML } from "./planned";
 import { ROOT_KEY } from "./server";
 
 const KEYS = "/api/v1/tenants/acme/passkeys";
@@ -161,12 +161,35 @@ describe.skipIf(!CHROME && !process.env.CI)("the passkey pages in a browser", ()
     await chrome.shows("Passkey phone now belongs to @alice.");
   });
 
+  it("changes who must confirm, and says which plans a confirmation counts for", async () => {
+    const rules = { repos: ["acme/infra"], require: ["confirmed"], confirmations: [{ states: ["app"], from: ["bob"] }] };
+    const asked = await h.api<{ confirm_url: string }>("PUT", "/api/v1/tenants/acme/orchestration", h.adminKey, rules);
+    await chrome.open(asked.body.confirm_url);
+    await chrome.shows("Change who must confirm");
+    await chrome.press("Change it with a passkey");
+    await chrome.shows("The settings were changed.");
+
+    pr.yml = `${YML}  - name: web\n    dir: infra/app\n    state: web\n`;
+    const seen = h.gh.dispatches.length;
+    await h.api("POST", pr.tx((await h.runsOf(2))[0]!.tx_id!, "/abort"), h.adminKey, { reason: "test" });
+    await pr.open(3, "s3");
+    for (const i of [0, 1]) await pr.plan(await pr.claim(await until("the plan's dispatch", async () => h.gh.dispatches[seen + i])));
+    await chrome.open(await pr.linkOf(3));
+    await chrome.shows("0 of 1 confirmed. bob must confirm.");
+    await chrome.press("Confirm 2 plans with a passkey");
+    // Said on this page, which opened again would not say it.
+    await chrome.shows("Your confirmation does not count for app: @alice is not bob.");
+    expect(await focused()).toBe("Some plans confirmed");
+    await pr.commented(3, "Not confirmed: app.");
+    pr.yml = YML;
+  });
+
   it("shows a long plan whole, on a narrow screen too", async () => {
     await chrome.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
     pr.prints = `${"line\n".repeat(200)}${"wide ".repeat(60)}`;
-    await h.api("POST", pr.tx((await h.runsOf(2))[0]!.tx_id!, "/abort"), h.adminKey, { reason: "test" });
-    await pr.opened(3, "s3");
-    await chrome.open(await pr.linkOf(3));
+    for (const r of await h.runsOf(3)) await h.api("POST", pr.tx(r.tx_id!, "/abort", r.project), h.adminKey, { reason: "test" });
+    await pr.opened(4, "s4");
+    await chrome.open(await pr.linkOf(4));
     expect(await chrome.evaluate("[document.documentElement, document.querySelector('pre')].map((e) => [e.scrollWidth > e.clientWidth, e.matches('pre') && e.scrollHeight > e.clientHeight])")).toEqual([[false, false], [false, false]]);
   });
 

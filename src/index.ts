@@ -455,7 +455,7 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
         if ("error" in r) return error(r.status, r.error);
         if (!("ticket" in r)) return json(r);
         const link = passkeyLink(url.origin, tenant, r.ticket);
-        return error(403, `these settings no longer require passkey confirmations, so a registered passkey must confirm the change; open this link within 10 minutes: ${link}`, { confirm_url: link });
+        return error(403, `these settings ${r.drops ? "no longer require passkey confirmations" : "change who must confirm plans"}, so a registered passkey must confirm the change; open this link within 10 minutes: ${link}`, { confirm_url: link });
       }
     }
     if (what === "passkeys") {
