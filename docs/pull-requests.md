@@ -321,6 +321,7 @@ and asks again.
 | `tofugraph passkeys invite --github LOGIN` | [invites a teammate](#invite-a-teammate) to make one |
 | `tofugraph passkeys invitations` | lists the invitations that wait to be used or approved |
 | `tofugraph passkeys remove ID` | removes one, or an invitation |
+| `tofugraph passkeys admin ID` | with the root key, makes one an administrator's, for [the page that lists who has access](#see-and-change-who-has-access); `--remove` undoes it |
 
 An admin key alone changes no passkey and does not drop the requirement.
 With the root key, `add` needs only
@@ -385,6 +386,42 @@ If the codes differ, or your teammate says that the invitation was already
 used, someone else made that passkey: remove the invitation with
 `tofugraph passkeys remove ID`. An invitation needs a tenant admin key and
 a registered passkey, not the root key.
+
+#### See and change who has access
+
+`https://<worker>/ui/access/TENANT` lists who has access to a tenant:
+
+- the people who can write to its repositories or have a passkey, with their
+  passkeys, the repositories, and what they can do with pull requests
+- the open invitations
+- the API keys, by name, role and what they reach, never the keys themselves
+
+It also names what to look at, such as a passkey whose owner can no longer
+write to any repository. Until a passkey of the tenant is used, the page
+says nothing about the tenant, not even whether it exists. A passkey that
+belongs to a GitHub account opens it only while that account can write to one of
+the tenant's repositories. Nothing keeps you signed in: the list is gone when
+you reload the page.
+
+With an administrator's passkey, the page also has buttons to invite someone,
+approve or withdraw an invitation, and remove a passkey. No API key is
+needed, but each change asks for the passkey again. The root key says which
+passkeys are an administrator's:
+
+```sh
+tofugraph passkeys admin --tenant acme ID
+```
+
+The command prints the page's address. `tofugraph passkeys list` shows the
+ids, and which passkeys have the mark. A new passkey never has it, also when an
+administrator invited its owner.
+
+The repositories are those of the tenant's GitHub installations whose pull
+requests may use one of its states, by its [settings](#tenant-settings). The
+page makes at most 40 requests to GitHub, for the repositories with the
+latest pull requests first, and at most the first 300 repositories of an
+installation. It names what it did not read. While GitHub does not answer, only a passkey without an account opens the page; the
+commands above still work.
 
 #### Who must confirm
 
@@ -481,10 +518,17 @@ settings, the rules and the confirmations given before hold again.
   rules. Where only a repository's `.tofugraph.yml` requires `confirmed`,
   so can whoever can push to its default branch, and a tenant admin key can
   still create agent keys.
+- An administrator's passkey is enough to invite an account that its owner
+  controls, and so to meet a rule that asks for two people. It is in the audit
+  log. Make only those administrators whom you would give a tenant admin key.
+- Removing someone's passkey does not end their access to the repositories.
+  Whoever can still write to one can apply what others confirm: remove them
+  on GitHub too. The [page that lists who has access](#see-and-change-who-has-access)
+  shows people's access, not that of bots, deploy keys, or whoever can deploy the Worker.
 - Losing access to a repository ends what an account's passkey can confirm
-  there, but not what else a registered passkey can do: approve, add and
-  remove passkeys, and change the settings. When someone leaves, remove
-  their passkeys. The access of a passkey that belongs to no account is not
+  there, but not what else a registered passkey can do: with links that an
+  admin key makes, approve, add and remove passkeys, and change the settings.
+  When someone leaves, remove their passkeys. The access of a passkey that belongs to no account is not
   checked at all.
 - A passkey is as safe as where it is kept. One that a password manager
   syncs, such as iCloud Keychain, works on every device signed in to that

@@ -769,7 +769,7 @@ passkeys
     const c = connect(undefined, false);
     const r = await c.client.json<{ passkeys: Record<string, unknown>[] }>("GET", passkeysPath(o, c));
     if (o.json) return printJson(r.passkeys);
-    table(r.passkeys, ["id", "name", "github", "rp_id", "created_at", "last_used_at", "created_by"]);
+    table(r.passkeys, ["id", "name", "github", "admin", "rp_id", "created_at", "last_used_at", "created_by"]);
   });
 passkeys
   .command("add")
@@ -793,6 +793,19 @@ passkeys
     const c = connect(undefined, false);
     const r = await c.client.json<{ url: string }>("POST", `${passkeysPath(o, c)}/${encodeURIComponent(id)}/link`);
     err("The passkey's owner opens this link within 10 minutes, signs in to GitHub and uses that passkey:");
+    out(r.url);
+  });
+passkeys
+  .command("admin")
+  .description("make a passkey an administrator's, which invites and removes people on the page that lists who has access (root key)")
+  .argument("<id>")
+  .addOption(tenantOption())
+  .option("--remove", "make it an administrator's no longer")
+  .action(async (id: string, o: { tenant?: string; remove?: boolean }) => {
+    const c = connect(undefined, false);
+    const r = await c.client.json<{ passkey: { name: string }; url: string }>("PUT", `${passkeysPath(o, c)}/${encodeURIComponent(id)}/admin`, { admin: !o.remove });
+    if (o.remove) return err(`Passkey ${r.passkey.name} is no longer an administrator's.`);
+    err(`Passkey ${r.passkey.name} is an administrator's now. It invites and removes people here:`);
     out(r.url);
   });
 passkeys

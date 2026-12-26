@@ -348,7 +348,7 @@ describe("a passkey registered before it could belong to an account", () => {
     // The storage as the version before made it.
     await h.restart((persist) =>
       onTenant(persist, (db) => {
-        for (const c of ["github_id", "github_login"]) db.exec(`ALTER TABLE passkeys DROP COLUMN ${c}`);
+        for (const c of ["github_id", "github_login", "admin"]) db.exec(`ALTER TABLE passkeys DROP COLUMN ${c}`);
         db.exec("INSERT INTO confirmations SELECT repo, number, project, tx_id, sha, plan_sha256, policy, passkey_id, at FROM plan_confirmations");
         for (const t of ["passkey_signins", "passkey_invites", "plan_confirmations"]) db.exec(`DROP TABLE ${t}`);
       }),

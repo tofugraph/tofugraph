@@ -174,6 +174,7 @@ answer was cut off.
 | `GET /tenants/{t}/passkeys` | admin | the [passkeys](pull-requests.md#passkey-confirmations) that confirm the tenant's applies |
 | `POST /tenants/{t}/passkeys` `{name, github}` | admin | returns 201 with `{url}`, a single-use link that registers a passkey; 403 for any key but the root key while there is none. With `github`, a GitHub user's login, that person must sign in to GitHub first, the passkey belongs to them, and `name` defaults to the login |
 | `POST /tenants/{t}/passkeys/{id}/link` | admin | returns 201 with `{url}`, a single-use link that ties a passkey to the GitHub account its owner signs in with; 409 if it belongs to one already |
+| `PUT /tenants/{t}/passkeys/{id}/admin` `{admin}` | root key | makes a passkey an administrator's, or with `false` no longer one; returns `{passkey, url}`, where `url` is the [page that lists who has access](pull-requests.md#see-and-change-who-has-access), on which it invites and removes people |
 | `GET /tenants/{t}/passkeys/invitations` | admin | the invitations that wait to be used or approved, as `{invitations}`; `used` says whether the passkey was made |
 | `POST /tenants/{t}/passkeys/invitations` `{github, name}` | admin | [invites a GitHub user](pull-requests.md#invite-a-teammate) to make a passkey: returns 201 with `{id, url, approve_url, expires_at}`, where `url` is for them and `approve_url` for whoever approves it with a registered passkey; 403 while none is registered |
 | `DELETE /tenants/{t}/passkeys/{id}` | admin | withdraws an invitation and answers 204; removes a passkey and answers 204 for the root key; for any other key, 202 with `{url}`, a single-use link that removes it once a registered passkey is used |
@@ -247,7 +248,9 @@ state's delete also stays while the revision it ended is kept.
 The tenant's audit log records changes to the tenant (keys, retention, pull
 request settings, GitHub installations, passkeys as `passkey.add`, `passkey.link` and
 `passkey.remove`, invitations as `passkey.invite`, `passkey.invite.use` and
-`passkey.invite.cancel`, `tofugraph unlock` and `tofugraph apply` comments,
+`passkey.invite.cancel`, an administrator's mark as `passkey.admin` and
+`passkey.admin.remove`, whoever opened the page that lists who has access as
+`access.view`, `tofugraph unlock` and `tofugraph apply` comments,
 plans confirmed with a passkey as `pull.confirm`, and confirmations that
 ended because the account lost its access or left the team as `pull.unconfirm`) and these actions on its states, with the state and
 workspace as the target: `state.delete`, `state.prune`, `state.retention`,

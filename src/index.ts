@@ -11,6 +11,8 @@ import { MASKED, type SearchItem } from "./lib/search";
 import { handleMcp, MCP_PATH } from "./mcp";
 import { handleGitHub } from "./github";
 import { handleUi, passkeyLink } from "./ui";
+import { accessLink, handleAccess } from "./ui-access";
+import { signInOrigin } from "./lib/signin";
 import { githubUrls, TokenError, verifyActionsToken } from "./lib/github";
 import { workflowFile } from "./lib/orch/workflow";
 import type { AgentInfo } from "./do/orchestrator";
@@ -169,14 +171,6 @@ async function tenantExists(env: Env, p: Principal, tenant: string): Promise<voi
   if (p.tenant === "*" && !(await env.TENANT.getByName(tenant).exists())) throw new HttpError(404, `no such tenant ${tenant}`);
 }
 
-/** The origin of the links that ask for a sign-in to GitHub: the GitHub App's, where GitHub sends people back to. */
-async function signInOrigin(env: Env): Promise<string> {
-  const app = await env.ROOT.getByName("root").gitHubApp();
-  if (!app) throw new HttpError(409, "people sign in to GitHub with the server's GitHub App, and none is set up; run tofugraph github setup with the root key");
-  if (!app.client_id || !app.client_secret) throw new HttpError(409, `the GitHub App ${app.slug} was created without a sign-in; replace it with tofugraph github setup --replace, using the root key`);
-  return new URL(app.public_url).origin;
-}
-
 function actorOf(p: Principal): string {
   return p.id === "root" ? "root" : `${p.name} (${p.id})`;
 }
@@ -195,6 +189,7 @@ export default {
         });
       }
       if (url.pathname.startsWith("/github/")) return await handleGitHub(req, url, env);
+      if (url.pathname.startsWith("/ui/access/")) return await handleAccess(req, url, env);
       if (url.pathname.startsWith("/ui/")) return await handleUi(req, url, env);
       const claim = /^\/api\/v1\/tenants\/([^/]+)\/runs\/([^/]+)\/claim$/.exec(url.pathname);
       if (claim && req.method === "POST") return await claimRun(req, env, url, pathSegment(claim[1]!), pathSegment(claim[2]!));
@@ -474,6 +469,13 @@ async function api(req: Request, url: URL, env: Env, p: Principal): Promise<Resp
         const origin = await signInOrigin(env);
         const r = await t.linkPasskey(parts[3]!, actor);
         return "error" in r ? error(r.status, r.error) : json({ url: passkeyLink(origin, tenant, r.ticket) }, 201);
+      }
+      if (parts.length === 5 && parts[4] === "admin" && m === "PUT") {
+        // Anyone else could make their own passkey an administrator's.
+        needRoot(p);
+        const body = await readJson<{ admin?: unknown } | null>(req);
+        const r = await t.setPasskeyAdmin(parts[3]!, body?.admin, actor);
+        return "error" in r ? error(r.status, r.error) : json({ passkey: r, url: accessLink(url.origin, tenant) });
       }
       if (parts.length === 4 && parts[3] === "invitations" && m === "GET") return json({ invitations: await t.listInvitations() });
       if (parts.length === 4 && parts[3] === "invitations" && m === "POST") {

@@ -14,6 +14,7 @@ import { HttpError } from "../lib/http";
 import type { CentralConfig } from "../lib/orch/config";
 import { PasskeyError } from "../lib/webauthn";
 import { moveConfirmations, PASSKEY_COLUMNS, PASSKEY_SCHEMA, Passkeys, type Account, type InvitationInfo, type PasskeyInfo } from "./passkeys";
+import { Access, ACCESS_SCHEMA, type AccessAnswer } from "./access";
 import { claimTimeoutOf, migrateOrchestration, ORCH_SCHEMA, Orchestrator, type AgentInfo, type ClaimedRun, type ConfirmPage, type Event, type RunReport } from "./orchestrator";
 
 /** The managed instances of a state, counted by type, module and provider. */
@@ -129,6 +130,7 @@ export class TenantDO extends DurableObject<Env> {
   private sql: SqlStorage;
   private orch: Orchestrator;
   private passkeys: Passkeys;
+  private access: Access;
 
   /**
    * True while the object has no tables. Keys name their tenant, so anyone can
@@ -150,6 +152,7 @@ export class TenantDO extends DurableObject<Env> {
       voided: (repo, number) => this.orch.confirmationVoided(repo, number),
     });
     this.orch = new Orchestrator(this.sql, ctx, env, name, (a, b, c, d) => this.audit(a, b, c, d), this.passkeys);
+    this.access = new Access(this.sql, this.passkeys, this.orch, env, name, () => this.keyInfos(), (a, b, c, d) => this.audit(a, b, c, d));
     if (!this.fresh) {
       ctx.blockConcurrencyWhile(async () => {
         this.migrate();
@@ -162,7 +165,7 @@ export class TenantDO extends DurableObject<Env> {
   }
 
   private migrate(): void {
-    for (const s of (SCHEMA + ORCH_SCHEMA + PASSKEY_SCHEMA).split(";").map((x) => x.trim()).filter(Boolean)) this.sql.exec(s);
+    for (const s of (SCHEMA + ORCH_SCHEMA + PASSKEY_SCHEMA + ACCESS_SCHEMA).split(";").map((x) => x.trim()).filter(Boolean)) this.sql.exec(s);
     for (const [table, column, type] of ADDED_COLUMNS) {
       if (!this.sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().some((c) => c.name === column)) {
         this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
@@ -268,6 +271,10 @@ export class TenantDO extends DurableObject<Env> {
 
   async listKeys(): Promise<KeyInfo[]> {
     this.ready();
+    return this.keyInfos();
+  }
+
+  private keyInfos(): KeyInfo[] {
     const t = this.info();
     if (!t) return [];
     return this.sql
@@ -487,15 +494,23 @@ export class TenantDO extends DurableObject<Env> {
     });
   }
 
+  /** Makes a passkey an administrator's, or no longer one. The caller has checked that this is the root key. */
+  async setPasskeyAdmin(id: string, admin: unknown, actor: string): Promise<PasskeyInfo | { status: number; error: string }> {
+    this.ready();
+    return this.wrap(async () => {
+      if (typeof admin !== "boolean") throw new HttpError(400, "admin must be true or false");
+      const k = this.passkeys.setAdmin(id, admin, actor);
+      if (!k) throw new HttpError(404, "no such passkey");
+      return k;
+    });
+  }
+
   /** Invites a GitHub user to make a passkey, which a registered passkey of the same host name must then approve. */
   async invitePasskey(name: unknown, github: unknown, actor: string, origin: string): Promise<{ id: string; ticket: string; approve: string; expires_at: string } | { status: number; error: string }> {
     this.ready();
-    return this.wrap(async () => {
+    return this.wrap(() => {
       const login = this.passkeys.checkGitHub(github);
-      const checked = this.passkeys.checkName(name === undefined ? login : name);
-      const { hostname } = new URL(origin);
-      if (!this.passkeys.count(hostname)) throw new HttpError(403, `an invited passkey is approved with a registered one, and none is registered for ${hostname}; register the first with tofugraph passkeys add, using the root key`);
-      return this.passkeys.createInvite(checked, login, actor);
+      return this.passkeys.createInvite(this.passkeys.checkName(name === undefined ? login : name), login, actor, () => this.passkeys.checkInvite(origin));
     });
   }
 
@@ -540,6 +555,15 @@ export class TenantDO extends DurableObject<Env> {
   /** Records who signed in to GitHub for a passkey link. */
   async passkeySignedIn(ticket: string, account: Account) {
     return this.fresh ? null : this.passkeys.signedIn(ticket, account);
+  }
+
+  /** What the browser is asked before the page that lists who has access does something. It says nothing about the tenant, so that nobody learns whether it exists. */
+  async accessOptions(action: unknown, origin: string) {
+    return this.wrap(() => this.access.options(action, origin, this.fresh));
+  }
+
+  async accessAnswer(action: unknown, answer: unknown, origin: string): Promise<AccessAnswer | { status: number; error: string }> {
+    return this.wrap(() => this.access.answer(action, answer, origin, this.fresh));
   }
 
   async confirmPage(id: string, origin: string): Promise<ConfirmPage | null | { status: number; error: string }> {

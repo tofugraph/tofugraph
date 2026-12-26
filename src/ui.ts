@@ -27,7 +27,7 @@ export const SIGNED_COOKIE = "tg_signed";
 /** The largest request a page sends: a browser's answer is a few kilobytes. */
 const MAX_BODY = 64 * 1024;
 
-const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+export const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 const STYLE = `
 :root{color-scheme:light dark;--paper:#fff;--ink:#17241a;--soft:#4c5a4e;--link:#2d5f1c;--on-link:#fff;--link-over:#23490f;--red:#b8311a;--focus:#2450cf;--rule:#d5decb;--wash:#f3f7ea;--warn:#fff4d6;--warn-rule:#d9a520;--add:#1d6b2c;--change:#875000}
@@ -51,18 +51,49 @@ button,.button{display:inline-block;text-decoration:none;font:inherit;font-weigh
 #says:empty,#step:empty{display:none}#says[data-state]{font-weight:600}#says[data-state=waiting]{color:var(--soft)}#says[data-state=failed]{color:var(--red)}`;
 
 /**
+ * What the scripts of all pages with a button share: sending a request to the server, which throws when it is
+ * refused, and asking the browser's passkey what the server wants asked. signal gives that up.
+ */
+export const SCRIPT_BASE = `
+const at = document.body.dataset, $ = (q) => document.querySelector(q);
+const bytes = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+const text = (b) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
+const sentence = (s) => s[0].toUpperCase() + s.slice(1) + (/[.!?]$/.test(s) ? "" : ".");
+async function send(path, body) {
+  let res;
+  try {
+    res = await fetch(at.post + "/" + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  } catch {
+    throw new Error("The server could not be reached. Try again.");
+  }
+  const r = await res.json().catch(() => ({ error: "the server's answer could not be read" }));
+  if (res.status === 409 && at.reload) location.replace(at.post + "?changed");
+  if (!res.ok) throw new Error(sentence(r.error || "the server refused this") + " " + at.recover);
+  return r;
+}
+async function ask({ kind, options: o }, signal) {
+  if (!window.PublicKeyCredential) throw new Error("This browser cannot use passkeys here. Open this page in another browser.");
+  const publicKey = { ...o, challenge: bytes(o.challenge) };
+  if (kind === "create") {
+    publicKey.user = { ...o.user, id: bytes(o.user.id) };
+    publicKey.excludeCredentials = o.excludeCredentials.map((c) => ({ ...c, id: bytes(c.id) }));
+  }
+  const c = await navigator.credentials[kind]({ publicKey, signal });
+  const response = { clientDataJSON: text(c.response.clientDataJSON) };
+  for (const k of ["attestationObject", "authenticatorData", "signature"]) if (c.response[k]) response[k] = text(c.response[k]);
+  return { id: c.id, rawId: text(c.rawId), type: c.type, response };
+}`;
+
+/**
  * Asks the server what to ask the browser, asks the browser's passkey, and sends its answer back. When the server
  * then wants a new passkey made, that waits for another press: browsers ask for a passkey only on one. The button is
  * never disabled, which would take the keyboard's focus from it, but a press while another one is handled does nothing.
  */
 const SCRIPT = `
-const at = document.body.dataset, $ = (q) => document.querySelector(q), button = $("button"), says = $("#says"), step = $("#step");
-const bytes = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
-const text = (b) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
+const button = $("button"), says = $("#says"), step = $("#step");
 const body = JSON.parse(at.body);
 let next = null, busy = false;
 const say = (state, s) => { says.dataset.state = state; says.textContent = s; };
-const sentence = (s) => s[0].toUpperCase() + s.slice(1) + (/[.!?]$/.test(s) ? "" : ".");
 function hold(on) {
   busy = on;
   button.setAttribute("aria-disabled", on);
@@ -77,41 +108,17 @@ function settle(title, s, code) {
   if (code) says.after(Object.assign(document.createElement("p"), { className: "code", textContent: code }));
   $("h1").focus();
 }
-async function send(path, more) {
-  let res;
-  try {
-    res = await fetch(at.post + "/" + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...body, ...more }) });
-  } catch {
-    throw new Error("The server could not be reached. Try again.");
-  }
-  const r = await res.json().catch(() => ({ error: "the server's answer could not be read" }));
-  if (res.status === 409 && at.reload) location.replace(at.post + "?changed");
-  if (!res.ok) throw new Error(sentence(r.error || "the server refused this") + " " + at.recover);
-  return r;
-}
-async function ask({ kind, options: o }) {
-  const publicKey = { ...o, challenge: bytes(o.challenge) };
-  if (kind === "create") {
-    publicKey.user = { ...o.user, id: bytes(o.user.id) };
-    publicKey.excludeCredentials = o.excludeCredentials.map((c) => ({ ...c, id: bytes(c.id) }));
-  }
-  const c = await navigator.credentials[kind]({ publicKey });
-  const response = { clientDataJSON: text(c.response.clientDataJSON) };
-  for (const k of ["attestationObject", "authenticatorData", "signature"]) if (c.response[k]) response[k] = text(c.response[k]);
-  return { id: c.id, rawId: text(c.rawId), type: c.type, response };
-}
 button.addEventListener("click", async () => {
   if (busy) return;
   hold(true);
   say("waiting", "Waiting for the passkey…");
   let made = null, asked = null;
   try {
-    if (!window.PublicKeyCredential) throw new Error("This browser cannot use passkeys here. Open this page in another browser.");
-    asked = next ?? (await send("options", {}));
+    asked = next ?? (await send("options", body));
     const answer = await ask(asked);
     next = null;
     if (asked.kind === "create") made = { rpId: asked.options.rp.id, credentialId: answer.id };
-    const r = await send("answer", { answer });
+    const r = await send("answer", { ...body, answer });
     if (r.next) {
       next = { kind: "create", options: r.next };
       step.textContent = "Step 2 of 2: create the new passkey on this device. Keep this page open: its link cannot be opened again.";
@@ -147,13 +154,21 @@ interface Act {
   reload?: boolean;
 }
 
-export function page(title: string, body: string, o: { act?: Act; status?: number; cameBack?: boolean } = {}): Response {
+/** A page's own script, which uses SCRIPT_BASE, and its style. post is where its requests go, and recover is said after a refusal. */
+export interface Own {
+  post: string;
+  recover: string;
+  script: string;
+  style: string;
+}
+
+export function page(title: string, body: string, o: { act?: Act; own?: Own; status?: number; cameBack?: boolean } = {}): Response {
   const nonce = randomSecret();
-  const { act } = o;
-  const data = act ? ` data-post="${esc(act.post)}" data-body="${esc(JSON.stringify(act.body))}" data-recover="${esc(act.recover)}"${act.reload ? ' data-reload="1"' : ""}` : "";
-  const script = [o.cameBack ? CAME_BACK : "", act ? SCRIPT : ""].filter(Boolean).join("\n");
+  const { act, own } = o;
+  const data = act ? ` data-post="${esc(act.post)}" data-body="${esc(JSON.stringify(act.body))}" data-recover="${esc(act.recover)}"${act.reload ? ' data-reload="1"' : ""}` : own ? ` data-post="${esc(own.post)}" data-recover="${esc(own.recover)}"` : "";
+  const script = [o.cameBack ? CAME_BACK : "", act || own ? SCRIPT_BASE : "", act ? SCRIPT : "", own?.script ?? ""].filter(Boolean).join("\n");
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${esc(title)} · Tofugraph</title>
-<style nonce="${nonce}">${STYLE}</style></head><body${data}><header>Tofugraph</header><main><h1 tabindex="-1">${esc(title)}</h1>
+<style nonce="${nonce}">${STYLE}${own?.style ?? ""}</style></head><body${data}><header>Tofugraph</header><main><h1 tabindex="-1">${esc(title)}</h1>
 ${body}${act ? `\n<div id="ask">${act.ask}</div>\n<p><button type="button">${esc(act.label)}</button></p>\n<p id="says" role="status"></p>` : ""}
 </main>${script ? `\n<script nonce="${nonce}">${script}</script>` : ""}
 </body></html>`;
@@ -173,7 +188,7 @@ ${body}${act ? `\n<div id="ask">${act.ask}</div>\n<p><button type="button">${esc
 const notFound = () => page("Page not found", "<p>Open the link in the pull request's Tofugraph comment again.</p>", { status: 404 });
 
 /** Reads what a page sent. Only the page itself may send it: another site's page cannot make the browser say this origin. */
-async function pageBody(req: Request, url: URL): Promise<Record<string, unknown>> {
+export async function pageBody(req: Request, url: URL): Promise<Record<string, unknown>> {
   if (req.headers.get("origin") !== url.origin) throw new HttpError(403, "this request did not come from Tofugraph's page");
   if (req.headers.get("content-type")?.split(";")[0]?.trim() !== "application/json") throw new HttpError(415, "expected application/json");
   const reader = req.body?.getReader() as ReadableStreamDefaultReader<Uint8Array> | undefined;
@@ -247,7 +262,7 @@ export const outputHtml = (output: string) =>
     .join("\n");
 
 /** A link that opens beside the page, which stays as it is. */
-const beside = (url: string, html: string) => `<a href="${esc(url)}" target="_blank" rel="noopener">${html}</a>`;
+export const beside = (url: string, html: string) => `<a href="${esc(url)}" target="_blank" rel="noopener">${html}</a>`;
 
 const sentence = (s: string) => s.charAt(0).toUpperCase() + s.slice(1) + (/[.!?]$/.test(s) ? "" : ".");
 
@@ -255,7 +270,7 @@ const sentence = (s: string) => s.charAt(0).toUpperCase() + s.slice(1) + (/[.!?]
 const UNSEEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
 
 /** Text that anyone may have written, without such characters. */
-const plain = (s: string) => s.replace(UNSEEN, "");
+export const plain = (s: string) => s.replace(UNSEEN, "");
 
 /** A count that a plan's job reported: anything but a whole number above zero counts as none. */
 const count = (n: unknown) => (Number.isSafeInteger(n) && (n as number) > 0 ? (n as number) : 0);
@@ -282,7 +297,7 @@ function countsHtml(plans: PlanSummary[]): string {
   return [destroys ? `<strong class="destroys">${first}</strong>` : first, ...rest].join(" · ");
 }
 
-const when = (at: number) => `${new Date(at).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+export const when = (at: number) => `${new Date(at).toISOString().slice(0, 16).replace("T", " ")} UTC`;
 
 /** What is left to do for plans that are confirmed: one line for each, then the next step. */
 function confirmedPlans(p: ConfirmPage): string[] {
