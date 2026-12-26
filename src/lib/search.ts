@@ -2,6 +2,7 @@
 
 import { celEnv, isCelError, parse, plan } from "@bufbuild/cel";
 import { strings } from "@bufbuild/cel/ext";
+import { base64, toHex } from "./encoding";
 import { HttpError } from "./http";
 
 export const MAX_EXPRESSION_LENGTH = 4096;
@@ -70,8 +71,8 @@ export function maskSensitive(attrs: unknown, paths: unknown): unknown {
 }
 
 /**
- * Terraform and OpenTofu record in a state which attributes the provider's schema marks as sensitive only since
- * 1.8. Before that they recorded only what the configuration marked, so a generated password was in the state with
+ * Terraform and OpenTofu record in a state which attributes of a resource the provider's schema marks as sensitive only
+ * since 1.8. Before that they recorded only what the configuration marked, so a generated password was in the state with
  * nothing to say that it is one.
  */
 export function recordsProviderSecrets(version: string): boolean {
@@ -109,6 +110,22 @@ function maskNamed(v: unknown): void {
 /** A shorter secret is only looked for as a whole value, not inside others, where it would be found by chance. */
 const MIN_EMBEDDED = 4;
 
+/** Text that may have a hash in it: 128 bits or more in hexadecimal, or in base64 with its padding. */
+const HASH_LIKE = /[0-9a-f]{32}|[A-Za-z0-9+/]{22}=/;
+const HASHES = ["MD5", "SHA-1", "SHA-256", "SHA-512"] as const;
+
+/**
+ * How much work the search for copies in one instance may be, in characters compared, about 0.2 seconds. An instance
+ * with thousands of secrets among thousands of values takes more, and is masked as a whole instead.
+ */
+const MAX_COPY_WORK = 2e8;
+/** What starting a comparison, and hashing one secret, cost in the same unit. */
+const COMPARISON_WORK = 64;
+const HASHING_WORK = 40_000;
+
+export type Digest = (algorithm: string, data: Uint8Array<ArrayBuffer>) => Promise<ArrayBuffer>;
+const subtleDigest: Digest = (algorithm, data) => crypto.subtle.digest(algorithm, data);
+
 /** Adds the strings and numbers in v to into, as text. */
 function collect(v: unknown, into: Set<string>): void {
   if (typeof v === "string" || typeof v === "number") {
@@ -116,15 +133,38 @@ function collect(v: unknown, into: Set<string>): void {
   } else if (v !== null && typeof v === "object") for (const x of Object.values(v)) collect(x, into);
 }
 
-/** Masks, in place, every value that is one of the secrets, and all text that has one of embedded in it. */
-function maskCopies(v: unknown, secrets: ReadonlySet<string>, embedded: readonly string[]): unknown {
-  if (typeof v === "string" || typeof v === "number") {
-    const s = String(v);
-    return secrets.has(s) || embedded.some((x) => s.includes(x)) ? MASKED : v;
+/**
+ * Masks every value in attrs that is one of the secrets, and all text that has one in it, as it is, as JSON escapes it
+ * or as a plain hash of it, which would confirm a guess. Changes attrs in place and returns it.
+ */
+async function maskCopies(attrs: unknown, secrets: ReadonlySet<string>, digest: Digest): Promise<unknown> {
+  let work = MAX_COPY_WORK;
+  const needles = new Set<string>();
+  for (const s of secrets) if (s.length >= MIN_EMBEDDED) needles.add(s).add(JSON.stringify(s).slice(1, -1));
+  if (HASH_LIKE.test(JSON.stringify(attrs))) {
+    work -= secrets.size * HASHING_WORK;
+    if (work < 0) return MASKED;
+    const enc = new TextEncoder();
+    for (const s of secrets) {
+      for (const h of await Promise.all(HASHES.map((a) => digest(a, enc.encode(s))))) {
+        const bytes = new Uint8Array(h);
+        needles.add(toHex(bytes)).add(base64(bytes));
+      }
+    }
   }
-  if (v === null || typeof v !== "object") return v;
-  for (const [k, x] of Object.entries(v)) Object.defineProperty(v, k, { value: maskCopies(x, secrets, embedded), writable: true, enumerable: true, configurable: true });
-  return v;
+  const embedded = [...needles];
+  const walk = (v: unknown): unknown => {
+    if (typeof v === "string" || typeof v === "number") {
+      const s = String(v);
+      work -= embedded.length * (COMPARISON_WORK + s.length);
+      return work < 0 || secrets.has(s) || embedded.some((x) => s.includes(x)) ? MASKED : v;
+    }
+    if (v === null || typeof v !== "object") return v;
+    for (const [k, x] of Object.entries(v)) Object.defineProperty(v, k, { value: walk(x), writable: true, enumerable: true, configurable: true });
+    return v;
+  };
+  const out = walk(attrs);
+  return work < 0 ? MASKED : out;
 }
 
 /**
@@ -133,14 +173,23 @@ function maskCopies(v: unknown, secrets: ReadonlySet<string>, embedded: readonly
  *
  * - everything, when the state was written by a version that does not record what providers mark as sensitive, or when
  *   what is recorded cannot be read;
+ * - everything of a data source. OpenTofu does not record which of its attributes the provider marks as sensitive, a
+ *   state does not say which tool wrote it, and terraform_remote_state has another state's sensitive outputs unmarked
+ *   with either tool;
  * - the closest value that can be reached, when a recorded path cannot be followed to its end;
- * - copies of a recorded value elsewhere in the instance: a provider can return what it was given in another attribute,
- *   as terraform_data does, and nothing marks that one;
+ * - copies and plain hashes of a recorded value elsewhere in the instance: a provider can return what it was given in
+ *   another attribute, as terraform_data does, and nothing marks that one;
  * - values whose names say they are secrets, and all of a resource whose type says so while nothing is recorded for it:
  *   an instance can be carried over unchanged from an older version's state into a newer one's, still without its marks.
  */
-export function maskSecrets(attrs: unknown, paths: unknown, type: string, version: string): unknown {
-  if (!recordsProviderSecrets(version)) return MASKED;
+export async function maskSecrets(
+  attrs: unknown,
+  paths: unknown,
+  { mode, type }: { mode: string; type: string },
+  version: string,
+  digest: Digest = subtleDigest,
+): Promise<unknown> {
+  if (mode !== "managed" || !recordsProviderSecrets(version)) return MASKED;
   if (paths !== null && paths !== undefined && !Array.isArray(paths)) return MASKED;
   const recorded = (paths ?? []) as unknown[];
   if (recorded.length === 0 && namesSecret(type)) return MASKED;
@@ -151,11 +200,7 @@ export function maskSecrets(attrs: unknown, paths: unknown, type: string, versio
     if (!Array.isArray(p)) return MASKED;
     mask(box, [{ value: "attrs" }, ...(p as PathStep[])], true, (v) => collect(v, secrets));
   }
-  if (secrets.size) {
-    // As it is, and as JSON escapes it.
-    const embedded = new Set([...secrets].filter((s) => s.length >= MIN_EMBEDDED).flatMap((s) => [s, JSON.stringify(s).slice(1, -1)]));
-    box.attrs = maskCopies(box.attrs, secrets, [...embedded]);
-  }
+  if (secrets.size) box.attrs = await maskCopies(box.attrs, secrets, digest);
   maskNamed(box.attrs);
   return box.attrs;
 }

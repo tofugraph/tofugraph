@@ -65,27 +65,35 @@ know what exists but not its secrets. It cannot read a state file, a
 revision, a plan or a run's output, so OpenTofu and Terraform cannot use it.
 What it can query leaves out or shows as `(sensitive)`:
 
-- outputs and attributes that the state records as sensitive, and copies of
-  such an attribute's value elsewhere in the same resource instance;
+- outputs and attributes that the state records as sensitive, and copies and
+  plain hashes of such an attribute's value elsewhere in the same resource
+  instance;
+- every attribute of a data source. OpenTofu does not record which of them the
+  provider marks as sensitive, and neither tool marks the sensitive outputs
+  that `terraform_remote_state` reads from another state;
 - attributes whose name says they are a secret, such as `db_password`,
   `apiToken` or `private_key_pem`, and all attributes of a resource whose
   type says so, such as `random_password`, when the state records nothing as
   sensitive for it;
 - every attribute and output of a state last written by a version before
-  1.8. Those versions of OpenTofu and Terraform do not record what a provider
-  marks as sensitive, a generated password for example;
+  1.8. Those versions of OpenTofu and Terraform do not record which attributes
+  of a resource the provider marks as sensitive, a generated password for
+  example;
 - what a run printed and its error, a transaction's log, and the hashes of
   state and plan files, which would confirm a guess.
 
 A filter sees the same masked values, so it cannot be used to guess one. It
-still sees the names of states, resources and outputs, who changed what and
-when, and every other value, so:
+still sees the names of states, resources and outputs, the size of a state,
+who changed what and when, and every other value, so:
 
-- A value that nothing marks as sensitive is shown, whatever it is. That is
-  so for one passed through `nonsensitive()`, a password in an instance's
-  `user_data`, a secret that a data source returns in an ordinary attribute,
-  or a hash of a secret that a provider returns. Mark such values as
-  sensitive in the configuration.
+- A value that nothing marks as sensitive is shown, whatever it is: a password
+  in an instance's `user_data`, one passed through `nonsensitive()`, or a
+  sensitive output of another state that a resource gets through
+  `terraform_remote_state`. Wrap such a value in `sensitive()` where the
+  resource or output uses it.
+- A secret that a provider returns in an attribute it does not mark cannot be
+  marked in the configuration. Keep a state that has one away from the key
+  with `--states`.
 - After you upgrade OpenTofu or Terraform from a version before 1.8, run one
   full apply in each state, not only with `-target`. Until then resources that
   were not part of a run can stay without their marks, and only the names
@@ -145,7 +153,7 @@ answer was cut off.
 | `POST /states/{t}/{s}/{w}/prune` `{keep_days, keep_versions, max_days}` | admin | apply the state's retention policy now, with the fields given replaced for this run; returns the policy used (left out for a key limited to some states) and the deleted revisions |
 | `GET /states/{t}/{s}/{w}/transactions[?status=]` | querier | transactions, newest first |
 | `POST /states/{t}/{s}/{w}/transactions` `{label}` | planner | open a transaction owned by the calling key, with an optional label shown in conflicts |
-| `GET /states/{t}/{s}/{w}/transactions/{id}` | querier | a transaction with its log; `applied` says whether an apply may have changed it (see below) |
+| `GET /states/{t}/{s}/{w}/transactions/{id}` | querier | a transaction, with its log for a viewer; `applied` says whether an apply may have changed it (see below) |
 | `PUT /states/{t}/{s}/{w}/transactions/{id}/intent` `{addresses, plan_sha256}` | owner or applier | reserve planned changes; `plan_sha256`, optional, is the SHA-256 of the plan file they come from, which `applying` then requires |
 | `PUT, GET /states/{t}/{s}/{w}/transactions/{id}/plan` | owner or applier | save or download the transaction's plan file (raw bytes, up to 64 MiB, stored and sent in 1 MiB chunks); a download carries the file's sha256 in `x-tofugraph-sha256`, and fails part way if the file is replaced while it is read |
 | `GET /states/{t}/{s}/{w}/transactions/{id}/state` | owner or applier | the state the transaction holds: what was written to it, else its base revision, or once committed the revision it committed; 410 once that is gone |

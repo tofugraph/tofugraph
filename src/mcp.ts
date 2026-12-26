@@ -92,6 +92,7 @@ const TOOLS: readonly Tool[] = [
     title: "Search resources",
     description:
       "Finds resource instances across states. Attributes are left out unless attributes is true, so filter first and then ask for them. " +
+      "All attributes of a data source are hidden, since a state does not say which of them are secrets. " +
       "An answer with next has more: call again with the same arguments and cursor set to it. " +
       "where is a CEL expression over tenant, state, workspace, key, address, resource, module, mode, type, name, provider, index, deposed, status, attrs and dependencies, for example " +
       'type == "aws_instance" && attrs.instance_type.startsWith("t3.") or attrs.tags.env == "prod". ' +

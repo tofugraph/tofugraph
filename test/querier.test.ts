@@ -38,8 +38,8 @@ async function call(method: string, path: string, key: string, body?: unknown, h
 
 const attr = (...path: (string | number)[]) => path.map((v) => (typeof v === "number" ? { type: "index", value: { value: v, type: "number" } } : { type: "get_attr", value: v }));
 
-const resource = (type: string, name: string, attributes: unknown, sensitive_attributes: unknown = []) => ({
-  mode: "managed",
+const resource = (type: string, name: string, attributes: unknown, sensitive_attributes: unknown = [], mode = "managed") => ({
+  mode,
   type,
   name,
   provider: 'provider["registry.opentofu.org/hashicorp/x"]',
@@ -58,6 +58,11 @@ function stateFile(serial: number, version: string) {
       resource("app", "nested", { list: [{ v: "open" }, { v: "leak-nested" }] }, [attr("list", 1, "v")]),
       // A provider's own copies of a marked value, which nothing marks.
       resource("app", "copies", { input: "leak-\"copy", output: { again: "leak-\"copy" }, url: 'db://u:leak-"copy@host', json: '{"p":"leak-\\"copy"}', other: "x" }, [attr("input")]),
+      // Hashes of a marked value, which would confirm a guess. The Worker's own MD5 and SHA are at work here.
+      resource("app", "hashed", { content: "leak-hashed", id: hash("sha1", "leak-hashed"), etag: hash("md5", "leak-hashed"), sum: hash("sha256", "leak-hashed", "base64") }, [attr("content")]),
+      // OpenTofu records nothing for a data source, and no tool marks another state's sensitive outputs.
+      resource("aws_ssm_parameter", "p", { name: "/db", value: "leak-data" }, [], "data"),
+      resource("terraform_remote_state", "r", { backend: "local", outputs: { value: { db: "leak-remote" }, type: ["object", { db: "string" }] } }, [], "data"),
       // Paths that lead nowhere: the state says that something here is sensitive, but not in a way that can be followed.
       resource("app", "astray", { a: { b: { c: "leak-astray" } }, open: "yes" }, [attr("a", "b", "gone", "deeper")]),
       resource("app", "root", { x: "leak-root" }, [[]]),
@@ -68,6 +73,8 @@ function stateFile(serial: number, version: string) {
     ],
   };
 }
+
+const hash = (algorithm: string, of: string, encoding: "hex" | "base64" = "hex") => createHash(algorithm).update(of).digest(encoding);
 
 const S = (state: string, rest = "") => `/api/v1/states/acme/${state}/default${rest}`;
 
@@ -90,7 +97,7 @@ beforeAll(async () => {
   expect((await call("POST", "/acme/new", `${keys.applier!}#${refusedTx}`, '{"version": leak-refused}')).status).toBe(400);
   expect((await call("PUT", S("new", `/transactions/${refusedTx}/unsaved-state`), keys.applier!, "leak-unsaved")).status).toBe(200);
   for (const r of (await call("GET", S("new", "/revisions"), keys.viewer!)).json.revisions) hashes.push(r.sha256);
-  for (const s of ["leak-plan", "leak-unsaved"]) hashes.push(createHash("sha256").update(s).digest("hex"));
+  for (const s of ["leak-plan", "leak-unsaved"]) hashes.push(hash("sha256", s));
 });
 
 afterAll(() => mf?.dispose());
@@ -121,6 +128,9 @@ describe("a querier key", () => {
       "app.marked": { user: "bob", key: hidden, n: 2 },
       "app.nested": { list: [{ v: "open" }, { v: hidden }] },
       "app.copies": { input: hidden, output: { again: hidden }, url: hidden, json: hidden, other: "x" },
+      "app.hashed": { content: hidden, id: hidden, etag: hidden, sum: hidden },
+      "data.aws_ssm_parameter.p": hidden,
+      "data.terraform_remote_state.r": hidden,
       "app.astray": { a: { b: hidden }, open: "yes" },
       "app.root": hidden,
       "app.garbled": hidden,
@@ -139,7 +149,7 @@ describe("a querier key", () => {
 
   it("sees no values in a state from a version that does not record what providers mark as sensitive", async () => {
     const r = await call("GET", S("old", "/resources"), keys.querier!);
-    expect(r.json.resources).toHaveLength(8);
+    expect(r.json.resources).toHaveLength(11);
     for (const x of r.json.resources) expect(x.attrs).toBe("(sensitive)");
     for (const o of (await call("GET", S("old", "/outputs"), keys.querier!)).json.outputs) expect(o.value).toBe("(sensitive)");
   });
@@ -151,7 +161,7 @@ describe("a querier key", () => {
       return r.json.resources.map((x: { state: string; address: string }) => `${x.state}/${x.address}`);
     };
     expect(await find('attrs.user == "bob"')).toEqual(["new/app.marked"]);
-    for (const w of ['attrs.key.startsWith("leak")', 'attrs.result == "leak-type"', 'attrs.db_password == "leak-name"', "size(attrs.x) == 9", 'attrs.list[1].v != "(sensitive)"']) {
+    for (const w of ['attrs.key.startsWith("leak")', 'attrs.result == "leak-type"', 'attrs.db_password == "leak-name"', 'attrs.value.startsWith("leak")', 'attrs.outputs.value.db == "leak-remote"', `attrs.id == "${hash("sha1", "leak-hashed")}"`, "size(attrs.x) == 9", 'attrs.list[1].v != "(sensitive)"']) {
       expect(await find(w), w).toEqual([]);
     }
     expect(await find('attrs.result == "leak-type"', keys.viewer!)).toEqual(["new/random_password.old", "old/random_password.old"]);

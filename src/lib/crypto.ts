@@ -1,10 +1,10 @@
 // Hashing, random secrets, compression and optional encryption at rest.
 
-const enc = new TextEncoder();
+import { base64, toHex } from "./encoding";
 
-export function toHex(b: ArrayBuffer | Uint8Array): string {
-  return [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
-}
+export { base64, toHex };
+
+const enc = new TextEncoder();
 
 export function base64url(b: Uint8Array): string {
   let s = "";
@@ -17,12 +17,6 @@ export function fromBase64(s: string): Uint8Array {
   const out = new Uint8Array(t.length);
   for (let i = 0; i < t.length; i++) out[i] = t.charCodeAt(i);
   return out;
-}
-
-export function base64(b: Uint8Array): string {
-  let s = "";
-  for (const x of b) s += String.fromCharCode(x);
-  return btoa(s);
 }
 
 export async function sha256Hex(data: string | Uint8Array): Promise<string> {

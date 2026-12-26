@@ -2268,7 +2268,7 @@ export class StateDO extends DurableObject<Env> {
     let attrs = r.attrs ? (JSON.parse(await this.sealer.openText(new Uint8Array(r.attrs))) as unknown) : {};
     attrs = plain(attrs as Json);
     const sensitive = JSON.parse(r.sensitive ?? "[]") as unknown;
-    if (typeof show === "object") attrs = maskSecrets(attrs, sensitive, r.type, show.version);
+    if (typeof show === "object") attrs = await maskSecrets(attrs, sensitive, r, show.version);
     else if (!show) attrs = maskSensitive(attrs, sensitive);
     return {
       tenant: ref.tenant,
