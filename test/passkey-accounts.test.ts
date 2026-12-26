@@ -260,7 +260,7 @@ describe("an account that cannot write to the repository", () => {
       expect(await confirmWith(link, bob)).toMatchObject({ status: 403, body: { error: "this passkey belongs to @bob, who cannot write to acme/infra, so it cannot confirm these plans" } });
     }
     gh.outage = true;
-    expect(await confirmWith(link, alice)).toMatchObject({ status: 502, body: { error: expect.stringContaining("GitHub did not say whether @alice can write") } });
+    expect(await confirmWith(link, alice)).toMatchObject({ status: 502, body: { error: expect.stringContaining("GitHub did not say whether @alice may confirm plans of acme/infra") } });
     gh.outage = false;
     expect(gh.comment(n)).toContain("Not confirmed: app.");
     gh.permissions.set("bob", "maintain");
@@ -343,14 +343,18 @@ describe("a passkey registered before it could belong to an account", () => {
   it("keeps working after an upgrade", async () => {
     const { url } = (await h.api<{ url: string }>("POST", KEYS, ROOT_KEY, { name: "spare" })).body;
     expect(await follow(url, null, spare)).toMatchObject({ status: 200, body: { done: "Passkey spare was registered." } });
+    const before = await planned();
+    expect(await confirmWith(before.link, spare)).toMatchObject({ status: 200 });
     // The storage as the version before made it.
     await h.restart((persist) =>
       onTenant(persist, (db) => {
         for (const c of ["github_id", "github_login"]) db.exec(`ALTER TABLE passkeys DROP COLUMN ${c}`);
-        for (const t of ["passkey_signins", "passkey_invites"]) db.exec(`DROP TABLE ${t}`);
+        db.exec("INSERT INTO confirmations SELECT repo, number, project, tx_id, sha, plan_sha256, policy, passkey_id, at FROM plan_confirmations");
+        for (const t of ["passkey_signins", "passkey_invites", "plan_confirmations"]) db.exec(`DROP TABLE ${t}`);
       }),
     );
     expect((await passkeys()).map((k) => k.github)).toEqual([null, null, null]);
+    expect((await applied(before.n)).status).toBe(201);
     const { n, link } = await planned();
     expect(await confirmWith(link, spare)).toMatchObject({ status: 200 });
     await pr.commented(n, "app: confirmed with passkey ` spare ` on 20");

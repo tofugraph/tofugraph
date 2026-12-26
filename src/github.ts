@@ -229,7 +229,7 @@ export async function handleGitHub(req: Request, url: URL, env: Env): Promise<Re
     const auth = await ticketData(env, state, "authorize", true);
     const passkey = auth ? null : await ticketData(env, state, "passkey", true);
     if (passkey) return finishPasskeySignIn(req, url, env, urls, passkey);
-    if (!auth) return page("Link expired", "<p>Open the link from <code>tofugraph github install</code> again.</p>", 400);
+    if (!auth) return page("Sign-in expired", "<p>This sign-in to GitHub took too long or was already used. Open the link that brought you to it again.</p>", 400);
     const bind = cookie(req, LINK_COOKIE);
     if (!bind || (await sha256Hex(bind)) !== auth.bind) return NOT_LINKED();
     const id = Number(auth.installation_id);

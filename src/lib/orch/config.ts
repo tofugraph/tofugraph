@@ -33,6 +33,18 @@ export interface RepoConfig {
   projects: Project[];
 }
 
+/** Who must confirm the plans of some states with a passkey, where `confirmed` is required. */
+export interface ConfirmationRule {
+  /** Globs of the states it is for. */
+  states: string[];
+  /** How many GitHub accounts must confirm. */
+  people: number;
+  /** The teams (org/team) and accounts that count; empty for every account with a passkey. */
+  from: string[];
+  /** Whether those who opened the pull request or pushed to its branch count. */
+  author: boolean;
+}
+
 /** The tenant's central settings. */
 export interface CentralConfig {
   require: Requirement[];
@@ -46,6 +58,8 @@ export interface CentralConfig {
   /** The states each repository may name, by repository glob. */
   repo_states: Record<string, string[]>;
   workflow: string;
+  /** Not there when there are none, so that a server from before these rules can read the settings. */
+  confirmations?: ConfirmationRule[];
 }
 
 export const DEFAULT_CENTRAL: CentralConfig = {
@@ -124,6 +138,33 @@ function repoStates(v: unknown, stored: boolean): Record<string, string[]> {
   return out;
 }
 
+const MAX_RULES = 20;
+const MAX_RULE_PEOPLE = 20;
+const MAX_RULE_FROM = 10;
+
+function confirmationRules(v: unknown, stored: boolean): ConfirmationRule[] {
+  if (v === undefined || v === null) return [];
+  if (!Array.isArray(v)) throw new ConfigError("confirmations must be a list of rules");
+  if (v.length > MAX_RULES) throw new ConfigError(`confirmations: at most ${MAX_RULES} rules`);
+  return v.map((r: unknown, i) => {
+    const where = `confirmations[${i}]`;
+    if (!r || typeof r !== "object" || Array.isArray(r)) throw new ConfigError(`${where} must be an object`);
+    const o = r as Record<string, unknown>;
+    for (const k of Object.keys(o)) if (!["states", "people", "from", "author"].includes(k)) throw new ConfigError(`${where}: unknown key ${k}`);
+    const states = globList(o.states, `${where}.states`, stored);
+    if (!states.length) throw new ConfigError(`${where}.states must name at least one state glob`);
+    const people = o.people === undefined ? 1 : o.people;
+    if (!Number.isInteger(people) || (people as number) < 1 || (people as number) > MAX_RULE_PEOPLE) throw new ConfigError(`${where}.people must be a whole number from 1 to ${MAX_RULE_PEOPLE}`);
+    // GitHub takes logins and team names in any case.
+    const from = [...new Set(strList(o.from, `${where}.from`).map((f) => f.replace(/^@/, "").toLowerCase()))];
+    if (from.length > MAX_RULE_FROM) throw new ConfigError(`${where}.from: at most ${MAX_RULE_FROM} teams and accounts`);
+    for (const f of from) if (!/^[a-z0-9][a-z0-9_-]*(\/[a-z0-9_][a-z0-9._-]*)?$/.test(f)) throw new ConfigError(`${where}.from: ${JSON.stringify(f)} is neither a team, such as acme/platform, nor a GitHub user name`);
+    if (from.length && from.length < (people as number) && !from.some((f) => f.includes("/"))) throw new ConfigError(`${where} asks for ${people as number} people, and from names only ${from.length}`);
+    if (o.author !== undefined && typeof o.author !== "boolean") throw new ConfigError(`${where}.author must be true or false`);
+    return { states, people: people as number, from, author: o.author !== false };
+  });
+}
+
 /**
  * Validates and normalises central config, filling defaults. stored reads settings saved earlier: their globs
  * were accepted then, so the size limits on new globs do not apply to them (matching stays linear in any case).
@@ -132,7 +173,7 @@ export function parseCentral(v: unknown, stored = false): CentralConfig {
   if (v === null || v === undefined) return { ...DEFAULT_CENTRAL };
   if (typeof v !== "object" || Array.isArray(v)) throw new ConfigError("config must be an object");
   const o = v as Record<string, unknown>;
-  for (const k of Object.keys(o)) if (!(k in DEFAULT_CENTRAL)) throw new ConfigError(`unknown setting ${k}`);
+  for (const k of Object.keys(o)) if (!(k in DEFAULT_CENTRAL) && k !== "confirmations") throw new ConfigError(`unknown setting ${k}`);
   const runners = o.runners === undefined ? [...DEFAULT_CENTRAL.runners] : strList(o.runners, "runners").map((r) => oneOf(r, RUNNERS, "runners", "actions"));
   if (!runners.length) throw new ConfigError("runners must name at least one runner");
   const runner = oneOf(o.runner, RUNNERS, "runner", runners[0]!);
@@ -143,8 +184,11 @@ export function parseCentral(v: unknown, stored = false): CentralConfig {
   if (!applyModes.includes(apply)) throw new ConfigError("apply must be one of apply_modes");
   const workflow = o.workflow === undefined ? DEFAULT_CENTRAL.workflow : o.workflow;
   if (typeof workflow !== "string" || !/^[A-Za-z0-9._-]+\.ya?ml$/.test(workflow)) throw new ConfigError("workflow must be a file name in .github/workflows, such as tofugraph.yml");
+  const require = o.require === undefined ? [...DEFAULT_CENTRAL.require] : requirements(o.require, "require");
+  const confirmations = confirmationRules(o.confirmations, stored);
+  if (confirmations.length && !require.includes("confirmed")) throw new ConfigError("confirmations needs confirmed in require");
   return {
-    require: o.require === undefined ? [...DEFAULT_CENTRAL.require] : requirements(o.require, "require"),
+    require,
     apply,
     apply_modes: [...new Set(applyModes)],
     runner,
@@ -154,6 +198,7 @@ export function parseCentral(v: unknown, stored = false): CentralConfig {
     states: globList(o.states, "states", stored),
     repo_states: repoStates(o.repo_states, stored),
     workflow,
+    ...(confirmations.length ? { confirmations } : {}),
   };
 }
 

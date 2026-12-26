@@ -122,6 +122,14 @@ export class GitHub {
     return (await res.json()) as T;
   }
 
+  /** Fetches one page of a list endpoint that is read with cursors, and the path of the next one, if there is one. */
+  async page<T>(path: string): Promise<{ items: T[]; next: string | null }> {
+    const res = await this.request("GET", path);
+    const next = /<([^>]+)>;\s*rel="next"/.exec(res.headers.get("link") ?? "")?.[1] ?? null;
+    if (next !== null && !next.startsWith(`${this.api}/`)) throw new Error("GitHub named a next page on another server");
+    return { items: (await res.json()) as T[], next: next && next.slice(this.api.length) };
+  }
+
   /** Fetches pages of a list endpoint until a short page or maxPages. */
   async list<T>(path: string, maxPages = 10, key?: string): Promise<T[]> {
     const out: T[] = [];

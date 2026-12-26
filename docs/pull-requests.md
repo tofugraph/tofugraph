@@ -326,7 +326,8 @@ An admin key alone changes no passkey and does not drop the requirement.
 With the root key, `add` needs only
 the new passkey and `remove` acts at once. With any other key, both print a
 link that asks for a registered passkey first. So does `tofugraph config set`
-when the new settings drop `confirmed` from the tenant's `require`: its page
+when the new settings drop `confirmed` from the tenant's `require` or change
+its [`confirmations`](#who-must-confirm): its page
 lists each setting that changes, as it is now and as it would be. Without a
 registered passkey, that needs the root key. While the tenant's `require`
 has `confirmed`, creating an [agent](#self-hosted-agents) key needs the root
@@ -385,8 +386,61 @@ used, someone else made that passkey: remove the invitation with
 `tofugraph passkeys remove ID`. An invitation needs a tenant admin key and
 a registered passkey, not the root key.
 
+#### Who must confirm
+
+By default one passkey confirms a plan, whoever it belongs to. The tenant
+setting `confirmations` says more for some states:
+
+```json
+{
+  "require": ["confirmed", "mergeable"],
+  "confirmations": [
+    { "states": ["prod-*"], "people": 2, "from": ["acme/platform"], "author": false }
+  ]
+}
+```
+
+| Key | Default | Says |
+| --- | --- | --- |
+| `states` | | the states that the rule is for, as globs |
+| `people` | `1` | how many people must confirm, from 1 to 20 |
+| `from` | `[]` (anyone) | who counts: GitHub teams, such as `acme/platform`, and user names |
+| `author` | `true` | whether whoever opened the pull request or pushed to its branch counts |
+
+A person is a GitHub account: only passkeys that
+[belong to one](#passkeys-and-github-accounts) count for a rule, and two of
+the same account count once. Where several rules name a state, its plans need
+all of them; one person can count for more than one. A state that no rule
+names needs one passkey, as before. There can be 20 rules, each with up to
+10 teams and names in `from`.
+
+The comment and the page say what each plan still needs, such as "1 of 2
+confirmed, by @alice. One more person from acme/platform must confirm."
+Someone whose confirmation would not count is told why. Where the page shows
+several plans, theirs counts for those it can.
+
+With `"author": false`, Tofugraph asks GitHub who changed the branch, from
+the commit that is confirmed back to when the branch was made, also by a
+force push. If GitHub cannot say that for every change, such as one by a
+deploy key, or if there were more than 1,000, nobody can confirm the plan.
+Open the pull request from a new branch then.
+
+Leaving a team is checked as losing access is: when the apply is asked for
+and when a runner claims it.
+
+Tofugraph refuses rules that ask for more people than have a passkey that
+belongs to an account. A change of the rules needs a registered passkey or
+the root key, and plans that are open then must be made and confirmed again.
+
 #### What it does not protect against
 
+- Rules do not stop someone with a tenant admin key and a passkey: they can
+  change the rules, or invite an account that they control. Both are in the
+  audit log. Anyone who holds such a key and a passkey, and can use someone
+  else's GitHub session, can make a passkey that counts as that person.
+- `"author": false` looks at who pushed the branch, not at who wrote the
+  commits. What someone pushed to another branch, and someone else then
+  brought into this one, counts as the second one's.
 - Plans still run a branch's code without a confirmation, with the same
   cloud credentials as applies; see
   [What a plan can reach](#what-a-plan-can-reach). That code can also change
@@ -732,6 +786,7 @@ replace a tenant's settings, as JSON:
 | `states` | `[]` (every state) | nothing; projects on other states are refused |
 | `repo_states` | `{}` | nothing; see below |
 | `workflow` | `"tofugraph.yml"` | nothing |
+| `confirmations` | none | nothing; [who must confirm](#who-must-confirm) the plans of which states, with `confirmed` in `require` |
 
 `repo_states` maps repository globs to the state globs their projects may
 use, such as `{"acme/network": ["network-*"], "acme/app-*": ["app-*"]}`.

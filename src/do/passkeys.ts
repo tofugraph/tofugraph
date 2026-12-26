@@ -5,6 +5,7 @@
 import { base64url, randomId, randomSecret, sha256Hex } from "../lib/crypto";
 import { HttpError } from "../lib/http";
 import type { CentralConfig } from "../lib/orch/config";
+import type { Person } from "../lib/orch/rules";
 import { answeredChallenge, creationOptions, PasskeyError, requestOptions, verifyAssertion, verifyRegistration, type PasskeyCredential } from "../lib/webauthn";
 
 export const PASSKEY_SCHEMA = `
@@ -18,8 +19,21 @@ CREATE TABLE IF NOT EXISTS passkey_invites (id TEXT PRIMARY KEY, hash TEXT NOT N
   github TEXT NOT NULL, actor TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, made TEXT);
 CREATE TABLE IF NOT EXISTS confirmations (repo TEXT NOT NULL, number INTEGER NOT NULL, project TEXT NOT NULL, tx_id TEXT NOT NULL, sha TEXT NOT NULL,
   plan_sha256 TEXT NOT NULL, policy TEXT NOT NULL, passkey_id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (repo, number, project, tx_id));
-CREATE INDEX IF NOT EXISTS confirmations_by_passkey ON confirmations (passkey_id);
+CREATE TABLE IF NOT EXISTS plan_confirmations (repo TEXT NOT NULL, number INTEGER NOT NULL, project TEXT NOT NULL, tx_id TEXT NOT NULL, sha TEXT NOT NULL,
+  plan_sha256 TEXT NOT NULL, policy TEXT NOT NULL, passkey_id TEXT NOT NULL, at INTEGER NOT NULL, from_list TEXT NOT NULL, author INTEGER NOT NULL,
+  PRIMARY KEY (repo, number, project, tx_id, passkey_id));
+CREATE INDEX IF NOT EXISTS plan_confirmations_by_passkey ON plan_confirmations (passkey_id);
 `;
+
+/**
+ * Moves the confirmations of an earlier version, which kept one for each plan, to where a plan can have several. That
+ * version finds none if it runs again, so it asks for them again.
+ */
+export function moveConfirmations(sql: SqlStorage): void {
+  sql.exec(`INSERT OR IGNORE INTO plan_confirmations (repo, number, project, tx_id, sha, plan_sha256, policy, passkey_id, at, from_list, author)
+    SELECT repo, number, project, tx_id, sha, plan_sha256, policy, passkey_id, at, '[]', 1 FROM confirmations`);
+  sql.exec("DELETE FROM confirmations");
+}
 
 /** Columns added after the table was first created. */
 export const PASSKEY_COLUMNS: [table: string, column: string, type: string][] = [
@@ -49,7 +63,7 @@ export type LinkAction =
   /** Ties a registered passkey to the GitHub account its owner signs in with. */
   | { type: "link"; id: string }
   | { type: "remove"; id: string }
-  /** Replaces the settings stored as replaces, which require confirmations, by ones that do not. */
+  /** Replaces the settings stored as replaces, which require confirmations, by ones that do not or that change who must confirm. */
   | { type: "config"; config: CentralConfig; replaces: string | null };
 
 /** What a challenge was sent for: a pull request's plans, a link's action, a new passkey, or approving an invited one. */
@@ -94,11 +108,19 @@ export interface InvitationInfo {
   used: boolean;
 }
 
+/** Who confirmed a plan: the passkey, by its id and name, and what the tenant's rules ask of its account. */
+export interface Confirmer extends Person {
+  passkey: string;
+  name: string;
+  at: number;
+}
+
 /** A plan that a passkey confirms: exactly this saved plan, at this commit, under these settings. */
 export interface ConfirmedPlan {
   repo: string;
   number: number;
   project: string;
+  state: string;
   tx_id: string;
   sha: string;
   plan_sha256: string;
@@ -163,6 +185,7 @@ export type LinkView =
       name: string | null;
       passkeys: number;
       last: string | null;
+      short: number | null;
       signIn: SignIn | null;
     }
   /** signIn is null once the invitation was used. */
@@ -175,6 +198,8 @@ export interface PasskeyHooks {
   /** The tenant's pull request settings as they are stored, or null when none are. */
   storedConfig(): string | null;
   setConfig(c: CentralConfig, actor: string): void;
+  /** The most people that one of the tenant's rules needs to confirm a plan; 0 without rules. */
+  peopleNeeded(): number;
   /** Called for each pull request with a confirmation that no longer counts. */
   voided(repo: string, number: number): void;
 }
@@ -224,6 +249,11 @@ export class Passkeys {
       : this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM passkeys WHERE rp_id = ?", rpId).one().n;
   }
 
+  /** How many GitHub accounts have a passkey, without the passkey except. */
+  people(except = ""): number {
+    return this.sql.exec<{ n: number }>("SELECT COUNT(DISTINCT github_id) AS n FROM passkeys WHERE id <> ?", except).one().n;
+  }
+
   list(): PasskeyInfo[] {
     return this.sql
       .exec<PasskeyRow>("SELECT * FROM passkeys ORDER BY created_at, rowid")
@@ -258,6 +288,11 @@ export class Passkeys {
     return name;
   }
 
+  /** The login of a GitHub account that has a passkey. */
+  loginOf(id: number): string {
+    return this.sql.exec<{ login: string }>("SELECT github_login AS login FROM passkeys WHERE github_id = ?", id).toArray()[0]?.login ?? "";
+  }
+
   /** Records the login that a GitHub account has now. */
   renamed(a: Account): void {
     this.sql.exec("UPDATE passkeys SET github_login = ? WHERE github_id = ?", a.login, a.id);
@@ -267,9 +302,9 @@ export class Passkeys {
   remove(id: string, actor: string): boolean {
     const k = this.get(id);
     if (!k) return false;
-    const pulls = this.sql.exec<{ repo: string; number: number }>("SELECT DISTINCT repo, number FROM confirmations WHERE passkey_id = ?", id).toArray();
+    const pulls = this.sql.exec<{ repo: string; number: number }>("SELECT DISTINCT repo, number FROM plan_confirmations WHERE passkey_id = ?", id).toArray();
     this.sql.exec("DELETE FROM passkeys WHERE id = ?", id);
-    this.sql.exec("DELETE FROM confirmations WHERE passkey_id = ?", id);
+    this.sql.exec("DELETE FROM plan_confirmations WHERE passkey_id = ?", id);
     this.hooks.audit(actor, "passkey.remove", id, k.name);
     for (const p of pulls) this.hooks.voided(p.repo, p.number);
     return true;
@@ -348,7 +383,8 @@ export class Passkeys {
 
   /**
    * What the page of a link, an invitation or its approval shows, or null when the link is no longer good. Looking
-   * does not use it up. last is the host name that is left without a passkey when the link removes one. signed is the
+   * does not use it up. last is the host name that is left without a passkey when the link removes one, and short how
+   * many people a rule needs when fewer are left with a passkey then. signed is the
    * proof of a sign-in that the browser holds, if any.
    */
   async linkView(secret: string, origin: string, signed = ""): Promise<LinkView | null> {
@@ -362,7 +398,10 @@ export class Passkeys {
       const k = l.action.type === "remove" || l.action.type === "link" ? this.get(l.action.id) : null;
       const name = l.action.type === "add" ? l.action.name : (k?.name ?? null);
       const last = l.action.type === "remove" && k && this.count(k.rp_id) === 1 ? k.rp_id : null;
-      return { type: "link", action: l.action, actor: l.actor, root: l.root, name, passkeys, last, signIn };
+      // More than are left without the passkey, where there were enough with it.
+      const needed = this.hooks.peopleNeeded();
+      const short = l.action.type === "remove" && this.people(l.action.id) < needed && this.people() >= needed ? needed : null;
+      return { type: "link", action: l.action, actor: l.actor, root: l.root, name, passkeys, last, short, signIn };
     }
     const i = this.invite("hash", hash);
     if (i) return { type: "invite", actor: i.actor, name: i.name, signIn };
@@ -578,7 +617,7 @@ export class Passkeys {
     }
     if (this.hooks.storedConfig() !== a.replaces) throw new PasskeyError("the tenant's settings changed after this link was made");
     this.hooks.setConfig(a.config, actor);
-    return { title: "Settings changed", done: "The settings were changed. Applies no longer need a passkey confirmation." };
+    return { title: "Settings changed", done: `The settings were changed.${a.config.require.includes("confirmed") ? "" : " Applies no longer need a passkey confirmation."}` };
   }
 
   /** Stores a new passkey, if what allows it still stands. Nothing is awaited here, so a link registers only one. */
@@ -607,47 +646,41 @@ export class Passkeys {
 
   // ---- confirmations -------------------------------------------------------
 
-  /** Records that a passkey confirmed these plans. */
-  confirm(plans: ConfirmedPlan[], k: { id: string }): void {
-    for (const p of plans) {
+  /** Records that a passkey confirmed these plans, and what the rules ask of its account. */
+  confirm(plans: ConfirmedPlan[], k: { id: string }, p: Pick<Person, "from" | "author">): void {
+    for (const w of plans) {
       this.sql.exec(
-        `INSERT INTO confirmations (repo, number, project, tx_id, sha, plan_sha256, policy, passkey_id, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (repo, number, project, tx_id) DO UPDATE SET sha = excluded.sha, plan_sha256 = excluded.plan_sha256, policy = excluded.policy,
-           passkey_id = excluded.passkey_id, at = excluded.at`,
-        p.repo, p.number, p.project, p.tx_id, p.sha, p.plan_sha256, p.policy, k.id, Date.now(),
+        `INSERT INTO plan_confirmations (repo, number, project, tx_id, sha, plan_sha256, policy, passkey_id, at, from_list, author) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (repo, number, project, tx_id, passkey_id) DO UPDATE SET sha = excluded.sha, plan_sha256 = excluded.plan_sha256, policy = excluded.policy,
+           at = excluded.at, from_list = excluded.from_list, author = excluded.author`,
+        w.repo, w.number, w.project, w.tx_id, w.sha, w.plan_sha256, w.policy, k.id, Date.now(), JSON.stringify(p.from), p.author ? 1 : 0,
       );
     }
   }
 
   /** Ends the confirmation that a passkey gave of a plan. why is for the audit log. */
   unconfirm(p: ConfirmedPlan, passkey: string, why: string): void {
-    this.sql.exec("DELETE FROM confirmations WHERE repo = ? AND number = ? AND project = ? AND tx_id = ? AND passkey_id = ?", p.repo, p.number, p.project, p.tx_id, passkey);
+    this.sql.exec("DELETE FROM plan_confirmations WHERE repo = ? AND number = ? AND project = ? AND tx_id = ? AND passkey_id = ?", p.repo, p.number, p.project, p.tx_id, passkey);
     this.hooks.audit("tofugraph", "pull.unconfirm", `${p.repo}#${p.number}`, `${p.project} (transaction ${p.tx_id}): ${why}`);
     this.hooks.voided(p.repo, p.number);
   }
 
-  /** The passkey that confirmed exactly this plan and the GitHub account it belongs to, or null when there is none. */
-  confirmedFor(p: ConfirmedPlan): { passkey: string; name: string; account: Account } | null {
-    if (!this.confirmation(p)) return null;
-    const k = this.sql
-      .exec<PasskeyRow>("SELECT k.* FROM confirmations c JOIN passkeys k ON k.id = c.passkey_id WHERE c.repo = ? AND c.number = ? AND c.project = ? AND c.tx_id = ?", p.repo, p.number, p.project, p.tx_id)
-      .one();
-    return k.github_id === null ? null : { passkey: k.id, name: k.name, account: { id: k.github_id, login: k.github_login! } };
-  }
-
-  /**
-   * Which passkey confirmed exactly this plan, and when, or null: its name, and the login of the GitHub account it
-   * belongs to, if any. A passkey that was removed since confirms nothing.
-   */
-  confirmation(p: ConfirmedPlan): { by: string; at: number; github: string | null } | null {
-    return (
-      this.sql
-        .exec<{ by: string; at: number; github: string | null }>(
-          `SELECT k.name AS "by", c.at AS at, k.github_login AS github FROM confirmations c JOIN passkeys k ON k.id = c.passkey_id
-             WHERE c.repo = ? AND c.number = ? AND c.project = ? AND c.tx_id = ? AND c.sha = ? AND c.plan_sha256 = ? AND c.policy = ?`,
-          p.repo, p.number, p.project, p.tx_id, p.sha, p.plan_sha256, p.policy,
-        )
-        .toArray()[0] ?? null
-    );
+  /** Who confirmed exactly this plan, the first one first. A passkey that was removed since confirms nothing. */
+  confirmers(p: ConfirmedPlan): Confirmer[] {
+    return this.sql
+      .exec<{ id: string; name: string; github_id: number | null; github_login: string | null; at: number; from_list: string; author: number }>(
+        `SELECT k.id, k.name, k.github_id, k.github_login, c.at, c.from_list, c.author FROM plan_confirmations c JOIN passkeys k ON k.id = c.passkey_id
+           WHERE c.repo = ? AND c.number = ? AND c.project = ? AND c.tx_id = ? AND c.sha = ? AND c.plan_sha256 = ? AND c.policy = ? ORDER BY c.at, c.rowid`,
+        p.repo, p.number, p.project, p.tx_id, p.sha, p.plan_sha256, p.policy,
+      )
+      .toArray()
+      .map((r) => ({
+        passkey: r.id,
+        name: r.name,
+        at: r.at,
+        account: r.github_id === null ? null : { id: r.github_id, login: r.github_login! },
+        from: JSON.parse(r.from_list) as string[],
+        author: r.author !== 0,
+      }));
   }
 }
